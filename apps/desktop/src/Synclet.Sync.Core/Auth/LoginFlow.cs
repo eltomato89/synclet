@@ -7,7 +7,7 @@ namespace Synclet.Sync.Core.Auth;
 /// <param name="ClientId">OAuth client: <c>linux</c> or <c>windows</c>.</param>
 /// <param name="Platform">Device platform: <c>linux</c> or <c>windows</c>.</param>
 /// <param name="AppVersion">Cut to 40 characters.</param>
-/// <param name="DeviceName">Cut to 100 characters.</param>
+/// <param name="DeviceName">Cut to 100 characters; empty → <c>"Linux"</c> / <c>"Windows"</c>.</param>
 /// <param name="InstallationRawId">MachineGuid / <c>/etc/machine-id</c>; hashed with <see cref="InstallationId.From"/>.</param>
 public sealed record LoginOptions(string ClientId, string Platform, string AppVersion, string DeviceName, string InstallationRawId);
 
@@ -74,7 +74,7 @@ public sealed class LoginFlow
         SyncAccount remote;
         try
         {
-            registration = await auth.RegisterDeviceAsync(tokens.AccessToken, options.DeviceName, options.Platform,
+            registration = await auth.RegisterDeviceAsync(tokens.AccessToken, DeviceNameOrFallback(options), options.Platform,
                 options.AppVersion, InstallationId.From(options.InstallationRawId), ct).ConfigureAwait(false);
             remote = await StoreDeviceTokenAsync(origin, registration, ct).ConfigureAwait(false);
         }
@@ -88,7 +88,7 @@ public sealed class LoginFlow
 
         var existing = _accounts.Load().FirstOrDefault(a => a.Key == remote.OrganizationId);
         var deviceName = string.IsNullOrEmpty(registration.Device.Name)
-            ? AuthClient.Truncate(options.DeviceName, AuthClient.MaxDeviceName)
+            ? AuthClient.Truncate(DeviceNameOrFallback(options), AuthClient.MaxDeviceName)
             : registration.Device.Name;
         var account = new Account(remote.OrganizationId, AccountStore.Key16(remote.OrganizationId), origin, remote.UserId,
             remote.Slug, remote.DisplayName, deviceName, existing?.AddedAt ?? _time.GetUtcNow());
@@ -108,32 +108,45 @@ public sealed class LoginFlow
         _accounts.Remove(account.Key);
     }
 
-    /// <summary>Fetches the account, stores the new device token and signs a previous one of the same account out.</summary>
+    /// <summary>
+    /// <c>"Linux"</c> / <c>"Windows"</c> for an empty name (the server needs 1–100 characters), the same fallback
+    /// as conflict copies.
+    /// </summary>
+    private static string DeviceNameOrFallback(LoginOptions options) =>
+        !string.IsNullOrWhiteSpace(options.DeviceName) ? options.DeviceName.Trim()
+        : string.Equals(options.Platform, "windows", StringComparison.OrdinalIgnoreCase) ? "Windows" : "Linux";
+
+    /// <summary>
+    /// Fetches the account, stores the new device token and signs a previous one of the same account out. Whatever
+    /// fails (also cancellation) before the token is stored unregisters the new device again, so no orphan stays.
+    /// </summary>
     private async Task<SyncAccount> StoreDeviceTokenAsync(Uri origin, DeviceRegistration registration, CancellationToken ct)
     {
-        var device = new SyncApiClient(_http, origin, registration.Token, _time);
+        string key;
+        string? previousToken;
+        Uri previousOrigin;
         SyncAccount remote;
         try
         {
-            // Authoritative for spaces; the registration's copy is the fallback.
-            remote = await device.GetAccountAsync(ct).ConfigureAwait(false);
-        }
-        catch (SyncApiException)
-        {
-            remote = registration.Account;
-        }
+            var device = new SyncApiClient(_http, origin, registration.Token, _time);
+            try
+            {
+                // Authoritative for spaces; the registration's copy is the fallback.
+                remote = await device.GetAccountAsync(ct).ConfigureAwait(false);
+            }
+            catch (SyncApiException)
+            {
+                remote = registration.Account;
+            }
 
-        var key = remote.OrganizationId;
-        var previousToken = await _vault.GetAsync(key).ConfigureAwait(false);
-        var previousOrigin = _accounts.Load().FirstOrDefault(a => a.Key == key)?.Origin ?? origin;
-
-        try
-        {
+            key = remote.OrganizationId;
+            previousToken = await _vault.GetAsync(key).ConfigureAwait(false);
+            previousOrigin = _accounts.Load().FirstOrDefault(a => a.Key == key)?.Origin ?? origin;
             await _vault.SetAsync(key, registration.Token).ConfigureAwait(false);
         }
         catch
         {
-            // The token cannot be kept: do not leave an orphaned device behind.
+            // The token is not kept: do not leave an orphaned device behind.
             await UnregisterBestEffortAsync(origin, registration.Token, CancellationToken.None).ConfigureAwait(false);
             throw;
         }

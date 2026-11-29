@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.RegularExpressions;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,8 +9,10 @@ namespace Synclet.Sync.Core.Accounts;
 /// <summary>
 /// The signed-in accounts in <c>&lt;directory&gt;/accounts.json</c> (written atomically: temp file + move) and their
 /// state directories <c>&lt;directory&gt;/&lt;Key16&gt;/</c>. Thread-safe within one process.
+/// Directories are always derived from <see cref="Account.Key"/>; a stored or passed <see cref="Account.Key16"/>
+/// is never trusted (a tampered file must not point outside the store).
 /// </summary>
-public sealed class AccountStore
+public sealed partial class AccountStore
 {
     private const string FileName = "accounts.json";
 
@@ -27,7 +30,13 @@ public sealed class AccountStore
     public static string Key16(string key) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..16];
 
-    /// <summary>All accounts in the order they were first saved; empty without a file. A corrupt file throws.</summary>
+    [GeneratedRegex("^[0-9a-f]{16}$")]
+    private static partial Regex Key16Format();
+
+    /// <summary>
+    /// All accounts in the order they were first saved, with <see cref="Account.Key16"/> recomputed from the key;
+    /// empty without a file. A corrupt file throws.
+    /// </summary>
     public IReadOnlyList<Account> Load()
     {
         lock (_lock) return Read();
@@ -39,6 +48,7 @@ public sealed class AccountStore
     /// </summary>
     public void Save(Account account)
     {
+        account = Normalized(account);
         lock (_lock)
         {
             var accounts = Read().ToList();
@@ -49,7 +59,7 @@ public sealed class AccountStore
             }
             else
             {
-                DeleteDirectory(Path.Combine(_directory, account.Key16));
+                DeleteDirectory(account.Key16);
                 accounts.Add(account);
             }
             Write(accounts);
@@ -68,14 +78,14 @@ public sealed class AccountStore
                 accounts.RemoveAll(a => a.Key == key);
                 Write(accounts);
             }
-            DeleteDirectory(Path.Combine(_directory, Key16(key)));
+            DeleteDirectory(Key16(key));
         }
     }
 
-    /// <summary><c>&lt;directory&gt;/&lt;Key16&gt;/</c> (with trailing separator), created if missing.</summary>
+    /// <summary><c>&lt;directory&gt;/&lt;Key16(Key)&gt;/</c> (with trailing separator), created if missing.</summary>
     public string DataDirectory(Account account)
     {
-        var path = Path.Combine(_directory, account.Key16) + Path.DirectorySeparatorChar;
+        var path = Path.Combine(_directory, Key16(account.Key)) + Path.DirectorySeparatorChar;
         Directory.CreateDirectory(path);
         return path;
     }
@@ -86,7 +96,13 @@ public sealed class AccountStore
         using var stream = File.OpenRead(FilePath);
         var file = JsonSerializer.Deserialize(stream, AccountsJsonContext.Default.AccountsFile)
             ?? throw new InvalidDataException($"{FilePath} is empty.");
-        return file.Accounts ?? [];
+        return (file.Accounts ?? []).Select(Normalized).ToList();
+    }
+
+    private static Account Normalized(Account account)
+    {
+        var key16 = Key16(account.Key);
+        return account.Key16 == key16 ? account : account with { Key16 = key16 };
     }
 
     private void Write(List<Account> accounts)
@@ -109,8 +125,11 @@ public sealed class AccountStore
         }
     }
 
-    private static void DeleteDirectory(string path)
+    /// <summary>Deletes <c>&lt;directory&gt;/&lt;key16&gt;</c>; anything but 16 lowercase hex characters is refused.</summary>
+    private void DeleteDirectory(string key16)
     {
+        if (!Key16Format().IsMatch(key16)) throw new ArgumentException($"'{key16}' is not an account directory name.", nameof(key16));
+        var path = Path.Combine(_directory, key16);
         try
         {
             if (Directory.Exists(path)) Directory.Delete(path, recursive: true);

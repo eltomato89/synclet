@@ -37,9 +37,11 @@ public sealed class LoopbackReceiver : IAsyncDisposable
                 receiver._listener.Start();
                 return receiver;
             }
-            catch (HttpListenerException) when (attempt < StartAttempts)
+            catch (Exception e) when (e is HttpListenerException or SocketException)
             {
+                // Managed Linux reports a port conflict as either.
                 receiver._listener.Close();
+                if (attempt >= StartAttempts) throw;
             }
         }
     }

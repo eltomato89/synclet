@@ -384,6 +384,76 @@ public sealed class LoginFlowTests : IDisposable
     }
 
     [Fact]
+    public void Tampered_key16_cannot_escape_store()
+    {
+        var outside = Path.Combine(_dir, "x");
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(Path.Combine(outside, "keep.txt"), "x");
+        var store = new AccountStore(Path.Combine(_dir, "store"));
+        var tampered = new Account("srv:u1", "../x", Origin, "u1", "jens", "Jens", "Laptop", Now);
+
+        store.Save(tampered);
+        var data = store.DataDirectory(tampered);
+        store.Remove("srv:u1");
+        store.Save(tampered with { Key = "srv:u2" });
+
+        Assert.True(File.Exists(Path.Combine(outside, "keep.txt")));
+        Assert.Equal(Path.Combine(_dir, "store", AccountStore.Key16("srv:u1")) + Path.DirectorySeparatorChar, data);
+        Assert.Equal(AccountStore.Key16("srv:u2"), Assert.Single(store.Load()).Key16);
+    }
+
+    [Fact]
+    public void Tampered_file_key16_is_recomputed_on_load()
+    {
+        var account = new Account("srv:u1", AccountStore.Key16("srv:u1"), Origin, "u1", "jens", "Jens", "Laptop", Now);
+        _store.Save(account);
+        var file = Path.Combine(_dir, "accounts.json");
+        File.WriteAllText(file, File.ReadAllText(file).Replace(account.Key16, "../../evil"));
+
+        Assert.Equal(account, Assert.Single(new AccountStore(_dir).Load()));
+    }
+
+    [Fact]
+    public async Task Cancelled_account_fetch_unregisters_device()
+    {
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        RespondTokens();
+        _server.Respond(HttpStatusCode.Created, RegistrationJson);
+        _server.Respond(_ =>
+        {
+            cts.Cancel();
+            throw new OperationCanceledException(cts.Token);
+        });
+        _server.Respond(HttpStatusCode.NoContent); // DELETE /devices/current
+        _server.Respond(HttpStatusCode.NoContent); // logout
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), cts.Token));
+
+        var unregister = _server.Requests[3];
+        Assert.Equal(HttpMethod.Delete, unregister.Method);
+        Assert.Equal("https://files.example.com/api/sync/v1/devices/current", unregister.Uri.AbsoluteUri);
+        Assert.Equal("Bearer syd_new", unregister.Header("Authorization"));
+        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[4].Uri.AbsoluteUri);
+        Assert.Empty(_vault.Tokens);
+        Assert.Empty(_store.Load());
+    }
+
+    [Theory]
+    [InlineData("linux", "Linux")]
+    [InlineData("windows", "Windows")]
+    public async Task Empty_device_name_falls_back_to_platform(string platform, string expected)
+    {
+        RespondHappyPath();
+
+        await _flow.SignInAsync(Origin, null, Options with { Platform = platform, ClientId = platform, DeviceName = "  " },
+            Browser(s => $"code=c1&state={s}"), Ct);
+
+        using var body = JsonDocument.Parse(_server.Requests[1].BodyText);
+        Assert.Equal(expected, body.RootElement.GetProperty("name").GetString());
+    }
+
+    [Fact]
     public void Empty_store_loads_nothing() => Assert.Empty(new AccountStore(_dir).Load());
 
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
