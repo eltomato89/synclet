@@ -1,0 +1,128 @@
+using System.Text;
+
+namespace Synclet.Sync.Placeholders.Tests;
+
+/// <summary>
+/// A sync root in memory with Windows semantics (names compare case-insensitively) and simulated Cloud Files
+/// placeholders. Reading a dehydrated placeholder loads its content through <see cref="Hydrator"/> (like FETCH_DATA).
+/// </summary>
+public sealed class InMemoryFileSystem : ILocalFileSystem
+{
+    public static readonly StringComparer Comparer = StringComparer.OrdinalIgnoreCase;
+
+    public sealed class Node
+    {
+        public string Path = "";
+        public bool IsFolder;
+        public byte[]? Content;
+        public long Size;
+        public long Mtime;
+        public string? PlaceholderId;
+        public bool InSync;
+        public bool ReadOnly;
+
+        /// <summary>Content present locally (folders and regular files always).</summary>
+        public bool Hydrated => IsFolder || PlaceholderId is null || Content is not null;
+    }
+
+    private readonly Dictionary<string, Node> _nodes = new(Comparer);
+    private long _clock = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
+
+    public InMemoryFileSystem() => _nodes[""] = new Node { Path = "", IsFolder = true };
+
+    /// <summary>Server content of a placeholder (server id → bytes).</summary>
+    public Func<string, byte[]>? Hydrator { get; set; }
+
+    public Node? Find(string path) => _nodes.TryGetValue(RelPath.Normalize(path), out var n) ? n : null;
+
+    public IEnumerable<Node> All => _nodes.Values.Where(n => n.Path.Length > 0).OrderBy(n => n.Path, StringComparer.Ordinal);
+
+    private long NextTick() => _clock += TimeSpan.TicksPerSecond;
+
+    // ----- user actions -----
+
+    public void UserWrite(string path, string text)
+    {
+        path = RelPath.Normalize(path);
+        EnsureParent(path);
+        if (!_nodes.TryGetValue(path, out var n)) _nodes[path] = n = new Node { Path = path };
+        n.Content = Encoding.UTF8.GetBytes(text);
+        n.Size = n.Content.Length;
+        n.Mtime = NextTick();
+        n.InSync = false;
+    }
+
+    public void UserCreateFolder(string path)
+    {
+        path = RelPath.Normalize(path);
+        EnsureParent(path);
+        _nodes[path] = new Node { Path = path, IsFolder = true };
+    }
+
+    /// <summary>Opens the file (hydrates a placeholder) and returns its text.</summary>
+    public string ReadText(string path)
+    {
+        var n = Find(path) ?? throw new FileNotFoundException(path);
+        if (n.Content is null)
+        {
+            if (n.PlaceholderId is null || Hydrator is null) throw new IOException("No content");
+            n.Content = Hydrator(n.PlaceholderId);
+        }
+        return Encoding.UTF8.GetString(n.Content);
+    }
+
+    // ----- ILocalFileSystem -----
+
+    public FileEntry? GetEntry(string path)
+    {
+        var n = Find(path);
+        return n is null || n.Path.Length == 0 ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
+    }
+
+    public IReadOnlyList<FileEntry> GetChildren(string folderPath)
+    {
+        folderPath = RelPath.Normalize(folderPath);
+        return _nodes.Values
+            .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath))
+            .OrderBy(n => n.Path, StringComparer.Ordinal)
+            .Select(n => GetEntry(n.Path)!)
+            .ToList();
+    }
+
+    // ----- primitives for the fake provider -----
+
+    internal void EnsureParent(string path)
+    {
+        if (!_nodes.TryGetValue(RelPath.Parent(path), out var p) || !p.IsFolder)
+            throw new DirectoryNotFoundException(RelPath.Parent(path));
+    }
+
+    internal void Add(Node node)
+    {
+        if (Find(node.Path) is not null) throw new IOException($"Exists: {node.Path}");
+        EnsureParent(node.Path);
+        _nodes[node.Path] = node;
+    }
+
+    internal void Move(string from, string to)
+    {
+        var node = Find(from) ?? throw new FileNotFoundException(from);
+        if (Find(to) is { } existing && !ReferenceEquals(existing, node)) throw new IOException($"Exists: {to}");
+        EnsureParent(to);
+        var oldPath = node.Path;
+        var moved = _nodes.Where(kv => kv.Key.Length > 0 && RelPath.IsSameOrDescendant(kv.Key, oldPath, StringComparison.OrdinalIgnoreCase)).ToList();
+        foreach (var kv in moved) _nodes.Remove(kv.Key);
+        foreach (var kv in moved)
+        {
+            kv.Value.Path = RelPath.Rebase(kv.Value.Path, oldPath, to);
+            _nodes[kv.Value.Path] = kv.Value;
+        }
+    }
+
+    internal void Remove(string path)
+    {
+        var n = Find(path) ?? throw new FileNotFoundException(path);
+        if (n.IsFolder && GetChildren(n.Path).Count > 0) throw new IOException($"Not empty: {path}");
+        _nodes.Remove(n.Path);
+    }
+}

@@ -1,0 +1,398 @@
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.State;
+
+namespace Synclet.Sync.Placeholders.Tests;
+
+public sealed class PlaceholderEngineTests : IDisposable
+{
+    private static readonly DateTimeOffset T0 = new(2026, 11, 1, 12, 0, 0, TimeSpan.Zero);
+    private const string Root = "root";
+    private const string Top = "Meine Dateien";
+
+    private readonly InMemoryFileSystem _fs = new();
+    private readonly FakePlaceholders _ph;
+    private readonly LocalState _state = LocalState.InMemory();
+    private readonly FakeAccountView _view = new();
+    private readonly PlaceholderEngine _engine;
+    private readonly List<string> _contentNeeded = [];
+
+    public PlaceholderEngineTests()
+    {
+        _ph = new FakePlaceholders(_fs);
+        _engine = new PlaceholderEngine(_fs, _ph, _state, _view, new FixedTime(T0));
+        _engine.ContentNeeded += _contentNeeded.Add;
+        _engine.ApplyFailed += (id, ex) => throw new Xunit.Sdk.XunitException($"apply failed for {id}: {ex}");
+        _view.Spaces.Add(Space(SyncIds.PersonalSpace, Root, Top));
+        _fs.Hydrator = id => System.Text.Encoding.UTF8.GetBytes($"{id} v{_view.Items[id].Version}");
+    }
+
+    public void Dispose() => _state.Dispose();
+
+    // ----- remote → local -----
+
+    [Fact]
+    public void New_remote_file_becomes_dehydrated_placeholder()
+    {
+        Start();
+        var file = Add(File("f1", Root, "plan.txt", size: 42));
+
+        _engine.OnRemoteChanged([new ItemChange(null, file)]);
+
+        var node = _fs.Find($"{Top}/plan.txt")!;
+        Assert.Equal("f1", node.PlaceholderId);
+        Assert.False(node.Hydrated);
+        Assert.True(node.InSync);
+        Assert.Equal(42, node.Size);
+        Assert.Equal(T0.UtcTicks, node.Mtime);
+        var entry = _state.GetByItem("f1")!;
+        Assert.Equal($"{Top}/plan.txt", entry.Path);
+        Assert.Equal(1, entry.SyncedVersion);
+        Assert.Equal("f1 v1", _fs.ReadText($"{Top}/plan.txt"));
+    }
+
+    [Fact]
+    public void Changes_in_unpopulated_folder_are_ignored()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Start();
+        _ph.Calls.Clear();
+        var file = Add(File("f1", "d1", "a.txt"));
+        var sub = Add(Folder("d2", "d1", "Sub"));
+
+        _engine.OnRemoteChanged([new ItemChange(null, file), new ItemChange(null, sub)]);
+
+        Assert.Empty(_ph.Calls);
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.False(_state.GetByItem("d1")!.Populated);
+    }
+
+    [Fact]
+    public void Remote_rename_moves_placeholder_and_keeps_content()
+    {
+        Add(Folder("a", Root, "A"));
+        Add(Folder("b", Root, "B"));
+        var file = Add(File("f1", "a", "plan.txt"));
+        Start();
+        Open("a");
+        Open("b");
+        _fs.ReadText($"{Top}/A/plan.txt"); // hydrated
+        _ph.Calls.Clear();
+
+        var moved = Add(file with { ParentId = "b", Name = "Plan final.txt" });
+        _engine.OnRemoteChanged([new ItemChange(file, moved)]);
+
+        Assert.Null(_fs.Find($"{Top}/A/plan.txt"));
+        var node = _fs.Find($"{Top}/B/Plan final.txt")!;
+        Assert.True(node.Hydrated);
+        Assert.Equal("f1", node.PlaceholderId);
+        Assert.Equal([$"Move {Top}/A/plan.txt -> {Top}/B/Plan final.txt"], _ph.Calls);
+        Assert.Equal($"{Top}/B/Plan final.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public void Remote_folder_rename_rebases_children()
+    {
+        var a = Add(Folder("a", Root, "Alt"));
+        Add(Folder("s", "a", "Sub"));
+        Add(File("f1", "s", "x.txt"));
+        Start();
+        Open("a");
+        Open("s");
+
+        _engine.OnRemoteChanged([new ItemChange(a, Add(a with { Name = "Neu" }))]);
+
+        Assert.Equal($"{Top}/Neu/Sub/x.txt", _state.GetByItem("f1")!.Path);
+        Assert.True(_state.GetByItem("s")!.Populated);
+        Assert.NotNull(_fs.Find($"{Top}/Neu/Sub/x.txt"));
+    }
+
+    [Fact]
+    public void Case_only_rename_is_applied()
+    {
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Name = "A.txt" }))]);
+
+        Assert.Equal($"{Top}/A.txt", _fs.Find($"{Top}/A.txt")!.Path);
+        Assert.Equal($"{Top}/A.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public void New_version_dehydrates_clean_file()
+    {
+        var file = Add(File("f1", Root, "preise.txt", size: 3));
+        Start();
+        Assert.Equal("f1 v1", _fs.ReadText($"{Top}/preise.txt"));
+
+        var v2 = Add(file with { Version = 2, Size = 10, ModifiedAt = T0.AddHours(1) });
+        _engine.OnRemoteChanged([new ItemChange(file, v2)]);
+
+        var node = _fs.Find($"{Top}/preise.txt")!;
+        Assert.False(node.Hydrated);
+        Assert.Equal(10, node.Size);
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        Assert.Empty(_contentNeeded);
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/preise.txt"));
+    }
+
+    [Fact]
+    public void New_version_leaves_locally_modified_file_alone()
+    {
+        var file = Add(File("f1", Root, "notiz.txt"));
+        Start();
+        _fs.UserWrite($"{Top}/notiz.txt", "meine Änderung");
+        _ph.Calls.Clear();
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Version = 2 }))]);
+
+        Assert.Empty(_ph.Calls);
+        Assert.Equal("meine Änderung", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.Equal(1, _state.GetByItem("f1")!.SyncedVersion); // the upload sees the conflict
+    }
+
+    [Fact]
+    public void New_version_of_pinned_file_rehydrates()
+    {
+        var file = Add(File("f1", Root, "pinned.txt"));
+        Start();
+        _view.Pins.Add(Root);
+        _fs.ReadText($"{Top}/pinned.txt");
+        _engine.ContentNeeded += path => _fs.ReadText(path); // the platform hydrates
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Version = 2 }))]);
+
+        Assert.Equal([$"{Top}/pinned.txt"], _contentNeeded);
+        var node = _fs.Find($"{Top}/pinned.txt")!;
+        Assert.True(node.Hydrated);
+        Assert.Equal("f1 v2", System.Text.Encoding.UTF8.GetString(node.Content!));
+    }
+
+    [Fact]
+    public void Remote_delete_removes_clean_file_and_folder()
+    {
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Add(Folder("d2", "d1", "Unopened"));
+        Start();
+        Open("d1");
+
+        _engine.OnRemoteChanged([new ItemChange(folder, null)]);
+
+        Assert.Null(_fs.Find($"{Top}/Docs"));
+        Assert.Null(_state.GetByItem("d1"));
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.Null(_state.GetByItem("d2"));
+        Assert.Empty(_engine.UnsyncedLocalPaths());
+    }
+
+    [Fact]
+    public void Remote_delete_of_dirty_file_keeps_and_reuploads()
+    {
+        var file = Add(File("f1", Root, "bericht.txt"));
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f2", "d1", "clean.txt"));
+        Add(File("f3", "d1", "dirty.txt"));
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/bericht.txt", "meine Änderung");
+        _fs.UserWrite($"{Top}/Docs/dirty.txt", "auch geändert");
+        _fs.UserWrite($"{Top}/Docs/neu.txt", "nie hochgeladen");
+
+        _engine.OnRemoteChanged([new ItemChange(file, null), new ItemChange(folder, null)]);
+
+        var kept = _fs.Find($"{Top}/bericht.txt")!;
+        Assert.Null(kept.PlaceholderId);
+        Assert.Equal("meine Änderung", _fs.ReadText($"{Top}/bericht.txt"));
+        Assert.Null(_fs.Find($"{Top}/Docs/clean.txt"));
+        Assert.Null(_fs.Find($"{Top}/Docs")!.PlaceholderId);
+        Assert.Equal("auch geändert", _fs.ReadText($"{Top}/Docs/dirty.txt"));
+        Assert.Equal(
+            [$"{Top}/Docs", $"{Top}/Docs/dirty.txt", $"{Top}/Docs/neu.txt", $"{Top}/bericht.txt"],
+            _engine.UnsyncedLocalPaths());
+        Assert.Null(_state.GetByItem("f1"));
+    }
+
+    [Fact]
+    public void Move_into_unpopulated_folder_removes_placeholder()
+    {
+        Add(Folder("d1", Root, "Closed"));
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { ParentId = "d1" }))]);
+
+        Assert.Null(_fs.Find($"{Top}/a.txt"));
+        Assert.Null(_state.GetByItem("f1"));
+    }
+
+    [Fact]
+    public void Rename_onto_name_freed_later_in_batch_takes_the_name()
+    {
+        var old = Add(File("f1", Root, "a.txt"));
+        var other = Add(File("f2", Root, "b.txt"));
+        Start();
+
+        _engine.OnRemoteChanged([new ItemChange(other, Add(other with { Name = "a.txt" })), new ItemChange(old, null)]);
+
+        Assert.Equal("f2", _fs.Find($"{Top}/a.txt")!.PlaceholderId);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f2")!.Path);
+        Assert.Null(_state.GetByItem("f1"));
+    }
+
+    // ----- names -----
+
+    [Fact]
+    public void Server_names_invalid_on_windows_are_mapped()
+    {
+        Add(File("id-colon", Root, "a:b.txt"));
+        Add(File("id-con", Root, "CON.txt"));
+        Add(File("id-lower", Root, "a.txt"));
+        Add(File("item-0123abcdef", Root, "A.txt"));
+        Start();
+
+        Assert.Equal($"{Top}/a：b.txt", _state.GetByItem("id-colon")!.Path);
+        Assert.Equal($"{Top}/CON_.txt", _state.GetByItem("id-con")!.Path);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("id-lower")!.Path);
+        Assert.Equal($"{Top}/A (abcdef).txt", _state.GetByItem("item-0123abcdef")!.Path);
+        Assert.Equal("A.txt", _state.GetByItem("item-0123abcdef")!.ServerName);
+        Assert.NotNull(_fs.Find($"{Top}/A (abcdef).txt"));
+
+        // The same rules apply to remote changes.
+        var later = Add(File("late-999999", Root, "a.TXT"));
+        _engine.OnRemoteChanged([new ItemChange(null, later)]);
+        Assert.Equal($"{Top}/a (999999).TXT", _state.GetByItem("late-999999")!.Path);
+    }
+
+    // ----- spaces -----
+
+    [Fact]
+    public void Space_added_renamed_removed_updates_top_level()
+    {
+        Start();
+        Assert.True(_fs.Find(Top)!.IsFolder);
+        Assert.Equal(Root, _fs.Find(Top)!.PlaceholderId);
+
+        var team = Space("r_team", "r_team_root", "Team");
+        _engine.OnSpacesChanged([_view.Spaces[0], team]);
+        Assert.Equal("r_team_root", _fs.Find("Team")!.PlaceholderId);
+        Assert.False(_state.GetByItem("r_team_root")!.Populated);
+
+        var renamed = new SpaceView(team.Space with { Name = "Team neu" }, "Team neu");
+        _engine.OnSpacesChanged([_view.Spaces[0], renamed]);
+        Assert.Null(_fs.Find("Team"));
+        Assert.Equal("r_team_root", _fs.Find("Team neu")!.PlaceholderId);
+
+        _engine.OnSpacesChanged([_view.Spaces[0]]);
+        Assert.Null(_fs.Find("Team neu"));
+        Assert.Null(_state.GetByItem("r_team_root"));
+        Assert.NotNull(_fs.Find(Top));
+    }
+
+    [Fact]
+    public void Read_only_space_placeholders_are_read_only()
+    {
+        var space = Space("r_team", "tr", "Team", canWrite: false);
+        _view.Spaces.Add(space);
+        Add(File("f1", "tr", "a.txt", space: "r_team"));
+        Start();
+
+        Assert.True(_fs.Find("Team")!.ReadOnly);
+        var infos = _engine.Populate("tr");
+        Assert.Empty(infos); // already populated by Start
+        Open("tr");
+        Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
+        _engine.OnRemoteChanged([new ItemChange(null, Add(File("f2", "tr", "b.txt", space: "r_team")))]);
+        Assert.True(_fs.Find("Team/b.txt")!.ReadOnly);
+        Assert.False(_fs.Find($"{Top}/")!.ReadOnly);
+
+        // Write access granted: the whole tree becomes writable.
+        _view.Spaces[1] = new SpaceView(space.Space with { CanWrite = true }, "Team");
+        _engine.OnSpacesChanged(_view.Spaces);
+        Assert.False(_fs.Find("Team")!.ReadOnly);
+        Assert.False(_fs.Find("Team/a.txt")!.ReadOnly);
+        Assert.False(_fs.Find("Team/b.txt")!.ReadOnly);
+    }
+
+    [Fact]
+    public void Populate_returns_mapped_children_and_marks_populated()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "x|y.txt", size: 7));
+        Add(Folder("d2", "d1", "Sub"));
+        Start();
+
+        var infos = _engine.Populate("d1");
+
+        Assert.Equal(["d2", "f1"], infos.Select(i => i.Id).Order(StringComparer.Ordinal));
+        var file = infos.Single(i => i.Id == "f1");
+        Assert.Equal(new PlaceholderInfo("f1", "x｜y.txt", false, 7, T0, T0, false), file);
+        Assert.Equal(new PlaceholderInfo("d2", "Sub", true, 0, T0, T0, false), infos.Single(i => i.Id == "d2"));
+        Assert.True(_state.GetByItem("d1")!.Populated);
+        Assert.False(_state.GetByItem("d2")!.Populated);
+        var entry = _state.GetByItem("f1")!;
+        Assert.Equal(new StateEntry($"{Top}/Docs/x｜y.txt", "f1", "x｜y.txt", "x|y.txt", false, T0.UtcTicks, 7, 1, false), entry);
+        Assert.Contains("d1", _view.Listed);
+        Assert.Throws<InvalidOperationException>(() => _engine.Populate("unknown"));
+    }
+
+    [Fact]
+    public void Local_state_survives_reopen()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"synclet-local-{Guid.NewGuid():N}.db");
+        try
+        {
+            using (var state = LocalState.Open(path))
+                state.Upsert(new StateEntry("A/😀.txt", "f1", "😀.txt", "😀.txt", false, 5, 6, 3, false));
+            using (var state = LocalState.Open(path))
+            {
+                Assert.Equal(5, state.GetByItem("f1")!.LocalMtime);
+                state.Rebase("A", "B");
+                Assert.Equal("B/😀.txt", state.GetByItem("f1")!.Path);
+                Assert.Single(state.Children("B"));
+            }
+        }
+        finally
+        {
+            foreach (var f in Directory.GetFiles(Path.GetTempPath(), Path.GetFileName(path) + "*")) System.IO.File.Delete(f);
+        }
+    }
+
+    // ----- harness -----
+
+    /// <summary>Applies the spaces and opens the personal space root (as Explorer would).</summary>
+    private void Start()
+    {
+        _engine.RefreshSpaces();
+        foreach (var v in _view.Spaces) Open(v.Space.RootId);
+    }
+
+    /// <summary>Populates a folder and creates the returned placeholders (Windows' TRANSFER_PLACEHOLDERS).</summary>
+    private void Open(string folderId)
+    {
+        var infos = _engine.Populate(folderId);
+        var path = _state.GetByItem(folderId)!.Path;
+        foreach (var info in infos) _ph.Create(path, info);
+    }
+
+    private ItemRecord Add(ItemRecord item)
+    {
+        _view.Items[item.Id] = item;
+        return item;
+    }
+
+    private static SpaceView Space(string id, string rootId, string name, bool canWrite = true) =>
+        new(new SyncSpace(id, id == SyncIds.PersonalSpace ? "personal" : "team", name, rootId, canWrite, null), name);
+
+    private static ItemRecord Folder(string id, string parent, string name, string space = SyncIds.PersonalSpace) =>
+        new(id, space, parent, name, true, 0, null, "e1", null, null, T0, T0, new SyncCapabilities(), false);
+
+    private static ItemRecord File(string id, string parent, string name, long size = 5, string space = SyncIds.PersonalSpace) =>
+        new(id, space, parent, name, false, size, 1, "e1", "v1", null, T0, T0, new SyncCapabilities(), false);
+
+    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => now;
+    }
+}

@@ -1,0 +1,111 @@
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.State;
+
+namespace Synclet.Sync.Placeholders.Tests;
+
+/// <summary>Cloud Files simulation on an <see cref="InMemoryFileSystem"/>; records every call as "Op path".</summary>
+public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvider
+{
+    public List<string> Calls { get; } = [];
+
+    public void Create(string parentPath, PlaceholderInfo info)
+    {
+        var path = RelPath.Combine(parentPath, info.Name);
+        Calls.Add($"Create {path}");
+        fs.Add(new InMemoryFileSystem.Node
+        {
+            Path = path,
+            IsFolder = info.IsFolder,
+            Size = info.Size,
+            Mtime = info.IsFolder ? 0 : info.ModifiedAt.UtcTicks,
+            PlaceholderId = info.Id,
+            InSync = true,
+            ReadOnly = info.ReadOnly,
+        });
+    }
+
+    public void Update(string path, PlaceholderInfo info, bool dehydrate)
+    {
+        Calls.Add($"Update {path}{(dehydrate ? " dehydrate" : "")}");
+        var n = Get(path);
+        n.PlaceholderId = info.Id;
+        n.ReadOnly = info.ReadOnly;
+        n.InSync = true;
+        if (n.IsFolder) return;
+        n.Size = info.Size;
+        n.Mtime = info.ModifiedAt.UtcTicks;
+        if (dehydrate) n.Content = null;
+    }
+
+    public void Move(string fromPath, string toPath)
+    {
+        Calls.Add($"Move {fromPath} -> {toPath}");
+        fs.Move(fromPath, toPath);
+    }
+
+    public void Delete(string path)
+    {
+        Calls.Add($"Delete {path}");
+        fs.Remove(path);
+    }
+
+    public void Revert(string path)
+    {
+        Calls.Add($"Revert {path}");
+        var n = Get(path);
+        if (!n.IsFolder && n.Content is null && n.PlaceholderId is not null && fs.Hydrator is not null)
+            n.Content = fs.Hydrator(n.PlaceholderId);
+        n.PlaceholderId = null;
+        n.InSync = false;
+    }
+
+    public void ConvertToPlaceholder(string path, PlaceholderInfo info)
+    {
+        Calls.Add($"Convert {path}");
+        var n = Get(path);
+        n.PlaceholderId = info.Id;
+        n.InSync = true;
+        n.ReadOnly = info.ReadOnly;
+    }
+
+    public void SetReadOnly(string path, bool readOnly)
+    {
+        Calls.Add($"SetReadOnly {path} {readOnly}");
+        Get(path).ReadOnly = readOnly;
+    }
+
+    public void SetInSync(string path, bool inSync)
+    {
+        Calls.Add($"SetInSync {path} {inSync}");
+        Get(path).InSync = inSync;
+    }
+
+    private InMemoryFileSystem.Node Get(string path) => fs.Find(path) ?? throw new FileNotFoundException(path);
+}
+
+/// <summary>An account's mirror in memory: items, pins and spaces set by the test.</summary>
+public sealed class FakeAccountView : IAccountView
+{
+    public Dictionary<string, ItemRecord> Items { get; } = new(StringComparer.Ordinal);
+    public HashSet<string> Pins { get; } = new(StringComparer.Ordinal);
+    public List<SpaceView> Spaces { get; } = [];
+    public List<string> Listed { get; } = [];
+
+    public Task<IReadOnlyList<ItemRecord>> ListChildrenAsync(string folderId, CancellationToken ct = default)
+    {
+        Listed.Add(folderId);
+        IReadOnlyList<ItemRecord> children = Items.Values.Where(i => i.ParentId == folderId).ToList();
+        return Task.FromResult(children);
+    }
+
+    public ItemRecord? GetItem(string id) => Items.GetValueOrDefault(id);
+
+    public bool IsPinned(string id)
+    {
+        for (string? current = id; current is not null; current = GetItem(current)?.ParentId)
+            if (Pins.Contains(current)) return true;
+        return false;
+    }
+
+    public IReadOnlyList<SpaceView> GetSpaceViews() => Spaces.ToList();
+}
