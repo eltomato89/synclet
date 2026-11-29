@@ -376,16 +376,6 @@ public class SyncApiClientTests
     }
 
     [Fact]
-    public async Task Upload_above_32_mib_needs_tus()
-    {
-        await Assert.ThrowsAsync<NotSupportedException>(() =>
-            _api.UploadNewAsync("root", "big.bin", Stream.Null, (32L << 20) + 1, null, "fail", null, Ct));
-        await Assert.ThrowsAsync<NotSupportedException>(() =>
-            _api.ReplaceContentAsync("f_1", "v1", Stream.Null, (32L << 20) + 1, null, null, Ct));
-        Assert.Empty(_stub.Requests);
-    }
-
-    [Fact]
     public async Task Short_upload_stream_fails()
     {
         var ex = await Assert.ThrowsAsync<SyncApiException>(() =>

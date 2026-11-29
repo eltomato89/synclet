@@ -23,14 +23,19 @@ public sealed class SyncApiClient : ISyncApi
     private readonly HttpClient _http;
     private readonly string _token;
     private readonly TimeProvider _time;
+    private readonly Uri _origin;
+    private readonly ITusStateStore _tusState;
 
     /// <param name="http">Shared client without <c>BaseAddress</c>; not disposed here.</param>
     /// <param name="origin">Server origin, see <see cref="ServerUrl.Normalize"/>.</param>
     /// <param name="deviceToken">Device token <c>syd_…</c>.</param>
     /// <param name="time">Clock for <c>Retry-After</c> dates; default <see cref="TimeProvider.System"/>.</param>
-    public SyncApiClient(HttpClient http, Uri origin, string deviceToken, TimeProvider? time = null)
+    /// <param name="tusState">Where interrupted tus uploads are remembered; default: in memory only.</param>
+    public SyncApiClient(HttpClient http, Uri origin, string deviceToken, TimeProvider? time = null, ITusStateStore? tusState = null)
     {
         _http = http;
+        _origin = origin;
+        _tusState = tusState ?? new InMemoryTusStateStore();
         _token = deviceToken;
         _time = time ?? TimeProvider.System;
         BaseUri = new Uri(origin, "/api/sync/v1/");
@@ -128,7 +133,9 @@ public sealed class SyncApiClient : ISyncApi
     public Task<SyncItem> ReplaceContentAsync(string id, string ifMatch, Stream content, long length, DateTimeOffset? modifiedAt,
         IProgress<long>? progress, CancellationToken ct = default)
     {
-        if (length > DirectUploadLimit) return UploadWithTusAsync();
+        // tus replaces only against a content etag v<n>; anything else (e.g. "*") stays a plain PUT.
+        if (length > DirectUploadLimit && TusTarget.IsReplaceEtag(ifMatch))
+            return UploadWithTusAsync(TusTarget.Replace(id, ifMatch), content, length, modifiedAt, progress, ct);
         var req = Request(HttpMethod.Put, $"items/{Escape(id)}/content", ifMatch);
         req.Content = UploadContent(content, length, modifiedAt, progress);
         return SendJsonAsync(req, SyncJsonContext.Default.SyncItem, ct);
@@ -137,16 +144,19 @@ public sealed class SyncApiClient : ISyncApi
     public Task<SyncItem> UploadNewAsync(string parentId, string name, Stream content, long length, DateTimeOffset? modifiedAt,
         string onConflict, IProgress<long>? progress, CancellationToken ct = default)
     {
-        if (length > DirectUploadLimit) return UploadWithTusAsync();
+        if (length > DirectUploadLimit)
+            return UploadWithTusAsync(TusTarget.New(parentId, name, onConflict), content, length, modifiedAt, progress, ct);
         var req = Request(HttpMethod.Post,
             "items/upload" + Query(("parentId", parentId), ("name", name), ("onConflict", onConflict)));
         req.Content = UploadContent(content, length, modifiedAt, progress);
         return SendJsonAsync(req, SyncJsonContext.Default.SyncItem, ct);
     }
 
-    // The resumable path for large files (SYNC_API §7) is wired in with the tus uploader.
-    private static Task<SyncItem> UploadWithTusAsync() =>
-        Task.FromException<SyncItem>(new NotSupportedException($"Uploads above {DirectUploadLimit} bytes need tus."));
+    /// <summary>Resumable path for large files (SYNC_API §7). Without a modification time the resume key changes per call.</summary>
+    private Task<SyncItem> UploadWithTusAsync(TusTarget target, Stream content, long length, DateTimeOffset? modifiedAt,
+        IProgress<long>? progress, CancellationToken ct) =>
+        new TusUploader(_http, _origin, _token, _tusState, _time)
+            .UploadAsync(target, content, length, modifiedAt ?? _time.GetUtcNow(), progress, ct);
 
     // ---- Helpers ----
 
