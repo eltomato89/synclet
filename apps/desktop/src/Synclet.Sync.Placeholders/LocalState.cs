@@ -125,6 +125,18 @@ public sealed class LocalState : IDisposable
         return below.Where(e => RelPath.Parent(e.Path) == parentPath).ToList();
     }
 
+    /// <summary>
+    /// The child of <paramref name="parentPath"/> whose local name has the same name key as <paramref name="name"/>
+    /// (disk names compare case-insensitively, stored paths ordinally).
+    /// </summary>
+    public StateEntry? FindChild(string parentPath, string name)
+    {
+        var key = Synclet.Sync.Core.Naming.NameKey.Of(name);
+        var children = Children(parentPath);
+        return children.FirstOrDefault(e => e.LocalName == name)
+            ?? children.FirstOrDefault(e => Synclet.Sync.Core.Naming.NameKey.Of(e.LocalName) == key);
+    }
+
     /// <summary><paramref name="path"/> itself (if stored) and everything below it, ordered by path (parents first).</summary>
     public IReadOnlyList<StateEntry> Subtree(string path) =>
         Query($"SELECT {Columns} FROM entries WHERE path=$p OR (path > $lo AND path < $hi) ORDER BY path",

@@ -22,8 +22,11 @@ namespace Synclet.Sync.Placeholders;
 /// read-only spaces are read-only. A file is dirty when its local mtime or size differs from the remembered values.
 /// </summary>
 /// <remarks>
-/// Thread-safe: callbacks and <see cref="Populate"/> are serialized by one lock (held while <see cref="Populate"/>
-/// lists the folder, so a change committed meanwhile is applied after the population, never lost).
+/// Thread-safe: callbacks and <see cref="PopulateAsync"/> are serialized by one lock. The lock is never held while the
+/// server is asked: <see cref="PopulateAsync"/> first lists the folder (warming the mirror), then reads the stored
+/// children under the lock, so a change committed in between is either part of that read or delivered afterwards.
+/// Provider calls run under the lock (see <see cref="IPlaceholderProvider"/>). Each change is applied on its own: a
+/// failure is reported through <see cref="ApplyFailed"/> and the rest of the batch continues.
 /// <see cref="ContentNeeded"/> and <see cref="ApplyFailed"/> are raised after the lock was released.
 /// </remarks>
 public sealed class PlaceholderEngine : ISyncHost
@@ -49,10 +52,14 @@ public sealed class PlaceholderEngine : ISyncHost
         _time = time ?? TimeProvider.System;
     }
 
-    /// <summary>A pinned file got a new version and was dehydrated (or was created): fetch its content. Argument: the local path.</summary>
+    /// <summary>
+    /// A pinned file got a new version and was dehydrated, or is new: fetch its content. Argument: the local path. For
+    /// files returned by <see cref="PopulateAsync"/> it is raised before Windows created them, so the handler must
+    /// queue the hydration rather than run it synchronously.
+    /// </summary>
     public event Action<string>? ContentNeeded;
 
-    /// <summary>A change could not be applied locally (file locked, access denied). Arguments: item id, the error.</summary>
+    /// <summary>A change could not be applied locally (file locked, access denied, any other error). Arguments: item id, the error.</summary>
     public event Action<string, Exception>? ApplyFailed;
 
     /// <summary>Applies the runtime's current spaces (call once at startup; later updates arrive as callbacks).</summary>
@@ -61,11 +68,15 @@ public sealed class PlaceholderEngine : ISyncHost
     /// <summary>
     /// The children of <paramref name="folderId"/> (a space root or a folder that has a placeholder) that need a new
     /// placeholder, with mapped names. Their state is remembered and the folder is maintained from now on. Children
-    /// that already exist locally (e.g. moved here) are updated in place and not returned. Blocks while the folder is
-    /// listed on the server.
+    /// that already exist locally (e.g. moved here) are updated in place and not returned. The folder is listed on the
+    /// server (if needed) before the engine lock is taken.
     /// </summary>
-    public IReadOnlyList<PlaceholderInfo> Populate(string folderId)
+    public async Task<IReadOnlyList<PlaceholderInfo>> PopulateAsync(string folderId, CancellationToken ct = default)
     {
+        if (_state.GetByItem(folderId) is not { IsFolder: true })
+            throw new InvalidOperationException($"Folder {folderId} has no local placeholder.");
+        await _runtime.ListChildrenAsync(folderId, ct).ConfigureAwait(false);
+
         var batch = new Batch();
         var result = new List<PlaceholderInfo>();
         try
@@ -75,7 +86,7 @@ public sealed class PlaceholderEngine : ISyncHost
                 var folder = _state.GetByItem(folderId);
                 if (folder is not { IsFolder: true })
                     throw new InvalidOperationException($"Folder {folderId} has no local placeholder.");
-                var children = _runtime.ListChildrenAsync(folderId).GetAwaiter().GetResult();
+                var children = _runtime.GetChildren(folderId);
                 var readOnly = ReadOnlySpaces();
 
                 _state.SetPopulated(folder.Path, true);
@@ -88,11 +99,13 @@ public sealed class PlaceholderEngine : ISyncHost
                 foreach (var child in children.Where(c => _state.GetByItem(c.Id) is not null))
                     Guard(child.Id, batch, () => ApplyUpsert(null, child, readOnly, batch));
                 foreach (var child in children.Where(c => _state.GetByItem(c.Id) is null))
-                {
-                    var (info, entry) = Plan(folder, child, readOnly, batch);
-                    _state.Upsert(entry); // Windows creates it from the result
-                    result.Add(info);
-                }
+                    Guard(child.Id, batch, () =>
+                    {
+                        var (info, entry) = Plan(folder, child, readOnly, batch);
+                        _state.Upsert(entry); // Windows creates it from the result
+                        result.Add(info);
+                        if (!child.IsFolder && _runtime.IsPinned(child.Id)) batch.ContentNeeded.Add(entry.Path);
+                    });
             }
         }
         finally
@@ -101,6 +114,13 @@ public sealed class PlaceholderEngine : ISyncHost
         }
         return result;
     }
+
+    /// <summary>
+    /// Synchronous <see cref="PopulateAsync"/> for a FETCH_PLACEHOLDERS callback thread. Blocks while the folder is
+    /// listed, but never while holding the engine lock. Must not be called from an engine or provider callback.
+    /// </summary>
+    public IReadOnlyList<PlaceholderInfo> Populate(string folderId) =>
+        PopulateAsync(folderId).GetAwaiter().GetResult();
 
     /// <summary>Local-only paths (kept after a remote delete) that must be uploaded as new items, ordered by path.</summary>
     public IReadOnlyList<string> UnsyncedLocalPaths() => _state.UnsyncedPaths();
@@ -149,6 +169,8 @@ public sealed class PlaceholderEngine : ISyncHost
     private void ApplySpaces(IReadOnlyList<SpaceView> spaces, Batch batch)
     {
         var wanted = spaces.Select(v => v.Space.RootId).ToHashSet(StringComparer.Ordinal);
+        var spaceIds = spaces.Select(v => v.Space.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var gone in _appliedReadOnly.Keys.Where(id => !spaceIds.Contains(id)).ToList()) _appliedReadOnly.Remove(gone);
         foreach (var top in _state.Children(""))
             if (top.ItemId is not null && !wanted.Contains(top.ItemId))
                 Guard(top.ItemId, batch, () => RemoveLocal(top.Path, batch));
@@ -289,7 +311,13 @@ public sealed class PlaceholderEngine : ISyncHost
         }
 
         var empty = true;
-        foreach (var child in _fs.GetChildren(path)) empty &= RemoveLocal(child.Path, batch);
+        // Disk names may differ in case from the stored ones: address children by their stored path when known.
+        foreach (var child in _fs.GetChildren(path))
+        {
+            var name = RelPath.Name(child.Path);
+            var known = _state.FindChild(path, name);
+            empty &= RemoveLocal(RelPath.Combine(path, known?.LocalName ?? name), batch);
+        }
         // Entries whose local item is gone were not visited above.
         foreach (var e in _state.Children(path))
             if (_fs.GetEntry(e.Path) is null) _state.RemoveSubtree(e.Path);
@@ -330,7 +358,9 @@ public sealed class PlaceholderEngine : ISyncHost
         {
             var suffix = n == 1 ? $" ({tag})" : $" ({tag} {n})";
             var max = WindowsNames.MaxComponentLength - suffix.Length - ext.Length;
-            var candidate = (stem.Length > max ? stem[..Math.Max(max, 0)] : stem) + suffix + ext;
+            var cut = stem.Length > max ? stem[..Math.Max(max, 0)] : stem;
+            if (cut.Length > 0 && char.IsHighSurrogate(cut[^1])) cut = cut[..^1];
+            var candidate = cut + suffix + ext;
             if (IsFree(parentPath, candidate, selfPath, batch)) return candidate;
         }
     }
@@ -347,8 +377,15 @@ public sealed class PlaceholderEngine : ISyncHost
             if (_state.Get(sibling.Path) is not null) return false;
         }
         // The folder being populated is not enumerated (on Windows that would ask for its placeholders again).
-        return parentPath == batch.Populating
-            || !_fs.GetChildren(parentPath).Any(f => Clashes(f.Path) && _state.Get(f.Path) is null);
+        // Disk siblings count only when no stored entry has their name key (stored ones were checked above; their
+        // disk name may differ in case).
+        if (parentPath == batch.Populating) return true;
+        var stored = _state.Children(parentPath).Select(e => NameKey.Of(e.LocalName)).ToHashSet(StringComparer.Ordinal);
+        return !_fs.GetChildren(parentPath).Any(f =>
+        {
+            var k = NameKey.Of(RelPath.Name(f.Path));
+            return k == key && !stored.Contains(k);
+        });
     }
 
     // ----- helpers -----
@@ -377,7 +414,7 @@ public sealed class PlaceholderEngine : ISyncHost
         {
             work();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        catch (Exception ex)
         {
             batch.Failures.Add((itemId, ex));
         }

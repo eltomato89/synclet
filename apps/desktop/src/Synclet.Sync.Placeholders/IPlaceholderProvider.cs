@@ -17,6 +17,11 @@ public sealed record PlaceholderInfo(
 /// Placeholder operations (files on demand). Windows: Cloud Files API; tests: an in-memory simulation. Paths are
 /// <see cref="RelPath"/> paths. The engine's own operations must not be reported back as local changes.
 /// </summary>
+/// <remarks>
+/// Contract: every call is made while the engine holds its lock. The provider, and the Cloud Files callbacks its
+/// operations cause (NOTIFY_RENAME/DELETE echoes, FETCH_PLACEHOLDERS), must never call back into the engine
+/// synchronously; they may queue work for later.
+/// </remarks>
 public interface IPlaceholderProvider
 {
     /// <summary>Creates a dehydrated, in-sync placeholder named <c>info.Name</c> in <paramref name="parentPath"/>.</summary>

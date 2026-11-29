@@ -359,6 +359,117 @@ public sealed class PlaceholderEngineTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task Host_callback_is_applied_while_a_slow_first_listing_runs()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Start();
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _view.ListGate = gate.Task;
+
+        var ct = TestContext.Current.CancellationToken;
+        var populate = _engine.PopulateAsync("d1", ct);
+        Assert.False(populate.IsCompleted);
+        var inFolder = Add(File("f1", "d1", "a.txt")); // committed while the listing runs
+        var elsewhere = Add(File("f2", Root, "b.txt"));
+        var callback = Task.Run(() => _engine.OnRemoteChanged([new ItemChange(null, inFolder), new ItemChange(null, elsewhere)]), ct);
+
+        await callback.WaitAsync(TimeSpan.FromSeconds(30), ct); // throws TimeoutException when blocked by the listing
+        Assert.NotNull(_fs.Find($"{Top}/b.txt"));
+        Assert.Null(_state.GetByItem("f1")); // folder not populated yet
+        gate.SetResult();
+        var infos = await populate;
+        Assert.Equal(["f1"], infos.Select(i => i.Id));
+        Assert.Equal($"{Top}/Docs/a.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public void Remote_delete_matches_disk_names_that_differ_in_case()
+    {
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Start();
+        Open("d1");
+        _fs.UserRename($"{Top}/Docs/a.txt", $"{Top}/Docs/A.TXT");
+        _fs.UserRename($"{Top}/Docs", $"{Top}/DOCS");
+
+        _engine.OnRemoteChanged([new ItemChange(folder, null)]);
+
+        Assert.Null(_fs.Find($"{Top}/Docs"));
+        Assert.Empty(_engine.UnsyncedLocalPaths());
+        Assert.Null(_state.GetByItem("f1"));
+    }
+
+    [Fact]
+    public void Case_only_rename_ignores_disk_case_of_the_item_itself()
+    {
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        _fs.UserRename($"{Top}/a.txt", $"{Top}/A.TXT");
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Name = "A.txt" }))]);
+
+        Assert.Equal($"{Top}/A.txt", _state.GetByItem("f1")!.Path);
+        Assert.Equal($"{Top}/A.txt", _fs.Find($"{Top}/A.txt")!.Path);
+    }
+
+    [Fact]
+    public void Move_into_read_only_space_moves_and_sets_read_only()
+    {
+        _view.Spaces.Add(Space("r_team", "tr", "Team", canWrite: false));
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        _ph.Calls.Clear();
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { ParentId = "tr", SpaceId = "r_team" }))]);
+
+        Assert.Equal([$"Move {Top}/a.txt -> Team/a.txt", "SetReadOnly Team/a.txt True"], _ph.Calls);
+        Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
+    }
+
+    [Fact]
+    public void Populate_announces_pinned_new_files()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Add(Folder("d2", "d1", "Sub"));
+        Start();
+        _view.Pins.Add("d1");
+
+        Open("d1");
+
+        Assert.Equal([$"{Top}/Docs/a.txt"], _contentNeeded);
+    }
+
+    [Fact]
+    public void Suffixed_long_name_does_not_split_a_surrogate_pair()
+    {
+        var name = new string('x', 241) + "😀y.txt";
+        Add(File("first", Root, name));
+        Add(File("zz-abcdef", Root, name.ToUpperInvariant()));
+        Start();
+
+        Assert.Equal($"{Top}/{new string('X', 241)} (abcdef).TXT", _state.GetByItem("zz-abcdef")!.Path);
+    }
+
+    [Fact]
+    public void Failing_change_is_reported_and_the_batch_continues()
+    {
+        var failures = new List<string>();
+        var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Create Meine Dateien/bad.txt"), _state, _view, new FixedTime(T0));
+        engine.ApplyFailed += (id, _) => failures.Add(id);
+        engine.RefreshSpaces();
+        foreach (var info in engine.Populate(Root)) _ph.Create(Top, info);
+
+        engine.OnRemoteChanged([
+            new ItemChange(null, Add(File("bad", Root, "bad.txt"))),
+            new ItemChange(null, Add(File("good", Root, "good.txt")))]);
+
+        Assert.Equal(["bad"], failures);
+        Assert.Null(_state.GetByItem("bad"));
+        Assert.NotNull(_fs.Find($"{Top}/good.txt"));
+    }
+
     // ----- harness -----
 
     /// <summary>Applies the spaces and opens the personal space root (as Explorer would).</summary>
@@ -390,6 +501,33 @@ public sealed class PlaceholderEngineTests : IDisposable
 
     private static ItemRecord File(string id, string parent, string name, long size = 5, string space = SyncIds.PersonalSpace) =>
         new(id, space, parent, name, false, size, 1, "e1", "v1", null, T0, T0, new SyncCapabilities(), false);
+
+    /// <summary>Throws (not an IOException) on the first call whose record matches.</summary>
+    private sealed class ThrowingOnce(FakePlaceholders inner, string failOn) : IPlaceholderProvider
+    {
+        private bool _thrown;
+
+        private void Check(string call)
+        {
+            if (_thrown || call != failOn) return;
+            _thrown = true;
+            throw new InvalidOperationException("boom");
+        }
+
+        public void Create(string parentPath, PlaceholderInfo info)
+        {
+            Check($"Create {RelPath.Combine(parentPath, info.Name)}");
+            inner.Create(parentPath, info);
+        }
+
+        public void Update(string path, PlaceholderInfo info, bool dehydrate) => inner.Update(path, info, dehydrate);
+        public void Move(string fromPath, string toPath) => inner.Move(fromPath, toPath);
+        public void Delete(string path) => inner.Delete(path);
+        public void Revert(string path) => inner.Revert(path);
+        public void ConvertToPlaceholder(string path, PlaceholderInfo info) => inner.ConvertToPlaceholder(path, info);
+        public void SetReadOnly(string path, bool readOnly) => inner.SetReadOnly(path, readOnly);
+        public void SetInSync(string path, bool inSync) => inner.SetInSync(path, inSync);
+    }
 
     private sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {

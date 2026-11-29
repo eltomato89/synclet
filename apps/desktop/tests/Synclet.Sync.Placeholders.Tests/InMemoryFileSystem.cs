@@ -59,6 +59,9 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         _nodes[path] = new Node { Path = path, IsFolder = true };
     }
 
+    /// <summary>Renames on disk only (e.g. a case change not yet seen by the engine); times stay.</summary>
+    public void UserRename(string from, string to) => Move(from, to);
+
     /// <summary>Opens the file (hydrates a placeholder) and returns its text.</summary>
     public string ReadText(string path)
     {

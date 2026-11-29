@@ -1,4 +1,5 @@
 using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.Naming;
 using Synclet.Sync.Core.State;
 
 namespace Synclet.Sync.Placeholders.Tests;
@@ -90,13 +91,21 @@ public sealed class FakeAccountView : IAccountView
     public HashSet<string> Pins { get; } = new(StringComparer.Ordinal);
     public List<SpaceView> Spaces { get; } = [];
     public List<string> Listed { get; } = [];
+    /// <summary>When set, listings wait for it (a slow first listing on the server).</summary>
+    public Task? ListGate { get; set; }
 
-    public Task<IReadOnlyList<ItemRecord>> ListChildrenAsync(string folderId, CancellationToken ct = default)
+    public async Task<IReadOnlyList<ItemRecord>> ListChildrenAsync(string folderId, CancellationToken ct = default)
     {
-        Listed.Add(folderId);
-        IReadOnlyList<ItemRecord> children = Items.Values.Where(i => i.ParentId == folderId).ToList();
-        return Task.FromResult(children);
+        lock (Listed) Listed.Add(folderId);
+        if (ListGate is { } gate) await gate.WaitAsync(ct);
+        return GetChildren(folderId);
     }
+
+    /// <summary>Ordered like the state database: by name key, then id.</summary>
+    public IReadOnlyList<ItemRecord> GetChildren(string folderId) =>
+        Items.Values.Where(i => i.ParentId == folderId)
+            .OrderBy(i => NameKey.Of(i.Name), StringComparer.Ordinal).ThenBy(i => i.Id, StringComparer.Ordinal)
+            .ToList();
 
     public ItemRecord? GetItem(string id) => Items.GetValueOrDefault(id);
 
