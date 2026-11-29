@@ -3,7 +3,9 @@ namespace Synclet.Sync.Core.Engine;
 /// <summary>
 /// Per-key debounce: <see cref="Touch"/> (re)arms a key, which fires once no touch came for <c>quiet</c>, but at
 /// the latest <c>max</c> after its first touch (a file that is written continuously still gets uploaded). After
-/// firing, the next touch starts over. <c>fire</c> runs on a timer thread, outside the internal lock.
+/// firing, the next touch starts over. <c>fire</c> runs on a timer thread (or in <see cref="Touch"/> when a key is
+/// touched at its max deadline), outside the internal lock. An exception of <c>fire</c> goes to <c>onError</c>
+/// (an unhandled exception in a timer callback would end the process).
 /// </summary>
 public sealed class Debouncer<TKey> : IDisposable where TKey : notnull
 {
@@ -18,17 +20,20 @@ public sealed class Debouncer<TKey> : IDisposable where TKey : notnull
     private readonly TimeSpan _max;
     private readonly TimeProvider _time;
     private readonly Action<TKey> _fire;
+    private readonly Action<Exception>? _onError;
     private readonly Dictionary<TKey, Entry> _entries;
     private readonly object _gate = new();
     private bool _disposed;
 
-    public Debouncer(TimeSpan quiet, TimeSpan max, TimeProvider time, Action<TKey> fire, IEqualityComparer<TKey>? comparer = null)
+    public Debouncer(TimeSpan quiet, TimeSpan max, TimeProvider time, Action<TKey> fire, Action<Exception>? onError = null,
+        IEqualityComparer<TKey>? comparer = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(max, quiet);
         _quiet = quiet;
         _max = max;
         _time = time;
         _fire = fire;
+        _onError = onError;
         _entries = new Dictionary<TKey, Entry>(comparer);
     }
 
@@ -63,7 +68,7 @@ public sealed class Debouncer<TKey> : IDisposable where TKey : notnull
             _entries.Remove(key);
             entry.Timer!.Dispose();
         }
-        _fire(key);
+        Fire(key);
     }
 
     private void OnTimer(TKey key, Entry entry)
@@ -82,7 +87,19 @@ public sealed class Debouncer<TKey> : IDisposable where TKey : notnull
             _entries.Remove(key);
             entry.Timer!.Dispose();
         }
-        _fire(key);
+        Fire(key);
+    }
+
+    private void Fire(TKey key)
+    {
+        try
+        {
+            _fire(key);
+        }
+        catch (Exception e)
+        {
+            try { _onError?.Invoke(e); } catch { /* nothing left to report to */ }
+        }
     }
 
     /// <summary>Drops every pending key without firing.</summary>

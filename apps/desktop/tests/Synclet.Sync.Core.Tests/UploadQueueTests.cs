@@ -46,8 +46,8 @@ public sealed class UploadQueueTests : IAsyncDisposable
 
     private UploadQueue Queue => _queue ??= new UploadQueue(_server, _db, _time, "DevTux", "Linux");
 
-    private void Run() => _run = Queue.RunAsync(
-        r => _done.Writer.WriteAsync(r).AsTask(),
+    private void Run(Func<UploadResult, Task>? completed = null) => _run = Queue.RunAsync(
+        completed ?? (r => _done.Writer.WriteAsync(r).AsTask()),
         (r, e) => _failed.Writer.WriteAsync((r, e)).AsTask(),
         _stop.Token);
 
@@ -364,6 +364,165 @@ public sealed class UploadQueueTests : IAsyncDisposable
         await WaitEmptyAsync();
     }
 
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable, SyncErrorCodes.SpaceUnavailable)]
+    [InlineData(HttpStatusCode.InsufficientStorage, SyncErrorCodes.InsufficientStorage)]
+    public async Task Unavailable_space_or_full_storage_waits_without_giving_up(HttpStatusCode status, string code)
+    {
+        var blocked = new List<string>();
+        Queue.Blocked += (r, e) => { lock (blocked) blocked.Add($"{r.Key} {(int)e.Status} {e.Code}"); };
+        var fails = MaxAttemptsPlus2;
+        _server.BeforeCall = c =>
+        {
+            if (fails > 0 && c.StartsWith("upload", StringComparison.Ordinal))
+            {
+                fails--;
+                throw Error(status, code);
+            }
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        for (var i = 0; i < MaxAttemptsPlus2; i++)
+        {
+            await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(300), Ct);
+            var row = _db.GetUploadByKey("k1")!;
+            Assert.Equal(0, row.Attempts);
+            Assert.Equal(code, row.LastError);
+            _clock.Advance(TimeSpan.FromSeconds(300));
+        }
+        var result = await NextResultAsync();
+
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+        Assert.Equal(MaxAttemptsPlus2 + 1, Uploads("upload"));
+        lock (blocked) Assert.Equal(Enumerable.Repeat($"k1 {(int)status} {code}", MaxAttemptsPlus2), blocked);
+        Assert.False(_failed.Reader.TryRead(out _));
+        await WaitEmptyAsync();
+    }
+
+    private const int MaxAttemptsPlus2 = UploadQueue.MaxAttempts + 2;
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, SyncErrorCodes.InvalidRequest)]
+    [InlineData(HttpStatusCode.MethodNotAllowed, null)]
+    [InlineData(HttpStatusCode.Conflict, SyncErrorCodes.InvalidMove)]
+    [InlineData(HttpStatusCode.Gone, null)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, null)]
+    public async Task Other_client_errors_fail_immediately(HttpStatusCode status, string? code)
+    {
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload", StringComparison.Ordinal)) throw Error(status, code);
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var (_, error) = await NextFailureAsync();
+
+        Assert.Equal(status, error.Status);
+        Assert.Equal(1, Uploads("upload"));
+        await WaitEmptyAsync();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout, null)]
+    [InlineData(HttpStatusCode.NotFound, SyncErrorCodes.NotFound)]
+    [InlineData(HttpStatusCode.TooManyRequests, SyncErrorCodes.RateLimited)]
+    public async Task Retryable_client_errors_back_off(HttpStatusCode status, string? code)
+    {
+        var fails = 1;
+        _server.BeforeCall = c =>
+        {
+            if (fails > 0 && c.StartsWith("upload", StringComparison.Ordinal))
+            {
+                fails--;
+                throw Error(status, code);
+            }
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        Assert.Equal(1, _db.GetUploadByKey("k1")!.Attempts);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        await NextResultAsync();
+
+        Assert.Equal(2, Uploads("upload"));
+        Assert.False(_failed.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task Raw_network_errors_are_retried()
+    {
+        var errors = new Queue<Exception>([new HttpRequestException("reset"), new TaskCanceledException("timeout")]);
+        _server.BeforeCall = c =>
+        {
+            if (errors.Count > 0 && c.StartsWith("upload", StringComparison.Ordinal)) throw errors.Dequeue();
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(4), Ct);
+        _clock.Advance(TimeSpan.FromSeconds(4));
+        await NextResultAsync();
+
+        Assert.Equal(3, Uploads("upload"));
+    }
+
+    [Fact]
+    public async Task Superseded_entry_that_fails_is_not_reported()
+    {
+        var path = LocalFile("Bericht.docx", "erste Fassung");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async _ =>
+        {
+            if (entered.Task.IsCompleted) return;
+            entered.TrySetResult();
+            await release.Task;
+            throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+
+        Run();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+        release.SetResult();
+        var result = await NextResultAsync();
+
+        Assert.Equal("erste Fassung", _server.ContentText(result.Item.Id));
+        Assert.False(_failed.Reader.TryRead(out _));
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Throwing_callback_does_not_stop_the_queue()
+    {
+        var errors = Channel.CreateUnbounded<Exception>();
+        Queue.CallbackError += e => errors.Writer.TryWrite(e);
+        var handlerThrew = false;
+        Queue.Changed += () =>
+        {
+            if (handlerThrew) return;
+            handlerThrew = true;
+            throw new InvalidOperationException("handler");
+        };
+        Queue.Enqueue(New("k1", "root", "a.txt", LocalFile("a.txt", "a")));
+
+        Run(_ => throw new InvalidOperationException("callback"));
+        // The Changed handler fails once (on Enqueue), the completed callback on every upload.
+        while ((await errors.Reader.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct)).Message != "callback") { }
+        await WaitEmptyAsync();
+        Queue.Enqueue(New("k2", "root", "b.txt", LocalFile("b.txt", "b")));
+        await WaitEmptyAsync();
+
+        Assert.Equal(["upload root/a.txt fail", "upload root/b.txt fail"], _server.Calls);
+        Assert.False(_run!.IsCompleted);
+        Assert.True(handlerThrew);
+    }
+
     [Fact]
     public async Task Missing_local_file_drops_entry()
     {
@@ -596,6 +755,20 @@ public sealed class DebouncerTests
         Assert.Equal(["a"], _fired);
         _time.Advance(TimeSpan.FromSeconds(1));
         Assert.Equal(["a", "b"], _fired);
+    }
+
+    [Fact]
+    public void Exception_in_fire_goes_to_on_error()
+    {
+        var errors = new List<Exception>();
+        using var debouncer = new Debouncer<string>(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(15), _time,
+            k => throw new InvalidOperationException(k), errors.Add);
+        debouncer.Touch("a");
+        _time.Advance(TimeSpan.FromSeconds(2));
+        debouncer.Touch("b");
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal(["a", "b"], errors.Select(e => e.Message));
     }
 
     [Fact]

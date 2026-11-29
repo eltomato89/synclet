@@ -26,8 +26,18 @@ public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem
 /// <summary>
 /// Persistent upload queue (rows in <see cref="SyncStateDb"/>, so it survives restarts). <see cref="RunAsync"/>
 /// is the single dispatcher: at most <see cref="Parallelism"/> uploads at once, never two of the same key.
-/// Transient failures back off <c>min(2 s · 2^n, 300 s)</c> and give up after <see cref="MaxAttempts"/> attempts;
-/// 413, <c>400 invalid_name</c> and 403 give up at once. A local file that no longer exists drops its entry.
+/// Failure handling:
+/// <list type="bullet">
+/// <item><c>503 space_unavailable</c> and <c>507</c>: retried every 300 s without limit (no attempt counted),
+/// reported through <see cref="Blocked"/>.</item>
+/// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, 412 and 429 (e.g. 413, 403,
+/// <c>400 invalid_name</c>): given up at once.</item>
+/// <item>Everything else (transport, 5xx, 408, 429, a 404/412 left over, unreadable local file): back off
+/// <c>min(2 s · 2^n, 300 s)</c>, given up after <see cref="MaxAttempts"/> attempts.</item>
+/// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
+/// </list>
+/// A local file that no longer exists drops its entry. Giving up calls <c>failed</c> (unless a newer request of
+/// the key replaced the entry meanwhile) and removes the entry.
 /// </summary>
 public sealed class UploadQueue
 {
@@ -35,6 +45,8 @@ public sealed class UploadQueue
     public const int MaxAttempts = 10;
     public static readonly TimeSpan BackoffBase = TimeSpan.FromSeconds(2);
     public static readonly TimeSpan BackoffMax = TimeSpan.FromSeconds(300);
+    /// <summary>Retry interval while the target space or the server storage is unavailable.</summary>
+    public static readonly TimeSpan BlockedRetry = TimeSpan.FromSeconds(300);
 
     private const string KindNew = "new";
     private const string KindReplace = "replace";
@@ -63,6 +75,18 @@ public sealed class UploadQueue
     /// <summary>Raised (on any thread) when <see cref="Pending"/> may have changed.</summary>
     public event Action? Changed;
 
+    /// <summary>
+    /// An upload waits for its space (<c>503 space_unavailable</c>) or for server storage (<c>507</c>) and is
+    /// retried every <see cref="BlockedRetry"/>; the platform shows this as a sync problem.
+    /// </summary>
+    public event Action<UploadRequest, SyncApiException>? Blocked;
+
+    /// <summary>
+    /// A <c>completed</c>/<c>failed</c> callback or an event handler threw. The queue goes on: the entry is still
+    /// completed or given up as decided, so a faulty callback neither stops the dispatcher nor repeats the upload.
+    /// </summary>
+    public event Action<Exception>? CallbackError;
+
     /// <summary>Queued uploads, including running ones.</summary>
     public int Pending => _db.PendingUploadCount();
 
@@ -79,13 +103,14 @@ public sealed class UploadQueue
             throw new ArgumentException("A replacement needs the BaseEtag.", nameof(request));
         lock (_gate) Store(request);
         Wake();
-        Changed?.Invoke();
+        Raise(() => Changed?.Invoke());
     }
 
     /// <summary>
     /// Runs the queue until <paramref name="ct"/> is cancelled (then returns after the running uploads stopped;
     /// cancelled ones stay queued). <paramref name="completed"/> runs before the entry is removed, so a crash in
     /// between repeats the upload, which then resolves to the same item. A 401 throws (the entry stays queued).
+    /// Exceptions of the callbacks are caught per entry and reported through <see cref="CallbackError"/>.
     /// </summary>
     public async Task RunAsync(Func<UploadResult, Task> completed, Func<UploadRequest, SyncApiException, Task> failed,
         CancellationToken ct)
@@ -158,10 +183,16 @@ public sealed class UploadQueue
         {
             throw;
         }
+        catch (SyncApiException e) when (IsBlocked(e))
+        {
+            _db.DeferUpload(row.Id, ErrorText(e), _time.GetUtcNow() + BlockedRetry);
+            Raise(() => Blocked?.Invoke(request, e));
+            Wake();
+            return;
+        }
         catch (SyncApiException e) when (IsPermanent(e))
         {
-            await failed(request, e).ConfigureAwait(false);
-            Remove(row);
+            await GiveUpAsync(row, request, e, failed).ConfigureAwait(false);
             return;
         }
         catch (SyncApiException e)
@@ -169,21 +200,30 @@ public sealed class UploadQueue
             await RetryOrFailAsync(row, request, e, failed).ConfigureAwait(false);
             return;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException
+                                      or System.Text.Json.JsonException or OperationCanceledException)
         {
-            // Locked or unreadable local file: retried like a transient error.
+            // Unreadable or locked local file, or a network/response error that escaped the API client's
+            // wrapping (e.g. a timeout surfacing as OperationCanceledException): retried like a transport error.
             await RetryOrFailAsync(row, request, SyncApiException.Transport(e), failed).ConfigureAwait(false);
             return;
         }
 
-        await completed(result).ConfigureAwait(false);
+        try
+        {
+            await completed(result).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            Raise(() => CallbackError?.Invoke(e));
+        }
         lock (_gate)
         {
             Rebase(row, result);
             _db.CompleteUpload(row.Id);
         }
         _conflictNames.TryRemove(row.Id, out _);
-        Changed?.Invoke();
+        Raise(() => Changed?.Invoke());
         Wake();
     }
 
@@ -194,7 +234,7 @@ public sealed class UploadQueue
     private void Rebase(UploadRow done, UploadResult result)
     {
         if (result.ServerVersionOf is not null || result.Item.ContentEtag is null) return;
-        var next = _db.NextDueUploads(DateTimeOffset.MaxValue, int.MaxValue).FirstOrDefault(r => r.Key == done.Key);
+        var next = _db.GetUploadByKey(done.Key);
         if (next is null || next.Id == done.Id || next.ItemId != done.ItemId || next.BaseEtag != done.BaseEtag) return;
         Store(new UploadRequest(next.Key, result.Item.Id, result.Item.ParentId, result.Item.Name, next.LocalPath,
             result.Item.ContentEtag));
@@ -205,25 +245,63 @@ public sealed class UploadQueue
     {
         if (row.Attempts + 1 >= MaxAttempts)
         {
-            await failed(request, error).ConfigureAwait(false);
-            Remove(row);
+            await GiveUpAsync(row, request, error, failed).ConfigureAwait(false);
             return;
         }
         var wait = Backoff(row.Attempts);
         if (error.RetryAfter is { } after && after > wait) wait = after < BackoffMax ? after : BackoffMax;
-        _db.FailUpload(row.Id, error.Code ?? error.Message, _time.GetUtcNow() + wait);
+        _db.FailUpload(row.Id, ErrorText(error), _time.GetUtcNow() + wait);
         Wake();
     }
 
+    /// <summary>Reports the failure (unless a newer request replaced the entry) and removes the entry.</summary>
+    private async Task GiveUpAsync(UploadRow row, UploadRequest request, SyncApiException error,
+        Func<UploadRequest, SyncApiException, Task> failed)
+    {
+        if (_db.GetUploadByKey(row.Key)?.Id == row.Id)
+        {
+            try
+            {
+                await failed(request, error).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                Raise(() => CallbackError?.Invoke(e));
+            }
+        }
+        Remove(row);
+    }
+
+    /// <summary>The space is not mounted (503 space_unavailable) or the server storage is full (507): wait, never give up.</summary>
+    private static bool IsBlocked(SyncApiException e) => e.IsSpaceUnavailable || e.Status == HttpStatusCode.InsufficientStorage;
+
+    /// <summary>A 4xx that a retry cannot fix (401 is handled before; 404 and 412 have their own paths).</summary>
     private static bool IsPermanent(SyncApiException e) =>
-        e.Status is HttpStatusCode.RequestEntityTooLarge or HttpStatusCode.Forbidden
-        || (e.Status == HttpStatusCode.BadRequest && e.Code == SyncErrorCodes.InvalidName);
+        (int)e.Status is >= 400 and < 500
+        && e.Status is not (HttpStatusCode.Unauthorized or HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
+            or HttpStatusCode.PreconditionFailed or HttpStatusCode.TooManyRequests)
+        && !(e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict);
+
+    private static string ErrorText(SyncApiException e) => e.Code ?? e.Message;
+
+    /// <summary>Runs an event handler; its exception goes to <see cref="CallbackError"/> (whose own exception is dropped).</summary>
+    private void Raise(Action raise)
+    {
+        try
+        {
+            raise();
+        }
+        catch (Exception e)
+        {
+            try { CallbackError?.Invoke(e); } catch { /* nothing left to report to */ }
+        }
+    }
 
     private void Remove(UploadRow row)
     {
         _db.CompleteUpload(row.Id); // a no-op when the row was superseded meanwhile
         _conflictNames.TryRemove(row.Id, out _);
-        Changed?.Invoke();
+        Raise(() => Changed?.Invoke());
         Wake();
     }
 
