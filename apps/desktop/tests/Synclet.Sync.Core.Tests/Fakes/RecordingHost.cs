@@ -1,0 +1,38 @@
+using Synclet.Sync.Core.Hosting;
+
+namespace Synclet.Sync.Core.Tests.Fakes;
+
+/// <summary>An <see cref="ISyncHost"/> that records every notification.</summary>
+public sealed class RecordingHost : ISyncHost
+{
+    private readonly object _gate = new();
+
+    public List<IReadOnlyList<SpaceView>> SpaceEvents { get; } = [];
+    public List<IReadOnlyList<ItemChange>> ChangeEvents { get; } = [];
+
+    /// <summary>All reported item changes, flattened.</summary>
+    public List<ItemChange> Changes
+    {
+        get { lock (_gate) return ChangeEvents.SelectMany(e => e).ToList(); }
+    }
+
+    public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces)
+    {
+        lock (_gate) SpaceEvents.Add(spaces);
+    }
+
+    public void OnRemoteChanged(IReadOnlyList<ItemChange> changes)
+    {
+        if (changes.Count == 0) throw new InvalidOperationException("OnRemoteChanged with an empty list");
+        lock (_gate) ChangeEvents.Add(changes);
+    }
+
+    public void Clear()
+    {
+        lock (_gate)
+        {
+            SpaceEvents.Clear();
+            ChangeEvents.Clear();
+        }
+    }
+}
