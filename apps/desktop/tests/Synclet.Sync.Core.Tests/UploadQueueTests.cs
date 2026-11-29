@@ -427,6 +427,7 @@ public sealed class UploadQueueTests : IAsyncDisposable
     [Theory]
     [InlineData(HttpStatusCode.RequestTimeout, null)]
     [InlineData(HttpStatusCode.NotFound, SyncErrorCodes.NotFound)]
+    [InlineData(HttpStatusCode.Locked, null)]
     [InlineData(HttpStatusCode.TooManyRequests, SyncErrorCodes.RateLimited)]
     public async Task Retryable_client_errors_back_off(HttpStatusCode status, string? code)
     {
@@ -469,6 +470,30 @@ public sealed class UploadQueueTests : IAsyncDisposable
         await NextResultAsync();
 
         Assert.Equal(3, Uploads("upload"));
+    }
+
+    [Fact]
+    public async Task Error_during_shutdown_costs_no_attempt()
+    {
+        var called = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCall = c =>
+        {
+            if (!c.StartsWith("upload", StringComparison.Ordinal)) return;
+            _stop.Cancel();
+            called.TrySetResult();
+            throw new HttpRequestException("connection torn down");
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        await called.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await StopAsync(); // waits for the worker
+
+        var row = _db.GetUploadByKey("k1")!;
+        Assert.Equal(0, row.Attempts);
+        Assert.Null(row.LastError);
+        Assert.Equal(1, Uploads("upload"));
+        Assert.False(_failed.Reader.TryRead(out _));
     }
 
     [Fact]

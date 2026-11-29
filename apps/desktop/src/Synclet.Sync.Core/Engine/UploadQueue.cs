@@ -30,9 +30,9 @@ public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem
 /// <list type="bullet">
 /// <item><c>503 space_unavailable</c> and <c>507</c>: retried every 300 s without limit (no attempt counted),
 /// reported through <see cref="Blocked"/>.</item>
-/// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, 412 and 429 (e.g. 413, 403,
+/// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, 412, 423 and 429 (e.g. 413, 403,
 /// <c>400 invalid_name</c>): given up at once.</item>
-/// <item>Everything else (transport, 5xx, 408, 429, a 404/412 left over, unreadable local file): back off
+/// <item>Everything else (transport, 5xx, 408, 423, 429, a 404/412 left over, unreadable local file): back off
 /// <c>min(2 s · 2^n, 300 s)</c>, given up after <see cref="MaxAttempts"/> attempts.</item>
 /// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
 /// </list>
@@ -170,9 +170,9 @@ public sealed class UploadQueue
         {
             result = await UploadAsync(row, ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception) when (ct.IsCancellationRequested)
         {
-            return; // stays queued
+            return; // shutting down: whatever surfaced (cancellation, a torn connection) costs no attempt; stays queued
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -279,7 +279,7 @@ public sealed class UploadQueue
     private static bool IsPermanent(SyncApiException e) =>
         (int)e.Status is >= 400 and < 500
         && e.Status is not (HttpStatusCode.Unauthorized or HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
-            or HttpStatusCode.PreconditionFailed or HttpStatusCode.TooManyRequests)
+            or HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked or HttpStatusCode.TooManyRequests)
         && !(e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict);
 
     private static string ErrorText(SyncApiException e) => e.Code ?? e.Message;
