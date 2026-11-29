@@ -42,6 +42,7 @@ exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (defau
 
 ```bash
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+apps/desktop/scripts/windows-remote.sh integration   # Synclet.Sync.Windows.Tests in the logged-on user's desktop session (scheduled task)
 apps/desktop/scripts/windows-remote.sh publish   # self-contained win-x64 publish into apps/desktop/out/windows/ (SKIP_TESTS=1 skips the tests)
 ```
 

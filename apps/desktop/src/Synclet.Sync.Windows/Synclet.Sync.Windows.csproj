@@ -7,6 +7,9 @@
     <PackageReference Include="Vanara.PInvoke.CldApi" Version="4.2.1" />
   </ItemGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Synclet.Sync.Windows.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\Synclet.Sync.Core\Synclet.Sync.Core.csproj" />
     <ProjectReference Include="..\Synclet.Sync.Placeholders\Synclet.Sync.Placeholders.csproj" />
   </ItemGroup>
