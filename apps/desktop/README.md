@@ -10,9 +10,16 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | --- | --- |
 | `src/Synclet.Sync.Core` | Platform-neutral sync core (no platform APIs): naming rules, ignore rules, conflict names, space names, Windows name mapping; API client, state and engine follow |
 | `src/Synclet.Sync.Linux` | libfuse3 low-level binding (P/Invoke): structures, session, dispatcher, `IFuseFileSystem` |
+| `src/Synclet.Sync.Placeholders` | Platform-neutral placeholder logic (remote to local, local to remote, save patterns), tested with an in-memory file system |
+| `src/Synclet.Sync.Windows` | Cloud Files API binding (Vanara), Windows only |
+| `src/Synclet.Desktop.UI` | Avalonia UI shared by the Linux and Windows clients |
+| `src/Synclet.Windows.App` | The Windows process (tray, engine in the same process), WinExe |
 | `spike/Synclet.FuseSpike` | Mounts an in-memory tree through that binding; used to prove the approach |
 | `tests/Synclet.Sync.Core.Tests` | Unit tests of the core; run on Linux and Windows |
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
+| `tests/Synclet.Sync.Placeholders.Tests`, `tests/Synclet.Desktop.UI.Tests` | Platform-neutral; run on Linux and Windows |
+| `tests/Synclet.Sync.Windows.Tests` | Windows only |
+| `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`) |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
 ## Build and test
@@ -35,9 +42,13 @@ exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (defau
 
 ```bash
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+apps/desktop/scripts/windows-remote.sh publish   # self-contained win-x64 publish into apps/desktop/out/windows/ (SKIP_TESTS=1 skips the tests)
 ```
 
-CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (with libfuse3) and Windows.
+The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the
+neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.
+
+CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution).
 
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
 

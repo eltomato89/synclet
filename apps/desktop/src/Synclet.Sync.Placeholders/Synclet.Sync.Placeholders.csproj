@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Synclet.Sync.Placeholders</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Synclet.Sync.Core\Synclet.Sync.Core.csproj" />
+  </ItemGroup>
+</Project>

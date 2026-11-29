@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Runs the desktop tests on the Windows build server against the CURRENT working tree
+# Runs desktop tasks on the Windows build server against the CURRENT working tree
 # (tracked and untracked-but-not-ignored files, so uncommitted work can be tested):
 #   apps/desktop/scripts/windows-remote.sh test [dotnet test args]
 #   apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+#   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
+#   apps/desktop/scripts/windows-remote.sh setup     (installer; arrives in Task 8)
+# SKIP_TESTS=1 skips the test run before publish.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
 # worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
 # The server's SSH default shell is PowerShell 7; tar.exe is built in.
@@ -13,7 +16,7 @@ export COPYFILE_DISABLE=1
 
 host="${WIN_HOST:-jens@172.20.90.23}"
 cmd="${1:-}"
-[ $# -gt 0 ] && shift
+if [ $# -gt 0 ]; then shift; fi
 
 root="$(git rev-parse --show-toplevel)"
 name="$(basename "$root")"
@@ -25,7 +28,7 @@ ship() {
   # deleted in the working tree are left out. The NuGet package cache is global on the server, so
   # restores stay fast; only bin/obj are rebuilt.
   (cd "$root" && git ls-files -z -co --exclude-standard |
-    while IFS= read -r -d '' f; do [ -e "$f" ] && printf '%s\0' "$f"; done |
+    while IFS= read -r -d '' f; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\0' "$f"; fi; done |
     tar --null -T - -cf -) |
     ssh "$host" "\$d = '$dest'; if (Test-Path \$d) { Remove-Item -Recurse -Force \$d }; New-Item -ItemType Directory -Force \$d | Out-Null; tar.exe -xf - -C \$d"
 }
@@ -38,8 +41,22 @@ case "$cmd" in
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
     ssh "$host" "Set-Location '$dest\\apps\\desktop'; dotnet test$args; exit \$LASTEXITCODE"
     ;;
+  publish)
+    ship
+    skip=""
+    if [ "${SKIP_TESTS:-0}" = 1 ]; then skip=" -SkipTests"; fi
+    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task publish$skip; exit \$LASTEXITCODE"
+    out="$root/apps/desktop/out/windows"
+    rm -rf "$out"; mkdir -p "$out"
+    ssh "$host" "tar.exe -cf - -C '$dest\\apps\\desktop\\out\\windows' ." | tar -xf - -C "$out"
+    echo "published to $out"
+    ;;
+  setup)
+    echo "setup: the installer arrives in Task 8" >&2
+    exit 1
+    ;;
   *)
-    echo "usage: $0 test [dotnet test args]" >&2
+    echo "usage: $0 test [dotnet test args] | publish | setup" >&2
     exit 2
     ;;
 esac
