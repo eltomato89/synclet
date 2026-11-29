@@ -8,10 +8,12 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 
 | Path | Contents |
 | --- | --- |
+| `src/Synclet.Sync.Core` | Platform-neutral sync core (no platform APIs): naming rules, ignore rules, conflict names, space names, Windows name mapping; API client, state and engine follow |
 | `src/Synclet.Sync.Linux` | libfuse3 low-level binding (P/Invoke): structures, session, dispatcher, `IFuseFileSystem` |
 | `spike/Synclet.FuseSpike` | Mounts an in-memory tree through that binding; used to prove the approach |
+| `tests/Synclet.Sync.Core.Tests` | Unit tests of the core; run on Linux and Windows |
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
-| `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `smoke.sh`, `distro-smoke.sh` |
+| `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
 ## Build and test
 
@@ -25,6 +27,17 @@ SYNCLET_DISTRO=debian13 apps/desktop/scripts/linux.sh dotnet test          # Deb
 
 On Windows (or any machine with the .NET 10 SDK), `dotnet build` and `dotnet test` in `apps/desktop` work
 directly; tests that need FUSE or the libfuse3 headers are skipped there.
+
+To run the tests on Windows from a Mac or Linux machine, `windows-remote.sh` ships the current working tree
+(tracked and untracked files that are not ignored, so uncommitted work counts) over SSH to
+`C:\src\synclet-build\<worktree folder>` on the build server, runs `dotnet test` there, streams the output and
+exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (default `jens@172.20.90.23`) selects the server:
+
+```bash
+apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+```
+
+CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (with libfuse3) and Windows.
 
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
 

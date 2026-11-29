@@ -1,0 +1,5 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Synclet.Sync.Core</RootNamespace>
+  </PropertyGroup>
+</Project>
