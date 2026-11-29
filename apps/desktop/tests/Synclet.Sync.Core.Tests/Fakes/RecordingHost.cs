@@ -10,6 +10,9 @@ public sealed class RecordingHost : ISyncHost
     public List<IReadOnlyList<SpaceView>> SpaceEvents { get; } = [];
     public List<IReadOnlyList<ItemChange>> ChangeEvents { get; } = [];
 
+    /// <summary>Runs inside <see cref="OnRemoteChanged"/> after recording (e.g. to call back into the mirror).</summary>
+    public Action<IReadOnlyList<ItemChange>>? OnChanges { get; set; }
+
     /// <summary>All reported item changes, flattened.</summary>
     public List<ItemChange> Changes
     {
@@ -25,6 +28,7 @@ public sealed class RecordingHost : ISyncHost
     {
         if (changes.Count == 0) throw new InvalidOperationException("OnRemoteChanged with an empty list");
         lock (_gate) ChangeEvents.Add(changes);
+        OnChanges?.Invoke(changes);
     }
 
     public void Clear()

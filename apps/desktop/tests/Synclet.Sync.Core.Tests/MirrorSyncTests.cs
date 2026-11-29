@@ -482,10 +482,11 @@ public sealed class MirrorSyncTests : IDisposable
     }
 
     [Fact]
-    public async Task Drain_waits_for_running_listing()
+    public async Task Drain_fetches_during_listing_and_applies_after_it()
     {
         var folder = _server.AddFolder("root", "Akten");
         await StartAsync();
+        var file = _server.AddFile(folder.Id, "x.txt");
         var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _server.BeforeCallAsync = async c =>
@@ -501,12 +502,122 @@ public sealed class MirrorSyncTests : IDisposable
 
         var drain = DrainAsync();
 
+        // Fetched while the listing runs, but not applied before it committed.
+        Assert.Contains(_server.Calls, c => c.StartsWith("changes", StringComparison.Ordinal));
         Assert.False(drain.IsCompleted);
-        Assert.DoesNotContain(_server.Calls, c => c.StartsWith("changes", StringComparison.Ordinal));
         release.SetResult();
         await listing;
         await drain;
-        Assert.Contains(_server.Calls, c => c.StartsWith("changes", StringComparison.Ordinal));
+        Assert.Equal(folder.Id, _db.GetItem(file.Id)!.ParentId);
+    }
+
+    [Fact]
+    public async Task First_listing_completes_while_drain_fetches()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        _server.AddFile(folder.Id, "x.txt");
+        await StartAsync();
+        var created = _server.AddFile("root", "neu.txt");
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async c =>
+        {
+            if (c.StartsWith("changes personal", StringComparison.Ordinal))
+            {
+                reached.TrySetResult();
+                await release.Task;
+            }
+        };
+        var drain = DrainAsync();
+        await reached.Task.WaitAsync(Ct);
+
+        var children = await _sync.ListChildrenAsync(folder.Id, Ct);
+
+        Assert.Equal("x.txt", Assert.Single(children).Name);
+        Assert.False(drain.IsCompleted);
+        release.SetResult();
+        await drain;
+        Assert.NotNull(_db.GetItem(created.Id));
+    }
+
+    [Fact]
+    public async Task Host_callback_can_list_unlisted_folder()
+    {
+        await StartAsync();
+        var folder = _server.AddFolder("root", "Neu");
+        _server.AddFile(folder.Id, "x.txt");
+        IReadOnlyList<ItemRecord>? listed = null;
+        var finished = false;
+        _host.OnChanges = changes =>
+        {
+            if (changes.FirstOrDefault(c => c.New?.Id == folder.Id) is null) return;
+            // Synchronously, like a platform callback that must answer before returning.
+            var listing = _sync.ListChildrenAsync(folder.Id, Ct);
+            finished = ((IAsyncResult)listing).AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(30));
+            if (finished) listed = listing.Result;
+        };
+
+        await DrainAsync();
+
+        Assert.True(finished, "the callback's listing deadlocked");
+        Assert.Equal("x.txt", Assert.Single(listed!).Name);
+        Assert.True(_db.GetItem(folder.Id)!.Listed);
+    }
+
+    [Fact]
+    public async Task Not_found_without_code_is_a_generic_failure()
+    {
+        var team = _server.AddSpace("Familie");
+        await StartAsync(_server.RootOf(team));
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith($"changes {team}", StringComparison.Ordinal))
+                throw new SyncApiException(HttpStatusCode.NotFound, null, "Cannot GET", null, null);
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync(team));
+
+        Assert.Null(e.Code);
+        Assert.Contains(_db.GetSpaces(), s => s.Id == team);
+        Assert.NotNull(_db.GetItem(_server.RootOf(team)));
+        Assert.Empty(_host.SpaceEvents);
+    }
+
+    [Fact]
+    public async Task Coalesced_pages_keep_journal_order()
+    {
+        await StartAsync();
+        _server.PageSize = 1;
+        var a = _server.AddFile("root", "a.txt");
+        var b = _server.AddFile("root", "b.txt");
+        var pages = 0;
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("changes personal", StringComparison.Ordinal) && ++pages == 2) _server.Write(a.Id, "neu");
+        };
+
+        await DrainAsync();
+
+        Assert.Equal(3, pages);
+        Assert.Equal([b.Id, a.Id], _host.Changes.Select(c => c.New!.Id));
+        Assert.Equal(2, _db.GetItem(a.Id)!.Version);
+    }
+
+    [Fact]
+    public async Task Unknown_parent_on_later_page_is_not_fetched()
+    {
+        await StartAsync();
+        _server.PageSize = 1;
+        var folder = _server.AddFolder("root", "Neu");
+        var file = _server.AddFile(folder.Id, "x.txt");
+        _server.Rename(folder.Id, "Neu 2"); // page 1: the file (parent unknown), page 2: the folder
+
+        await DrainAsync();
+
+        Assert.Equal("Neu 2", _db.GetItem(folder.Id)!.Name);
+        Assert.Null(_db.GetItem(file.Id)); // the new folder is not listed
+        Assert.DoesNotContain($"item {folder.Id}", _server.Calls);
+        Assert.Equal(folder.Id, Assert.Single(_host.Changes).New!.Id);
     }
 
     [Fact]

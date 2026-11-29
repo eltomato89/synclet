@@ -14,9 +14,9 @@ public sealed record ItemChange(ItemRecord? Old, ItemRecord? New);
 
 /// <summary>
 /// The platform side of the sync core (Cloud Files on Windows, FUSE on Linux). Called after the state database
-/// committed the reported state, never with an empty list. Calls may come from any thread; they are made in commit
-/// order while the mirror is still locked, so a callback must return quickly and must not wait for a
-/// <c>MirrorSync</c> call (start such work asynchronously instead).
+/// committed the reported state, never with an empty list. Callbacks run outside every <c>MirrorSync</c> lock, one at
+/// a time and in commit order (on whichever thread delivers them), and may call back into <c>MirrorSync</c>, also
+/// synchronously.
 /// </summary>
 public interface ISyncHost
 {
