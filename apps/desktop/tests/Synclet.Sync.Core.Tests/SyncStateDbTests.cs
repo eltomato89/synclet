@@ -201,7 +201,7 @@ public sealed class SyncStateDbTests : IDisposable
         Assert.Equal(now.AddSeconds(4), failed.NextAttemptAt);
 
         var replaced = db.EnqueueUpload("k", "update", "item", null, null, "/a2", "e2");
-        Assert.Equal(id, replaced);
+        Assert.NotEqual(id, replaced);
         var again = Assert.Single(db.NextDueUploads(now, 10), u => u.Key == "k");
         Assert.Equal(0, again.Attempts);
         Assert.Null(again.LastError);
@@ -209,7 +209,7 @@ public sealed class SyncStateDbTests : IDisposable
         Assert.Equal("e2", again.BaseEtag);
         Assert.Equal(2, db.PendingUploadCount());
 
-        db.CompleteUpload(id);
+        db.CompleteUpload(replaced);
         db.CompleteUpload(id2);
         Assert.Empty(db.NextDueUploads(now.AddDays(1), 10));
     }
@@ -228,5 +228,39 @@ public sealed class SyncStateDbTests : IDisposable
         Assert.Empty(db.GetPins());
         db.RunInTransaction(() => db.UpsertItems([Item("a", "p", "a")]));
         Assert.NotNull(db.GetItem("a"));
+    }
+
+    [Fact]
+    public void Superseded_upload_id_cannot_complete_or_fail_the_replacement()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+        using var db = SyncStateDb.InMemory(time);
+        var id1 = db.EnqueueUpload("k", "update", "i", null, null, "/old", "e1");
+        var id2 = db.EnqueueUpload("k", "update", "i", null, null, "/new", "e2");
+        Assert.NotEqual(id1, id2);
+        db.FailUpload(id1, "x", time.GetUtcNow().AddHours(1));
+        db.CompleteUpload(id1);
+        var row = Assert.Single(db.NextDueUploads(time.GetUtcNow(), 10));
+        Assert.Equal(id2, row.Id);
+        Assert.Equal("/new", row.LocalPath);
+        Assert.Equal(0, row.Attempts);
+    }
+
+    [Fact]
+    public void Lookup_prefers_exact_name_among_case_variants()
+    {
+        using var db = SyncStateDb.InMemory();
+        db.UpsertItems([Item("1", "p", "A.txt"), Item("2", "p", "a.txt")]);
+        Assert.Equal("2", db.Lookup("p", "a.txt")!.Id);
+        Assert.Equal("1", db.Lookup("p", "A.txt")!.Id);
+        Assert.Equal("1", db.Lookup("p", "A.TXT")!.Id); // no exact match: lowest id
+    }
+
+    [Fact]
+    public void Ancestors_terminate_on_parent_cycles()
+    {
+        using var db = SyncStateDb.InMemory();
+        db.UpsertItems([Item("a", "b", "a", true), Item("b", "a", "b", true)]);
+        Assert.NotNull(db.GetAncestors("a"));
     }
 }

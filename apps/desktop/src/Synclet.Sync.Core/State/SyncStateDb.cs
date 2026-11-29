@@ -228,10 +228,13 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     public IReadOnlyList<ItemRecord> GetChildren(string parentId) =>
         Query($"SELECT {ItemColumns} FROM items WHERE parent_id=$p ORDER BY name_key, id", ReadItem, ("$p", parentId));
 
-    /// <summary>Finds a child by name, case- and Unicode-normalization-insensitively (the server's collision key).</summary>
+    /// <summary>
+    /// Finds a child by name, case- and Unicode-normalization-insensitively (the server's collision key). The match is
+    /// lossy: if siblings differing only in case coexist, the one with the exact name wins, else the lowest id.
+    /// </summary>
     public ItemRecord? Lookup(string parentId, string name) =>
-        Query($"SELECT {ItemColumns} FROM items WHERE parent_id=$p AND name_key=$k LIMIT 1", ReadItem,
-            ("$p", parentId), ("$k", NameKey.Of(name))).FirstOrDefault();
+        Query($"SELECT {ItemColumns} FROM items WHERE parent_id=$p AND name_key=$k ORDER BY (name = $n) DESC, id LIMIT 1", ReadItem,
+            ("$p", parentId), ("$k", NameKey.Of(name)), ("$n", name)).FirstOrDefault();
 
     /// <summary>Inserts or updates items by id. The <c>listed</c> flag of existing rows is preserved.</summary>
     public void UpsertItems(IEnumerable<SyncItem> items) => RunInTransaction<object?>(() =>
@@ -280,7 +283,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
             WITH RECURSIVE up(id, parent_id, depth) AS (
               SELECT id, parent_id, 0 FROM items WHERE id=$id
               UNION ALL
-              SELECT i.id, i.parent_id, up.depth + 1 FROM items i JOIN up ON i.id = up.parent_id)
+              SELECT i.id, i.parent_id, up.depth + 1 FROM items i JOIN up ON i.id = up.parent_id WHERE up.depth < 4096)
             SELECT {string.Join(", ", ItemColumns.Split(", ").Select(c => "i." + c))}
             FROM up JOIN items i ON i.id = up.id WHERE up.depth > 0 ORDER BY up.depth DESC
             """, ReadItem, ("$id", id));
@@ -304,24 +307,29 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     // ----- uploads -----
 
     /// <summary>
-    /// Queues an upload; an existing row with the same <paramref name="key"/> is replaced (attempts and error reset,
-    /// due immediately). Returns the row id.
+    /// Queues an upload; an existing row with the same <paramref name="key"/> is replaced by a row with a NEW id
+    /// (attempts and error reset, due immediately), so completing or failing the superseded id does nothing.
+    /// Returns the row id.
     /// </summary>
     public long EnqueueUpload(string key, string kind, string? itemId, string? parentId, string? name, string localPath,
         string? baseEtag) => RunInTransaction(() =>
     {
+        // Delete + insert (not upsert): the replacement gets a new id, so Complete/FailUpload of the superseded
+        // id are no-ops and cannot drop the newer edit.
+        Exec("DELETE FROM uploads WHERE key=$key", ("$key", key));
         Exec("""
             INSERT INTO uploads(key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error)
             VALUES($key, $kind, $item, $parent, $name, $path, $etag, 0, $now, NULL)
-            ON CONFLICT(key) DO UPDATE SET kind=$kind, item_id=$item, parent_id=$parent, name=$name, local_path=$path,
-              base_etag=$etag, attempts=0, next_attempt_at=$now, last_error=NULL
             """,
             ("$key", key), ("$kind", kind), ("$item", itemId), ("$parent", parentId), ("$name", name), ("$path", localPath),
             ("$etag", baseEtag), ("$now", Ms(_time.GetUtcNow())));
         return long.Parse(Scalar("SELECT id FROM uploads WHERE key=$key", ("$key", key))!);
     });
 
-    /// <summary>Uploads whose next attempt is due at <paramref name="now"/>, oldest first.</summary>
+    /// <summary>
+    /// Uploads whose next attempt is due at <paramref name="now"/>, oldest first. There is no lease: callers must
+    /// serialize dispatch (one dispatcher tracking in-flight ids) so a row is not handed to two workers.
+    /// </summary>
     public IReadOnlyList<UploadRow> NextDueUploads(DateTimeOffset now, int max) =>
         Query("""
             SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error
