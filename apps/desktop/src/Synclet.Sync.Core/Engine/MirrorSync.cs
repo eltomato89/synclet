@@ -1,0 +1,551 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Runtime.ExceptionServices;
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.Naming;
+using Synclet.Sync.Core.State;
+
+namespace Synclet.Sync.Core.Engine;
+
+/// <summary>
+/// The lazy mirror of one account: folders are listed from the server on first access and then kept current from
+/// each space's change journal (SYNC_API §4.6, §5). Only items below listed folders are stored; everything the
+/// mirror learns from the server is reported to the <see cref="ISyncHost"/> after it was committed.
+/// </summary>
+/// <remarks>
+/// Thread-safe. Listings (platform callbacks) hold a shared gate from their first request to their commit and may run
+/// concurrently. Drains are serialized among themselves and fetch without the gate; only their apply transaction
+/// (and a space reload) takes the gate exclusively, so a drain never applies while a listing is in flight (it would
+/// drop changes for the folder being listed) and re-checks the listed state at apply time. Concurrent first listings
+/// of the same folder share one load. Host notifications are queued in commit order and delivered after the gate is
+/// released, one at a time, so callbacks may call back into this class.
+/// </remarks>
+public sealed class MirrorSync
+{
+    /// <summary>At most this many unknown parents are fetched at once after a drain round.</summary>
+    public const int MaxParallelFetches = 8;
+
+    private readonly ISyncApi _api;
+    private readonly SyncStateDb _db;
+    private readonly ISyncHost _host;
+    private readonly ReadWriteGate _gate = new();
+    private readonly SemaphoreSlim _drainLock = new(1, 1);
+    private readonly ConcurrentQueue<Action> _outbox = new();
+    private readonly object _commitLock = new();
+    private int _delivering;
+    private readonly SemaphoreSlim _cursorInit = new(1, 1);
+    private readonly Dictionary<string, Task<IReadOnlyList<ItemRecord>>> _loads = new(StringComparer.Ordinal);
+    private readonly object _viewLock = new();
+    private CultureInfo _ui = CultureInfo.CurrentUICulture;
+    private List<string> _spaceOrder = [];
+
+    public MirrorSync(ISyncApi api, SyncStateDb db, ISyncHost host)
+    {
+        _api = api;
+        _db = db;
+        _host = host;
+    }
+
+    // ----- listing -----
+
+    /// <summary>
+    /// The children of a folder (or space root). From the database when the folder is listed; otherwise every page is
+    /// loaded, the stored children are replaced and the folder is marked listed. The first listing in a space stores
+    /// the space's cursor (taken before the first page) so the following drains miss nothing.
+    /// </summary>
+    public async Task<IReadOnlyList<ItemRecord>> ListChildrenAsync(string folderId, CancellationToken ct = default)
+    {
+        if (_db.GetItem(folderId) is { Listed: true }) return _db.GetChildren(folderId);
+        Task<IReadOnlyList<ItemRecord>> load;
+        lock (_loads)
+        {
+            if (!_loads.TryGetValue(folderId, out load!))
+            {
+                // Not bound to one caller's token: other callers may be waiting for the same load.
+                load = Task.Run(() => LoadFolderAsync(folderId, CancellationToken.None), CancellationToken.None);
+                _loads[folderId] = load;
+                _ = load.ContinueWith(t =>
+                {
+                    lock (_loads)
+                        if (_loads.TryGetValue(folderId, out var current) && current == t)
+                            _loads.Remove(folderId);
+                }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+        return await load.WaitAsync(ct).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<ItemRecord>> LoadFolderAsync(string folderId, CancellationToken ct)
+    {
+        try
+        {
+            return await LoadFolderLockedAsync(folderId, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            // On the pool, not in this task: a callback may wait for this very listing.
+            if (!_outbox.IsEmpty) _ = Task.Run(Deliver, CancellationToken.None);
+        }
+    }
+
+    private async Task<IReadOnlyList<ItemRecord>> LoadFolderLockedAsync(string folderId, CancellationToken ct)
+    {
+        using var _ = await _gate.ReadAsync(ct).ConfigureAwait(false);
+        var folder = _db.GetItem(folderId);
+        if (folder is { Listed: true }) return _db.GetChildren(folderId);
+        folder ??= await FetchUnknownFolderAsync(folderId, ct).ConfigureAwait(false);
+
+        await _cursorInit.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_db.GetCursor(folder.SpaceId) is null)
+                _db.SetCursor(folder.SpaceId, await _api.GetCursorAsync(folder.SpaceId, ct).ConfigureAwait(false));
+        }
+        finally
+        {
+            _cursorInit.Release();
+        }
+
+        var items = await FetchChildrenAsync(folderId, ct).ConfigureAwait(false);
+        var changes = new List<ItemChange>();
+        lock (_commitLock)
+        {
+            _db.RunInTransaction(() =>
+            {
+                var fresh = items.Select(i => i.Id).ToHashSet(StringComparer.Ordinal);
+                foreach (var gone in _db.GetChildren(folderId).Where(c => !fresh.Contains(c.Id)))
+                {
+                    _db.DeleteSubtree(gone.Id);
+                    changes.Add(new ItemChange(gone, null));
+                }
+                foreach (var item in items)
+                {
+                    // New children are the listing's answer; only already known items (moved here) are reported.
+                    var old = _db.GetItem(item.Id);
+                    _db.UpsertItems([item]);
+                    if (old is not null && _db.GetItem(item.Id) is { } now && now != old) changes.Add(new ItemChange(old, now));
+                }
+                _db.MarkListed(folderId, true);
+            });
+            Enqueue(changes);
+        }
+        return _db.GetChildren(folderId);
+    }
+
+    /// <summary>A folder the mirror does not know yet: a space root, or (raced) a child of a listed folder.</summary>
+    private async Task<ItemRecord> FetchUnknownFolderAsync(string folderId, CancellationToken ct)
+    {
+        var item = await _api.GetItemAsync(folderId, ct).ConfigureAwait(false);
+        var attach = item.ParentId is null
+            ? _db.GetSpaces().Any(s => s.Id == item.SpaceOrPersonal && s.RootId == item.Id)
+            : _db.GetItem(item.ParentId) is { Listed: true };
+        if (!item.IsFolder || !attach)
+            throw new InvalidOperationException($"Folder {folderId} is not part of the mirror.");
+        _db.UpsertItems([item]);
+        return _db.GetItem(item.Id)!;
+    }
+
+    private async Task<List<SyncItem>> FetchChildrenAsync(string folderId, CancellationToken ct)
+    {
+        var items = new List<SyncItem>();
+        string? token = null;
+        do
+        {
+            var page = await _api.ListChildrenAsync(folderId, token, ct).ConfigureAwait(false);
+            items.AddRange(page.Items);
+            token = page.NextPageToken;
+        } while (token is not null);
+        return items;
+    }
+
+    // ----- drain -----
+
+    /// <summary>
+    /// What one space contributes to a drain round: its coalesced changes in journal order and the cursor to store with
+    /// them. After a <c>410</c> also the re-listed folders (parents first) and every id the re-listing saw: stored
+    /// children of those folders that were not seen are deleted at apply time.
+    /// </summary>
+    private sealed record SpaceRound(string SpaceId, string Cursor, List<SyncChange> Changes,
+        IReadOnlyList<string>? Relisted = null, IReadOnlySet<string>? Seen = null);
+
+    /// <summary>
+    /// One drain round over <paramref name="spaceIds"/> (spaces without a cursor, i.e. never listed, are skipped).
+    /// Drains run one at a time. All pages of all spaces are fetched first (without blocking listings) and then
+    /// applied, with their cursors, in one transaction.
+    /// <c>410 cursor_expired</c> re-lists the space's listed folders; <c>503 space_unavailable</c> skips the space and
+    /// keeps its cursor; <c>404 not_found</c> drops the space (<see cref="ISyncHost.OnSpacesChanged"/>). Any other failure of a
+    /// space leaves that space untouched and is rethrown after the other spaces were applied (auth failures at once).
+    /// </summary>
+    public async Task DrainAsync(IReadOnlyCollection<string> spaceIds, CancellationToken ct = default)
+    {
+        await _drainLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await DrainLockedAsync(spaceIds, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _drainLock.Release();
+            Deliver();
+        }
+    }
+
+    private async Task DrainLockedAsync(IReadOnlyCollection<string> spaceIds, CancellationToken ct)
+    {
+        // Fetch without the gate: listings (platform callbacks with timeouts) must not wait for the network.
+        var spaces = _db.GetSpaces().ToDictionary(s => s.Id, StringComparer.Ordinal);
+        var rounds = new List<SpaceRound>();
+        var removed = new List<string>();
+        ExceptionDispatchInfo? failure = null;
+
+        foreach (var spaceId in spaceIds.Distinct(StringComparer.Ordinal))
+        {
+            if (!spaces.TryGetValue(spaceId, out var space) || _db.GetCursor(spaceId) is not { } cursor) continue;
+            try
+            {
+                rounds.Add(await FetchRoundAsync(space, cursor, ct).ConfigureAwait(false));
+            }
+            catch (SyncApiException e) when (e.IsSpaceUnavailable)
+            {
+            }
+            catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound && e.Code == SyncErrorCodes.NotFound)
+            {
+                removed.Add(spaceId);
+            }
+            catch (SyncApiException e) when (!e.IsAuthFailure)
+            {
+                failure ??= ExceptionDispatchInfo.Capture(e);
+            }
+        }
+
+        failure = await FetchUnknownParentsAsync(rounds, ct).ConfigureAwait(false) ?? failure;
+
+        using (await _gate.WriteAsync(ct).ConfigureAwait(false))
+        {
+            lock (_commitLock)
+            {
+                var changes = new List<ItemChange>();
+                _db.RunInTransaction(() =>
+                {
+                    changes = Apply(rounds);
+                    foreach (var r in rounds) _db.SetCursor(r.SpaceId, r.Cursor);
+                    foreach (var id in removed) _db.DeleteSpace(id);
+                });
+                Enqueue(changes);
+                if (removed.Count > 0)
+                {
+                    var views = GetSpaceViews();
+                    _outbox.Enqueue(() => _host.OnSpacesChanged(views));
+                }
+            }
+        }
+        failure?.Throw();
+    }
+
+    private async Task<SpaceRound> FetchRoundAsync(SyncSpace space, string cursor, CancellationToken ct)
+    {
+        // Coalesced over the pages like the server coalesces one page: each id once, at the position of its latest
+        // entry, so journal order (parents created before their children) is kept.
+        var entries = new List<SyncChange?>();
+        var index = new Dictionary<string, int>(StringComparer.Ordinal);
+        try
+        {
+            while (true)
+            {
+                var page = await _api.GetChangesAsync(space.Id, cursor, ct).ConfigureAwait(false);
+                foreach (var c in page.Changes)
+                {
+                    var id = c.Op == SyncIds.Upsert ? c.Item?.Id : c.Id;
+                    if (id is null) continue;
+                    if (index.TryGetValue(id, out var earlier)) entries[earlier] = null;
+                    index[id] = entries.Count;
+                    entries.Add(c);
+                }
+                cursor = page.Cursor;
+                if (!page.HasMore) return new SpaceRound(space.Id, cursor, entries.OfType<SyncChange>().ToList());
+            }
+        }
+        catch (SyncApiException e) when (e.Status == HttpStatusCode.Gone && e.Code == SyncErrorCodes.CursorExpired)
+        {
+            return await RelistAsync(space, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// After <c>410</c>: a fresh cursor, then every listed folder of the space again (from the root down, ids are
+    /// stable), expressed as upserts of everything seen; <see cref="Apply"/> deletes the stored children of the
+    /// re-listed folders that were not seen (at apply time, so a listing committed meanwhile is respected).
+    /// </summary>
+    private async Task<SpaceRound> RelistAsync(SyncSpace space, CancellationToken ct)
+    {
+        var cursor = await _api.GetCursorAsync(space.Id, ct).ConfigureAwait(false);
+        var changes = new List<SyncChange>();
+        if (_db.GetItem(space.RootId) is not { Listed: true }) return new SpaceRound(space.Id, cursor, changes);
+
+        var seen = new HashSet<string>(StringComparer.Ordinal) { space.RootId };
+        var relisted = new List<string>();
+        var queue = new Queue<string>([space.RootId]);
+        while (queue.TryDequeue(out var folderId))
+        {
+            List<SyncItem> children;
+            try
+            {
+                children = await FetchChildrenAsync(folderId, ct).ConfigureAwait(false);
+            }
+            catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound && folderId != space.RootId)
+            {
+                // Deleted while re-listing: drop it like an unseen item.
+                seen.Remove(folderId);
+                changes.RemoveAll(c => c.Item?.Id == folderId);
+                continue;
+            }
+            relisted.Add(folderId);
+            foreach (var child in children)
+            {
+                if (!seen.Add(child.Id)) continue;
+                changes.Add(new SyncChange(SyncIds.Upsert, child, null));
+                if (child.IsFolder && _db.GetItem(child.Id) is { Listed: true }) queue.Enqueue(child.Id);
+            }
+        }
+        return new SpaceRound(space.Id, cursor, changes, relisted, seen);
+    }
+
+    /// <summary>
+    /// Fetches parents that are neither stored nor part of the round (at most <see cref="MaxParallelFetches"/> at a
+    /// time). A fetched parent whose own parent is listed joins its round as an upsert; otherwise the children's
+    /// upserts are dropped by <see cref="Apply"/>. A failed fetch (other than 404) withholds its space's round.
+    /// </summary>
+    private async Task<ExceptionDispatchInfo?> FetchUnknownParentsAsync(List<SpaceRound> rounds, CancellationToken ct)
+    {
+        var upserted = rounds.SelectMany(r => r.Changes).Where(c => c.Op == SyncIds.Upsert).Select(c => c.Item!.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var wanted = new Dictionary<string, SpaceRound>(StringComparer.Ordinal);
+        foreach (var round in rounds)
+            foreach (var c in round.Changes)
+                if (c.Op == SyncIds.Upsert && c.Item!.ParentId is { } parent && !upserted.Contains(parent)
+                    && !wanted.ContainsKey(parent) && _db.GetItem(parent) is null)
+                    wanted[parent] = round;
+        if (wanted.Count == 0) return null;
+
+        var fetched = new ConcurrentDictionary<string, SyncItem>(StringComparer.Ordinal);
+        var failed = new ConcurrentDictionary<SpaceRound, SyncApiException>();
+        await Parallel.ForEachAsync(wanted, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelFetches, CancellationToken = ct },
+            async (entry, token) =>
+            {
+                try
+                {
+                    fetched[entry.Key] = await _api.GetItemAsync(entry.Key, token).ConfigureAwait(false);
+                }
+                catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
+                {
+                }
+                catch (SyncApiException e) when (!e.IsAuthFailure)
+                {
+                    failed.TryAdd(entry.Value, e);
+                }
+            }).ConfigureAwait(false);
+
+        ExceptionDispatchInfo? failure = null;
+        foreach (var (round, e) in failed)
+        {
+            rounds.Remove(round);
+            if (!e.IsSpaceUnavailable) failure ??= ExceptionDispatchInfo.Capture(e);
+        }
+        foreach (var (id, item) in fetched)
+        {
+            if (item.ParentId is not { } grandparent || _db.GetItem(grandparent) is not { Listed: true }) continue;
+            if (rounds.Contains(wanted[id])) wanted[id].Changes.Insert(0, new SyncChange(SyncIds.Upsert, item, null));
+        }
+        return failure;
+    }
+
+    /// <summary>Applies the rounds (inside the caller's transaction): all upserts, then the deletes.</summary>
+    private List<ItemChange> Apply(List<SpaceRound> rounds)
+    {
+        var changes = new List<ItemChange>();
+        var upserted = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var round in rounds)
+            foreach (var c in round.Changes)
+                if (c.Op == SyncIds.Upsert)
+                {
+                    upserted.Add(c.Item!.Id);
+                    ApplyUpsert(c.Item, changes);
+                }
+
+        foreach (var round in rounds)
+            foreach (var c in round.Changes)
+            {
+                // An id upserted in this round in another space was moved there (reported by its upsert).
+                if (c.Op != SyncIds.Delete || c.Id is not { } id || upserted.Contains(id)) continue;
+                // Unknown: ignore. Already in another space: moved by an earlier round, this is its old space's delete.
+                if (_db.GetItem(id) is not { } old || old.SpaceId != round.SpaceId) continue;
+                _db.DeleteSubtree(id);
+                changes.Add(new ItemChange(old, null));
+            }
+
+        foreach (var round in rounds)
+        {
+            if (round.Relisted is null || round.Seen is null) continue;
+            foreach (var folderId in round.Relisted)
+                foreach (var child in _db.GetChildren(folderId))
+                {
+                    if (round.Seen.Contains(child.Id) || upserted.Contains(child.Id)) continue;
+                    _db.DeleteSubtree(child.Id);
+                    changes.Add(new ItemChange(child, null));
+                }
+        }
+        return changes;
+    }
+
+    private void ApplyUpsert(SyncItem item, List<ItemChange> changes)
+    {
+        var old = _db.GetItem(item.Id);
+        var keep = item.ParentId is { } parent ? _db.GetItem(parent) is { Listed: true } : old is not null;
+        if (keep)
+        {
+            _db.UpsertItems([item]);
+            var now = _db.GetItem(item.Id)!;
+            if (now != old) changes.Add(new ItemChange(old, now));
+        }
+        else if (old is not null)
+        {
+            // Moved below a folder that is not listed (or whose parent is unknown): it leaves the mirror.
+            _db.DeleteSubtree(item.Id);
+            changes.Add(new ItemChange(old, null));
+        }
+    }
+
+    // ----- spaces -----
+
+    /// <summary>
+    /// Makes the stored spaces equal to the account's: new spaces are added (nothing is loaded), vanished ones are
+    /// deleted with their items and pins. <see cref="ISyncHost.OnSpacesChanged"/> only when the views differ.
+    /// </summary>
+    public async Task ReloadSpacesAsync(SyncAccount account, CultureInfo ui, CancellationToken ct = default)
+    {
+        try
+        {
+            using var _ = await _gate.WriteAsync(ct).ConfigureAwait(false);
+            lock (_commitLock) ReloadLocked(account, ui);
+        }
+        finally
+        {
+            Deliver();
+        }
+    }
+
+    private void ReloadLocked(SyncAccount account, CultureInfo ui)
+    {
+        var before = GetSpaceViews();
+        _db.ReplaceSpaces(account.Spaces);
+        lock (_viewLock)
+        {
+            _ui = ui;
+            _spaceOrder = account.Spaces.Select(s => s.Id).ToList();
+        }
+        var after = GetSpaceViews();
+        if (!before.SequenceEqual(after)) _outbox.Enqueue(() => _host.OnSpacesChanged(after));
+    }
+
+    /// <summary>The stored spaces with their display names, in the order of the last loaded account.</summary>
+    public IReadOnlyList<SpaceView> GetSpaceViews()
+    {
+        List<string> order;
+        CultureInfo ui;
+        lock (_viewLock)
+        {
+            order = _spaceOrder;
+            ui = _ui;
+        }
+        int Rank(SyncSpace s)
+        {
+            var i = order.IndexOf(s.Id);
+            return i < 0 ? int.MaxValue : i;
+        }
+        var spaces = _db.GetSpaces().OrderBy(Rank).ToList();
+        var names = SpaceNames.Assign(spaces, ui);
+        return spaces.Select((s, i) => new SpaceView(s, names[i])).ToList();
+    }
+
+    /// <summary>Queues a notification; called inside the gate right after the commit, so the queue is in commit order.</summary>
+    private void Enqueue(List<ItemChange> changes)
+    {
+        if (changes.Count > 0) _outbox.Enqueue(() => _host.OnRemoteChanged(changes));
+    }
+
+    /// <summary>
+    /// Delivers queued notifications outside every lock. One deliverer at a time: a caller that finds delivery running
+    /// (another thread, or a callback re-entering this class) leaves its entries to it. A throwing callback stops the
+    /// delivery; the remaining entries go out with the next one.
+    /// </summary>
+    private void Deliver()
+    {
+        while (!_outbox.IsEmpty)
+        {
+            if (Interlocked.CompareExchange(ref _delivering, 1, 0) != 0) return;
+            try
+            {
+                while (_outbox.TryDequeue(out var notify)) notify();
+            }
+            finally
+            {
+                Volatile.Write(ref _delivering, 0);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Async reader/writer lock: any number of readers (listings) or one writer (drain, reload). Readers are preferred;
+    /// a writer waits until no listing runs.
+    /// </summary>
+    private sealed class ReadWriteGate
+    {
+        private readonly SemaphoreSlim _room = new(1, 1);
+        private readonly SemaphoreSlim _readerLock = new(1, 1);
+        private int _readers;
+
+        public async Task<IDisposable> ReadAsync(CancellationToken ct)
+        {
+            await _readerLock.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_readers == 0) await _room.WaitAsync(ct).ConfigureAwait(false);
+                _readers++;
+            }
+            finally
+            {
+                _readerLock.Release();
+            }
+            return new Releaser(ExitRead);
+        }
+
+        public async Task<IDisposable> WriteAsync(CancellationToken ct)
+        {
+            await _room.WaitAsync(ct).ConfigureAwait(false);
+            return new Releaser(() => _room.Release());
+        }
+
+        private void ExitRead()
+        {
+            // Held only briefly by entering readers (they wait for the room only while no reader is inside).
+            _readerLock.Wait();
+            try
+            {
+                if (--_readers == 0) _room.Release();
+            }
+            finally
+            {
+                _readerLock.Release();
+            }
+        }
+
+        private sealed class Releaser(Action release) : IDisposable
+        {
+            private Action? _release = release;
+
+            public void Dispose() => Interlocked.Exchange(ref _release, null)?.Invoke();
+        }
+    }
+}
