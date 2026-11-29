@@ -1,0 +1,610 @@
+using System.Net;
+using System.Text;
+using System.Threading.Channels;
+using Microsoft.Extensions.Time.Testing;
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.State;
+using Synclet.Sync.Core.Tests.Fakes;
+
+namespace Synclet.Sync.Core.Tests;
+
+public sealed class UploadQueueTests : IAsyncDisposable
+{
+    private static readonly DateTimeOffset Start = new(2026, 3, 1, 8, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset LocalMtime = new(2026, 2, 27, 14, 30, 0, TimeSpan.Zero);
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dir = Directory.CreateTempSubdirectory("synclet-upload-").FullName;
+    private readonly FakeSyncServer _server = new();
+    private readonly TrackingTimeProvider _clock = new(Start);
+    private readonly ZonedTime _time;
+    private readonly Channel<UploadResult> _done = Channel.CreateUnbounded<UploadResult>();
+    private readonly Channel<(UploadRequest Request, SyncApiException Error)> _failed =
+        Channel.CreateUnbounded<(UploadRequest, SyncApiException)>();
+    private readonly CancellationTokenSource _stop = new();
+    private SyncStateDb _db;
+    private UploadQueue? _queue;
+    private Task? _run;
+
+    public UploadQueueTests()
+    {
+        // UTC+1 without daylight saving: 08:00Z is 09:00 local on every platform.
+        var zone = TimeZoneInfo.CreateCustomTimeZone("Test+1", TimeSpan.FromHours(1), "Test+1", "Test+1");
+        _time = new ZonedTime(_clock, zone);
+        _db = SyncStateDb.Open(Path.Combine(_dir, "state.db"), _time);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await StopAsync();
+        _db.Dispose();
+        _stop.Dispose();
+        Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();
+        try { Directory.Delete(_dir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+    }
+
+    private UploadQueue Queue => _queue ??= new UploadQueue(_server, _db, _time, "DevTux", "Linux");
+
+    private void Run() => _run = Queue.RunAsync(
+        r => _done.Writer.WriteAsync(r).AsTask(),
+        (r, e) => _failed.Writer.WriteAsync((r, e)).AsTask(),
+        _stop.Token);
+
+    private async Task StopAsync()
+    {
+        if (_run is null) return;
+        await _stop.CancelAsync();
+        await _run.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        _run = null;
+    }
+
+    private async Task<UploadResult> NextResultAsync() =>
+        await _done.Reader.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+    private async Task<(UploadRequest Request, SyncApiException Error)> NextFailureAsync() =>
+        await _failed.Reader.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+    /// <summary>Completes once the queue is empty (<c>completed</c> runs before the entry is removed).</summary>
+    private async Task WaitEmptyAsync()
+    {
+        var empty = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Check()
+        {
+            if (Queue.Pending == 0) empty.TrySetResult();
+        }
+        Queue.Changed += Check;
+        try
+        {
+            Check();
+            await empty.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        }
+        finally
+        {
+            Queue.Changed -= Check;
+        }
+    }
+
+    private string LocalFile(string name, string text)
+    {
+        var path = Path.Combine(_dir, name);
+        File.WriteAllText(path, text);
+        File.SetLastWriteTimeUtc(path, LocalMtime.UtcDateTime);
+        return path;
+    }
+
+    private static UploadRequest New(string key, string parentId, string name, string path) =>
+        new(key, null, parentId, name, path, null);
+
+    private static UploadRequest Replace(string key, SyncItem item, string path, string? baseEtag = null) =>
+        new(key, item.Id, item.ParentId, item.Name, path, baseEtag ?? item.ContentEtag);
+
+    private static SyncApiException Error(HttpStatusCode status, string? code) => new(status, code, $"{(int)status}", null, null);
+
+    private int Uploads(string prefix) => _server.Calls.Count(c => c.StartsWith(prefix, StringComparison.Ordinal));
+
+    [Fact]
+    public async Task New_file_uploads_once()
+    {
+        var path = LocalFile("Bericht.docx", "lokal");
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+        Assert.Equal(1, Queue.Pending);
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht.docx", result.Item.Name);
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+        Assert.Equal(LocalMtime, _server[result.Item.Id].ModifiedAt);
+        Assert.Null(result.ConflictCopy);
+        Assert.Null(result.ServerVersionOf);
+        Assert.Equal("k1", result.Request.Key);
+        Assert.Equal(["upload root/Bericht.docx fail"], _server.Calls);
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Name_conflict_with_identical_file_reuses_it()
+    {
+        var existing = _server.AddFile("root", "Bericht.docx", "lokal");
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(existing.Id, result.Item.Id);
+        Assert.Null(result.ConflictCopy);
+        Assert.Equal(["upload root/Bericht.docx fail"], _server.Calls);
+        Assert.Equal(1, _server[existing.Id].Version);
+    }
+
+    [Fact]
+    public async Task Name_conflict_with_other_file_renames()
+    {
+        var existing = _server.AddFile("root", "Bericht.docx", "fremd");
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht (2).docx", result.Item.Name);
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+        Assert.Equal("fremd", _server.ContentText(existing.Id));
+        Assert.Equal(["upload root/Bericht.docx fail", "upload root/Bericht.docx rename"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Replace_uploads_with_if_match()
+    {
+        var item = _server.AddFile("root", "Bericht.docx", "alt");
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "neu")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(item.Id, result.Item.Id);
+        Assert.Equal("v2", result.Item.ContentEtag);
+        Assert.Equal("neu", _server.ContentText(item.Id));
+        Assert.Equal(LocalMtime, _server[item.Id].ModifiedAt);
+        Assert.Equal([$"put {item.Id} If-Match v1"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Replace_conflict_uploads_conflict_copy_and_flags_server_version()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        var item = _server.AddFile(folder.Id, "Bericht.docx", "original");
+        _server.Write(item.Id, "vom Server");
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "lokal"), baseEtag: "v1"));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.NotNull(result.ConflictCopy);
+        Assert.Equal("Bericht (Konflikt DevTux 2026-03-01 09-00).docx", result.ConflictCopy.Name);
+        Assert.Equal(folder.Id, result.ConflictCopy.ParentId);
+        Assert.Equal("lokal", _server.ContentText(result.ConflictCopy.Id));
+        Assert.Equal(item.Id, result.ServerVersionOf);
+        Assert.Equal(item.Id, result.Item.Id);
+        Assert.Equal("v2", result.Item.ContentEtag);
+        Assert.Equal("vom Server", _server.ContentText(item.Id));
+    }
+
+    [Fact]
+    public async Task Conflict_copy_keeps_its_name_when_retried()
+    {
+        _clock.Advance(TimeSpan.FromSeconds(59)); // 09:00:59 local: the retry runs in the next minute
+        var item = _server.AddFile("root", "Bericht.docx", "original");
+        _server.Write(item.Id, "vom Server");
+        var failOnce = true;
+        _server.BeforeCall = c =>
+        {
+            if (failOnce && c.StartsWith("upload", StringComparison.Ordinal))
+            {
+                failOnce = false;
+                throw Error(HttpStatusCode.BadGateway, null);
+            }
+        };
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "lokal"), baseEtag: "v1"));
+
+        Run();
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht (Konflikt DevTux 2026-03-01 09-00).docx", result.ConflictCopy!.Name);
+        Assert.Equal(2, Uploads("upload root/Bericht (Konflikt DevTux 2026-03-01 09-00).docx"));
+    }
+
+    [Fact]
+    public async Task Replace_conflict_with_identical_content_is_not_a_conflict()
+    {
+        var item = _server.AddFile("root", "Bericht.docx", "original");
+        _server.Write(item.Id, "gleich");
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "gleich"), baseEtag: "v1"));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Null(result.ConflictCopy);
+        Assert.Null(result.ServerVersionOf);
+        Assert.Equal(item.Id, result.Item.Id);
+        Assert.Equal("v2", result.Item.ContentEtag);
+        Assert.Equal([$"put {item.Id} If-Match v1"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Replace_of_deleted_file_uploads_as_new()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        var item = _server.AddFile(folder.Id, "Bericht.docx", "alt");
+        _server.Delete(item.Id);
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "neu")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.NotEqual(item.Id, result.Item.Id);
+        Assert.Equal(folder.Id, result.Item.ParentId);
+        Assert.Equal("Bericht.docx", result.Item.Name);
+        Assert.Equal("neu", _server.ContentText(result.Item.Id));
+        Assert.Null(result.ConflictCopy);
+        Assert.Equal([$"put {item.Id} If-Match v1", $"upload {folder.Id}/Bericht.docx fail"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Replace_with_deleted_parent_uploads_to_space_root()
+    {
+        var space = _server.AddSpace("Team");
+        var root = _server.RootOf(space);
+        var folder = _server.AddFolder(root, "Akten");
+        var item = _server.AddFile(folder.Id, "Bericht.docx", "alt");
+        _db.ReplaceSpaces((await _server.GetAccountAsync(Ct)).Spaces);
+        _db.UpsertItems([_server[root], folder, item]);
+        _server.Delete(folder.Id);
+        _server.Calls.Clear();
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "neu")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(root, result.Item.ParentId);
+        Assert.Equal("neu", _server.ContentText(result.Item.Id));
+        Assert.Equal([$"put {item.Id} If-Match v1", $"upload {folder.Id}/Bericht.docx fail", $"upload {root}/Bericht.docx fail"],
+            _server.Calls);
+    }
+
+    [Fact]
+    public async Task Transient_errors_back_off_and_give_up_after_10()
+    {
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload", StringComparison.Ordinal)) throw Error(HttpStatusCode.ServiceUnavailable, null);
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300 })
+        {
+            await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(seconds), Ct);
+            Assert.Equal(1, Queue.Pending);
+            _clock.Advance(TimeSpan.FromSeconds(seconds));
+        }
+        var (request, error) = await NextFailureAsync();
+
+        Assert.Equal("k1", request.Key);
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, error.Status);
+        Assert.Equal(10, Uploads("upload"));
+        await WaitEmptyAsync();
+        Assert.Empty(_db.NextDueUploads(DateTimeOffset.MaxValue, 10));
+    }
+
+    [Fact]
+    public async Task Transient_error_then_success_completes()
+    {
+        var fails = 2;
+        _server.BeforeCall = c =>
+        {
+            if (fails > 0 && c.StartsWith("upload", StringComparison.Ordinal))
+            {
+                fails--;
+                throw Error(HttpStatusCode.TooManyRequests, SyncErrorCodes.RateLimited);
+            }
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(4), Ct);
+        _clock.Advance(TimeSpan.FromSeconds(4));
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht.docx", result.Item.Name);
+        Assert.Equal(3, Uploads("upload"));
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Too_large_fails_immediately()
+    {
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload", StringComparison.Ordinal))
+                throw Error(HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge);
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var (_, error) = await NextFailureAsync();
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, error.Status);
+        Assert.Equal(1, Uploads("upload"));
+        await WaitEmptyAsync();
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadRequest, SyncErrorCodes.InvalidName)]
+    [InlineData(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden)]
+    public async Task Permanent_errors_fail_immediately(HttpStatusCode status, string code)
+    {
+        var item = _server.AddFile("root", "Bericht.docx", "alt");
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("put", StringComparison.Ordinal)) throw Error(status, code);
+        };
+        Queue.Enqueue(Replace("k1", item, LocalFile("Bericht.docx", "neu")));
+
+        Run();
+        var (_, error) = await NextFailureAsync();
+
+        Assert.Equal(status, error.Status);
+        Assert.Equal(code, error.Code);
+        Assert.Equal(1, Uploads("put"));
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Missing_local_file_drops_entry()
+    {
+        Queue.Enqueue(New("k1", "root", "weg.docx", Path.Combine(_dir, "weg.docx")));
+
+        Run();
+        await WaitEmptyAsync();
+        await StopAsync();
+
+        Assert.Empty(_server.Calls);
+        Assert.False(_done.Reader.TryRead(out _));
+        Assert.False(_failed.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task File_held_open_by_an_editor_still_uploads()
+    {
+        var path = LocalFile("Bericht.docx", "lokal");
+        await using var editor = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+    }
+
+    [Fact]
+    public async Task Later_enqueue_with_same_key_replaces_pending()
+    {
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("alt.tmp", "erste Fassung")));
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("neu.tmp", "zweite Fassung")));
+        Assert.Equal(1, Queue.Pending);
+
+        Run();
+        var result = await NextResultAsync();
+        await StopAsync();
+
+        Assert.Equal("zweite Fassung", _server.ContentText(result.Item.Id));
+        Assert.Equal(["upload root/Bericht.docx fail"], _server.Calls);
+        Assert.False(_done.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task Enqueue_while_in_flight_uploads_again_on_top_of_the_first()
+    {
+        var item = _server.AddFile("root", "Bericht.docx", "alt");
+        var path = LocalFile("Bericht.docx", "erste Fassung");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async c =>
+        {
+            if (c != $"put {item.Id} If-Match v1") return;
+            entered.TrySetResult();
+            await release.Task;
+        };
+        Queue.Enqueue(Replace("k1", item, path));
+
+        Run();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        // An editor saves again before the first upload returned; the platform still knows only v1.
+        File.WriteAllText(path, "zweite Fassung");
+        Queue.Enqueue(Replace("k1", item, path));
+        Assert.Equal(1, Queue.Pending);
+        release.SetResult();
+        var first = await NextResultAsync();
+        var second = await NextResultAsync();
+
+        Assert.Equal("v2", first.Item.ContentEtag);
+        Assert.Equal("v3", second.Item.ContentEtag);
+        Assert.Null(second.ConflictCopy);
+        Assert.Equal("zweite Fassung", _server.ContentText(item.Id));
+        Assert.Equal([$"put {item.Id} If-Match v1", $"put {item.Id} If-Match v2"], _server.Calls);
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Enqueue_while_new_file_in_flight_replaces_the_uploaded_file()
+    {
+        var path = LocalFile("Bericht.docx", "erste Fassung");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async c =>
+        {
+            if (c != "upload root/Bericht.docx fail" || entered.Task.IsCompleted) return;
+            entered.TrySetResult();
+            await release.Task;
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+
+        Run();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        File.WriteAllText(path, "zweite Fassung");
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+        release.SetResult();
+        var first = await NextResultAsync();
+        var second = await NextResultAsync();
+
+        Assert.Equal(first.Item.Id, second.Item.Id);
+        Assert.Equal("v2", second.Item.ContentEtag);
+        Assert.Equal("zweite Fassung", _server.ContentText(first.Item.Id));
+        Assert.Equal(["upload root/Bericht.docx fail", $"put {first.Item.Id} If-Match v1"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Queue_survives_restart()
+    {
+        var path = LocalFile("Bericht.docx", "lokal");
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
+        _db.Dispose();
+        _db = SyncStateDb.Open(Path.Combine(_dir, "state.db"), _time);
+        _queue = null;
+        Assert.Equal(1, Queue.Pending);
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+        Assert.Equal("k1", result.Request.Key);
+        Assert.Equal("Bericht.docx", result.Request.Name);
+        Assert.Equal(path, result.Request.LocalPath);
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task At_most_two_uploads_run_at_once()
+    {
+        var running = 0;
+        var maxRunning = 0;
+        var gates = Channel.CreateUnbounded<TaskCompletionSource>();
+        _server.BeforeCallAsync = async _ =>
+        {
+            var now = Interlocked.Increment(ref running);
+            lock (gates) maxRunning = Math.Max(maxRunning, now);
+            var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            gates.Writer.TryWrite(gate);
+            await gate.Task;
+            Interlocked.Decrement(ref running);
+        };
+        for (var i = 0; i < 5; i++)
+            Queue.Enqueue(New($"k{i}", "root", $"Datei {i}.txt", LocalFile($"{i}.txt", $"Inhalt {i}")));
+
+        Run();
+        // The fake server is not thread-safe: release one held upload at a time and wait for its result.
+        var held = new Queue<TaskCompletionSource>();
+        var names = new List<string>();
+        for (var i = 0; i < 5; i++)
+        {
+            while (held.Count < Math.Min(2, 5 - i))
+                held.Enqueue(await gates.Reader.ReadAsync(Ct).AsTask().WaitAsync(TimeSpan.FromSeconds(10), Ct));
+            Assert.Equal(held.Count, Volatile.Read(ref running));
+            held.Dequeue().SetResult();
+            names.Add((await NextResultAsync()).Item.Name);
+        }
+
+        Assert.Equal(2, maxRunning);
+        Assert.Equal(Enumerable.Range(0, 5).Select(i => $"Datei {i}.txt"), names.Order(StringComparer.Ordinal));
+        Assert.Equal(5, _server.Calls.Count);
+        await WaitEmptyAsync();
+    }
+
+    /// <summary>A clock with a fixed local time zone, timers tracked by <see cref="TrackingTimeProvider"/>.</summary>
+    private sealed class ZonedTime(TrackingTimeProvider inner, TimeZoneInfo zone) : TimeProvider
+    {
+        public override TimeZoneInfo LocalTimeZone => zone;
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+        public override long GetTimestamp() => inner.GetTimestamp();
+        public override long TimestampFrequency => inner.TimestampFrequency;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            inner.CreateTimer(callback, state, dueTime, period);
+    }
+}
+
+public sealed class DebouncerTests
+{
+    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 3, 1, 8, 0, 0, TimeSpan.Zero));
+    private readonly List<string> _fired = [];
+
+    private Debouncer<string> Create() =>
+        new(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(15), _time, k => { lock (_fired) _fired.Add(k); });
+
+    [Fact]
+    public void Fires_after_quiet_period()
+    {
+        using var debouncer = Create();
+        debouncer.Touch("a");
+        _time.Advance(TimeSpan.FromMilliseconds(1500));
+        debouncer.Touch("a");
+        _time.Advance(TimeSpan.FromMilliseconds(1999));
+        Assert.Empty(_fired);
+
+        _time.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Equal(["a"], _fired);
+        Assert.Equal(0, debouncer.Pending);
+
+        _time.Advance(TimeSpan.FromSeconds(30));
+        Assert.Equal(["a"], _fired);
+    }
+
+    [Fact]
+    public void Fires_after_max_even_when_touched()
+    {
+        using var debouncer = Create();
+        debouncer.Touch("a");
+        for (var i = 1; i <= 14; i++)
+        {
+            _time.Advance(TimeSpan.FromSeconds(1));
+            debouncer.Touch("a");
+        }
+        _time.Advance(TimeSpan.FromMilliseconds(999));
+        Assert.Empty(_fired);
+
+        _time.Advance(TimeSpan.FromMilliseconds(1));
+        Assert.Equal(["a"], _fired);
+
+        // The next touch starts a new period.
+        debouncer.Touch("a");
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Equal(["a", "a"], _fired);
+    }
+
+    [Fact]
+    public void Keys_are_independent()
+    {
+        using var debouncer = Create();
+        debouncer.Touch("a");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        debouncer.Touch("b");
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(["a"], _fired);
+        _time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(["a", "b"], _fired);
+    }
+
+    [Fact]
+    public void Dispose_drops_pending_keys()
+    {
+        var debouncer = Create();
+        debouncer.Touch("a");
+        debouncer.Dispose();
+        _time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Empty(_fired);
+    }
+}
