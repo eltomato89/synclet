@@ -52,9 +52,12 @@ public sealed class SyncApiClient : ISyncApi
     public Task<SyncItem> GetItemAsync(string id, CancellationToken ct = default) =>
         GetJsonAsync("items/" + Escape(id), SyncJsonContext.Default.SyncItem, ct);
 
-    public Task<ChildrenPage> ListChildrenAsync(string id, string? pageToken, CancellationToken ct = default) =>
-        GetJsonAsync($"items/{Escape(id)}/children" + Query(("pageToken", pageToken), ("limit", PageSizeText)),
-            SyncJsonContext.Default.ChildrenPage, ct);
+    public async Task<ChildrenPage> ListChildrenAsync(string id, string? pageToken, CancellationToken ct = default)
+    {
+        var page = await GetJsonAsync($"items/{Escape(id)}/children" + Query(("pageToken", pageToken), ("limit", PageSizeText)),
+            SyncJsonContext.Default.ChildrenPage, ct).ConfigureAwait(false);
+        return page.Items is null ? page with { Items = [] } : page;
+    }
 
     public async Task<string> GetCursorAsync(string spaceId, CancellationToken ct = default) =>
         (await GetJsonAsync("cursor" + Query(("space", SpaceParameter(spaceId))), SyncJsonContext.Default.CursorResponse, ct)
@@ -98,8 +101,12 @@ public sealed class SyncApiClient : ISyncApi
         if (length is < 0) throw new ArgumentOutOfRangeException(nameof(length));
         if (length == 0) return 0; // An empty range would be 416.
 
-        using var req = Request(HttpMethod.Get, $"items/{Escape(id)}/content");
         var ranged = offset > 0 || length.HasValue;
+        // Only an open-ended resume may restart at zero, which needs to empty the destination.
+        if (ranged && !length.HasValue && !destination.CanSeek)
+            throw new ArgumentException("Resuming a download needs a seekable destination.", nameof(destination));
+
+        using var req = Request(HttpMethod.Get, $"items/{Escape(id)}/content");
         if (ranged)
         {
             req.Headers.Range = new RangeHeaderValue(offset, length.HasValue ? offset + length.Value - 1 : null);
@@ -113,9 +120,16 @@ public sealed class SyncApiClient : ISyncApi
             if (res.Content.Headers.ContentRange?.From is { } from && from != offset)
                 throw new SyncApiException(res.StatusCode, null, $"Server sent bytes from {from} instead of {offset}.", null, null);
         }
+        else if (length.HasValue)
+        {
+            // A bounded range answered with the whole file: If-Range failed (the content changed) or the
+            // server ignores Range. Nothing is written; the caller refetches the item's metadata.
+            throw new SyncApiException(res.StatusCode, SyncErrorCodes.RangeIgnored,
+                "The server answered a range request with the whole file.", null, null);
+        }
         else if (ranged)
         {
-            // The range was not honored (the file changed, If-Range failed): the body is the whole file.
+            // A resume was not honored (the file changed, If-Range failed): the body is the whole file.
             destination.SetLength(0);
             destination.Position = 0;
             limit = null;

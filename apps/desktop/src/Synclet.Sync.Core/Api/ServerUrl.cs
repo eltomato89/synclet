@@ -19,6 +19,8 @@ public static class ServerUrl
 
         if (!Uri.TryCreate(text, UriKind.Absolute, out var uri) || uri.Host.Length == 0)
             throw new ArgumentException($"'{input}' is not a valid server address.", nameof(input));
+        if (uri.UserInfo.Length > 0)
+            throw new ArgumentException("The server address must not contain a user name or password.", nameof(input));
         if (uri.Scheme == Uri.UriSchemeHttp && !IsLocal(uri))
             throw new ArgumentException("Plain http is only allowed for local addresses; use https.", nameof(input));
         if (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)

@@ -27,9 +27,16 @@ public interface ISyncApi
     /// <summary>
     /// <c>GET /items/:id/content</c> into <paramref name="destination"/>, from <paramref name="offset"/>
     /// (<paramref name="length"/> bytes, or to the end). <paramref name="ifRange"/> (the known content etag)
-    /// makes the server answer with the whole file when it changed. When the server answers <c>200</c> to a
-    /// range request, <paramref name="destination"/> is emptied and the whole file written from position 0.
-    /// Returns the number of bytes written.
+    /// makes the server answer with the whole file when it changed. Returns the number of bytes written.
+    /// When the server answers <c>200</c> instead of <c>206</c>:
+    /// <list type="bullet">
+    /// <item>bounded range (<paramref name="length"/> set): nothing is written; throws <see cref="SyncApiException"/>
+    /// with status 200 and code <see cref="SyncErrorCodes.RangeIgnored"/> (not transient). The content changed
+    /// (or the server ignores <c>Range</c>): refetch the item's metadata.</item>
+    /// <item>open-ended resume (<paramref name="offset"/> &gt; 0, no length): <paramref name="destination"/> is
+    /// emptied and the whole file written from position 0. Such a resume needs a seekable destination
+    /// (<see cref="ArgumentException"/> before any request otherwise).</item>
+    /// </list>
     /// </summary>
     Task<long> DownloadAsync(string id, Stream destination, long offset, long? length, string? ifRange,
         IProgress<long>? progress, CancellationToken ct = default);

@@ -43,6 +43,8 @@ public static class SyncErrorCodes
     public const string InsufficientStorage = "insufficient_storage";
     public const string SpaceUnavailable = "space_unavailable";
     public const string RateLimited = "rate_limited";
+    /// <summary>Client-side, status 200: a bounded range request was answered with the whole file (content changed).</summary>
+    public const string RangeIgnored = "range_ignored";
 }
 
 /// <summary>Per-item permissions (§4.5).</summary>

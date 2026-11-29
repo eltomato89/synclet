@@ -59,9 +59,10 @@ public sealed class SyncApiException(
         {
             // Not the Sync error format (e.g. a reverse proxy's error page): status only.
         }
-        catch (HttpRequestException)
+        catch (Exception e) when (e is HttpRequestException or IOException
+                                   || (e is OperationCanceledException && !ct.IsCancellationRequested))
         {
-            // Body broke off: status only.
+            // Body broke off or timed out: status only.
         }
 
         var message = body?.MessageText ?? $"HTTP {(int)res.StatusCode} {res.ReasonPhrase}".TrimEnd();

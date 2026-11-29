@@ -351,6 +351,50 @@ public class SyncApiClientTests
     }
 
     [Fact]
+    public async Task Download_200_for_bounded_range_writes_nothing_and_throws()
+    {
+        _stub.RespondBytes(HttpStatusCode.OK, [7, 8, 9, 10]);
+        var dest = Expandable(1, 2, 3);
+
+        var ex = await Assert.ThrowsAsync<SyncApiException>(() => _api.DownloadAsync("f_1", dest, 3, 2, "v1", null, Ct));
+
+        Assert.Equal(HttpStatusCode.OK, ex.Status);
+        Assert.Equal("range_ignored", ex.Code);
+        Assert.False(ex.IsTransient);
+        Assert.Equal(new byte[] { 1, 2, 3 }, dest.ToArray());
+    }
+
+    [Fact]
+    public async Task Resume_into_unseekable_destination_is_rejected_before_sending()
+    {
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            _api.DownloadAsync("f_1", new UnseekableStream(), 3, null, "v1", null, Ct));
+        Assert.Empty(_stub.Requests);
+    }
+
+    [Fact]
+    public async Task Missing_children_items_become_empty()
+    {
+        _stub.Respond(HttpStatusCode.OK, """{"nextPageToken":null,"cursor":"1"}""");
+
+        var page = await _api.ListChildrenAsync("root", null, Ct);
+
+        Assert.Empty(page.Items);
+    }
+
+    [Fact]
+    public async Task Broken_error_body_keeps_status()
+    {
+        _stub.Respond(_ => new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StreamContent(new FailingStream()) });
+
+        // Downloads read headers first, so the error body is read (and breaks) while mapping the error.
+        var ex = await Assert.ThrowsAsync<SyncApiException>(() => _api.DownloadAsync("f_1", new MemoryStream(), 0, null, null, null, Ct));
+
+        Assert.Equal(HttpStatusCode.BadGateway, ex.Status);
+        Assert.Null(ex.Code);
+    }
+
+    [Fact]
     public async Task Upload_sets_octet_stream_and_modified_at_header()
     {
         _stub.Respond(HttpStatusCode.Created, ItemJson).Respond(HttpStatusCode.OK, ItemJson);
@@ -415,6 +459,8 @@ public class SyncApiClientTests
     [InlineData("")]
     [InlineData("   ")]
     [InlineData("https://")]
+    [InlineData("https://u:p@files.example.com")]
+    [InlineData("u@files.example.com")]
     public void ServerUrl_rejects(string input) =>
         Assert.Throws<ArgumentException>(() => ServerUrl.Normalize(input));
 
@@ -424,6 +470,20 @@ public class SyncApiClientTests
         var stream = new MemoryStream();
         stream.Write(bytes);
         return stream;
+    }
+
+    private sealed class UnseekableStream : MemoryStream
+    {
+        public override bool CanSeek => false;
+    }
+
+    private sealed class FailingStream : MemoryStream
+    {
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("connection reset");
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) =>
+            ValueTask.FromException<int>(new IOException("connection reset"));
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) =>
+            Task.FromException<int>(new IOException("connection reset"));
     }
 
     private sealed class FixedTimeProvider(DateTimeOffset now) : TimeProvider
