@@ -23,6 +23,9 @@ SYNCLET_PLATFORM=linux/amd64 apps/desktop/scripts/linux.sh dotnet test     # x64
 SYNCLET_DISTRO=debian13 apps/desktop/scripts/linux.sh dotnet test          # Debian 13, libfuse 3.17
 ```
 
+On Windows (or any machine with the .NET 10 SDK), `dotnet build` and `dotnet test` in `apps/desktop` work
+directly; tests that need FUSE or the libfuse3 headers are skipped there.
+
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
 
 ## Try the spike

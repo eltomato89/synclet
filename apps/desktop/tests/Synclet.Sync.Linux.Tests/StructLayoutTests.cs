@@ -9,6 +9,8 @@ public sealed unsafe class StructLayoutTests
     [Fact]
     public void Layouts_match_libfuse_headers()
     {
+        // Compiles native/offsets.c against the fuse3 headers, which only exist on Linux.
+        Assert.SkipUnless(OperatingSystem.IsLinux(), "needs gcc and the libfuse3 headers (Linux only)");
         var c = NativeLayout();
         var mismatches = new List<string>();
         void Check(string key, long actual)
