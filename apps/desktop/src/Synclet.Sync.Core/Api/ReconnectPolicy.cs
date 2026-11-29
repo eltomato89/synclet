@@ -19,6 +19,8 @@ public sealed class ReconnectPolicy(Random? random = null)
     public static readonly TimeSpan InitialDelay = TimeSpan.FromSeconds(1);
     public static readonly TimeSpan MaxDelay = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan HealthyAfter = TimeSpan.FromSeconds(60);
+    /// <summary>Upper bound of a honoured <c>Retry-After</c>, so an absurd value cannot break the delay.</summary>
+    public static readonly TimeSpan MaxRetryAfter = TimeSpan.FromHours(1);
     public const double Jitter = 0.2;
 
     private const int MaxExponent = 16;
@@ -44,7 +46,11 @@ public sealed class ReconnectPolicy(Random? random = null)
             _attempt = Math.Min(_attempt + 1, MaxExponent);
         }
 
-        if (outcome.RetryAfter is { } retryAfter && retryAfter > delay) delay = retryAfter;
+        if (outcome.RetryAfter is { } retryAfter)
+        {
+            if (retryAfter > MaxRetryAfter) retryAfter = MaxRetryAfter;
+            if (retryAfter > delay) delay = retryAfter;
+        }
         if (outcome.ServerRetry is { } retry)
         {
             var bound = retry < MaxDelay ? retry : MaxDelay;

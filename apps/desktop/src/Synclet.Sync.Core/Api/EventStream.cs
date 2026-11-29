@@ -134,6 +134,8 @@ public sealed class EventStream
     private readonly string _token;
     private readonly TimeProvider _time;
     private readonly ReconnectPolicy _policy;
+    // The last retry: value of any stream; it outlives reconnects.
+    private long? _serverRetryMs;
 
     public EventStream(HttpClient http, Uri origin, string token, TimeProvider? time = null, Random? random = null)
     {
@@ -197,9 +199,10 @@ public sealed class EventStream
             if (attempt.OpenedAt is { } opened) attempt.OpenFor = _time.GetElapsedTime(opened);
             yield return new SyncEvent.Disconnected(attempt.Error);
 
+            if (attempt.Parser?.RetryMilliseconds is { } seen) _serverRetryMs = seen;
             var delay = _policy.Next(new ReconnectOutcome(
                 attempt.Slow, attempt.OpenFor, attempt.RetryAfter,
-                attempt.Parser?.RetryMilliseconds is { } ms ? TimeSpan.FromMilliseconds(ms) : null));
+                _serverRetryMs is { } ms ? TimeSpan.FromMilliseconds(ms) : null));
             try
             {
                 await Task.Delay(delay, _time, ct).ConfigureAwait(false);
@@ -235,7 +238,18 @@ public sealed class EventStream
         {
             if (!response.IsSuccessStatusCode)
             {
-                var error = await SyncApiException.FromResponseAsync(response, _time, ct).ConfigureAwait(false);
+                SyncApiException error;
+                using (var idle = Watchdog(ct))
+                {
+                    try
+                    {
+                        error = await SyncApiException.FromResponseAsync(response, _time, idle.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        throw new TimeoutException("The error response stalled.");
+                    }
+                }
                 if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                 {
                     // Only the server's own rejection (error body with a code) means "sign in again".

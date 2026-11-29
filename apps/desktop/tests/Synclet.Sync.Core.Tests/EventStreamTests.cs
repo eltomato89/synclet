@@ -2,7 +2,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Threading.Channels;
-using Microsoft.Extensions.Time.Testing;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Tests.Fakes;
 
@@ -20,7 +19,7 @@ public class EventStreamTests : IAsyncDisposable
     }
 
     private readonly StubHttpHandler _stub = new();
-    private readonly FakeTimeProvider _time = new(new DateTimeOffset(2026, 11, 29, 10, 0, 0, TimeSpan.Zero));
+    private readonly TrackingTimeProvider _time = new(new DateTimeOffset(2026, 11, 29, 10, 0, 0, TimeSpan.Zero));
     private readonly CancellationTokenSource _cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
     private readonly Channel<object> _out = Channel.CreateUnbounded<object>();
     private Task? _pump;
@@ -54,8 +53,10 @@ public class EventStreamTests : IAsyncDisposable
 
     private async Task<T> NextAsync<T>() => Assert.IsType<T>(await NextAsync());
 
-    /// <summary>Lets the pump reach its next await (real time, trivial).</summary>
-    private static Task Settle() => Task.Delay(50, Ct);
+    private static readonly TimeSpan Second = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan Minute = TimeSpan.FromSeconds(60);
+
+    private Task TimerAsync(TimeSpan due) => _time.WaitForTimerAsync(due, Ct);
 
     private ChannelStream Sse(Action<HttpResponseMessage>? configure = null)
     {
@@ -70,11 +71,7 @@ public class EventStreamTests : IAsyncDisposable
         return body;
     }
 
-    private async Task AwaitRequestsAsync(int count)
-    {
-        for (var i = 0; i < 400 && _stub.Requests.Count < count; i++) await Task.Delay(5, Ct);
-        Assert.Equal(count, _stub.Requests.Count);
-    }
+    private Task AwaitRequestsAsync(int count) => _stub.WaitForRequestsAsync(count, Ct);
 
     // ---- Parser ----
 
@@ -173,7 +170,24 @@ public class EventStreamTests : IAsyncDisposable
         Assert.Equal(TimeSpan.FromSeconds(60), policy.Next(new ReconnectOutcome(ServerRetry: TimeSpan.FromHours(1))));
     }
 
+    [Fact]
+    public void Retry_after_is_capped_at_one_hour()
+    {
+        var policy = new ReconnectPolicy(new MiddleRandom());
+        Assert.Equal(TimeSpan.FromHours(1), policy.Next(new ReconnectOutcome(Slow: true, RetryAfter: TimeSpan.FromDays(400))));
+    }
+
     // ---- Stream ----
+
+    /// <summary>The stream waits exactly <paramref name="delay"/> before request number <paramref name="next"/>.</summary>
+    private async Task ExpectReconnectAfterAsync(TimeSpan delay, int next)
+    {
+        await TimerAsync(delay);
+        _time.Advance(delay - TimeSpan.FromMilliseconds(1));
+        Assert.Equal(next - 1, _stub.Requests.Count);
+        _time.Advance(TimeSpan.FromMilliseconds(1));
+        await AwaitRequestsAsync(next);
+    }
 
     [Fact]
     public async Task Events_are_translated_and_request_is_authenticated()
@@ -205,13 +219,7 @@ public class EventStreamTests : IAsyncDisposable
         first.End();
         var gone = await NextAsync<SyncEvent.Disconnected>();
         Assert.Null(gone.Error);
-        await Settle();
-
-        _time.Advance(TimeSpan.FromMilliseconds(999));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromMilliseconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Second, 2);
         await NextAsync<SyncEvent.Connected>();
     }
 
@@ -222,17 +230,14 @@ public class EventStreamTests : IAsyncDisposable
         Sse();
         Start();
         await NextAsync<SyncEvent.Connected>();
-        await Settle();
+        await TimerAsync(Minute);
         _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
+        Assert.False(_out.Reader.TryRead(out _));
 
-        _time.Advance(TimeSpan.FromSeconds(1));
+        _time.Advance(Second);
         var gone = await NextAsync<SyncEvent.Disconnected>();
         Assert.IsType<TimeoutException>(gone.Error);
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Second, 2);
     }
 
     [Fact]
@@ -243,12 +248,11 @@ public class EventStreamTests : IAsyncDisposable
         await NextAsync<SyncEvent.Connected>();
         for (var i = 0; i < 4; i++)
         {
-            await Settle();
+            await TimerAsync(Minute);          // the watchdog of the read that is waiting now
             _time.Advance(TimeSpan.FromSeconds(30));
-            await Settle();
-            body.Send(": ping\n\n");
+            body.Send(": ping\n\n");          // re-arms the watchdog
         }
-        await Settle();
+        await TimerAsync(Minute);
         Assert.Single(_stub.Requests);
         Assert.False(_out.Reader.TryRead(out _));
     }
@@ -261,28 +265,20 @@ public class EventStreamTests : IAsyncDisposable
         Sse();
         Start();
         await NextAsync<SyncEvent.Connected>();
-        a.Send(": ping\n\n");
-        await Settle();
+        await TimerAsync(Minute);
         _time.Advance(TimeSpan.FromSeconds(30));
         a.Send(": ping\n\n");
-        await Settle();
+        await TimerAsync(Minute);
         _time.Advance(TimeSpan.FromSeconds(31));
         a.End();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Second, 2);
         await NextAsync<SyncEvent.Connected>();
 
-        // The second one dies at once: the next delay is 2 s (not reset, but not 1 s either).
+        // The second one dies at once: the next delay is 2 s (the sequence restarted, it is not at 1 s again).
         b.End();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromMilliseconds(1999));
-        await Settle();
-        Assert.Equal(2, _stub.Requests.Count);
-        _time.Advance(TimeSpan.FromMilliseconds(1));
-        await AwaitRequestsAsync(3);
+        await ExpectReconnectAfterAsync(TimeSpan.FromSeconds(2), 3);
     }
 
     [Theory]
@@ -295,12 +291,7 @@ public class EventStreamTests : IAsyncDisposable
         Start();
         var gone = await NextAsync<SyncEvent.Disconnected>();
         Assert.IsType<SyncApiException>(gone.Error);
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Minute, 2);
     }
 
     [Fact]
@@ -311,12 +302,22 @@ public class EventStreamTests : IAsyncDisposable
         Sse();
         Start();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(119));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(TimeSpan.FromSeconds(120), 2);
+    }
+
+    [Fact]
+    public async Task Error_response_whose_body_stalls_is_dropped_after_60s()
+    {
+        var stalled = new ChannelStream();
+        _stub.Respond(_ => new HttpResponseMessage(HttpStatusCode.BadGateway) { Content = new StreamContent(stalled) });
+        Sse();
+        Start();
+        await stalled.ReadStarted.WaitAsync(Guard, Ct);   // the header watchdog is gone, the body watchdog runs
+        await TimerAsync(Minute);
+        _time.Advance(Minute);
+        var gone = await NextAsync<SyncEvent.Disconnected>();
+        Assert.IsType<TimeoutException>(gone.Error);
+        await ExpectReconnectAfterAsync(Second, 2);
     }
 
     [Fact]
@@ -326,12 +327,7 @@ public class EventStreamTests : IAsyncDisposable
         Sse();
         Start();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Minute, 2);
     }
 
     [Fact]
@@ -344,12 +340,7 @@ public class EventStreamTests : IAsyncDisposable
         body.Send("event: bye\ndata: {\"reason\":\"too_many_streams\"}\n\n");
         Assert.Equal(new SyncEvent.Bye("too_many_streams"), await NextAsync());
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Minute, 2);
     }
 
     [Fact]
@@ -362,9 +353,7 @@ public class EventStreamTests : IAsyncDisposable
         body.Send("event: bye\ndata: {\"reason\":\"server_shutdown\"}\n\n");
         Assert.Equal(new SyncEvent.Bye("server_shutdown"), await NextAsync());
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Second, 2);
     }
 
     [Fact]
@@ -385,12 +374,7 @@ public class EventStreamTests : IAsyncDisposable
         Sse();
         Start();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Minute, 2);
     }
 
     [Fact]
@@ -403,12 +387,26 @@ public class EventStreamTests : IAsyncDisposable
         body.Send("retry: 20000\n\n");
         body.End();
         await NextAsync<SyncEvent.Disconnected>();
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(19));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(TimeSpan.FromSeconds(20), 2);
+    }
+
+    [Fact]
+    public async Task Retry_field_survives_reconnects()
+    {
+        var first = Sse();
+        var second = Sse();
+        Sse();
+        Start();
+        await NextAsync<SyncEvent.Connected>();
+        first.Send("retry: 20000\n\n");
+        first.End();
+        await NextAsync<SyncEvent.Disconnected>();
+        await ExpectReconnectAfterAsync(TimeSpan.FromSeconds(20), 2);
+        await NextAsync<SyncEvent.Connected>();
+
+        second.End();   // no retry: on this stream; the earlier value still applies
+        await NextAsync<SyncEvent.Disconnected>();
+        await ExpectReconnectAfterAsync(TimeSpan.FromSeconds(20), 3);
     }
 
     [Fact]
@@ -421,12 +419,7 @@ public class EventStreamTests : IAsyncDisposable
         body.Send(new byte[SseParser.MaxLineBytes + 1].Select(_ => (byte)'a').ToArray());
         var gone = await NextAsync<SyncEvent.Disconnected>();
         Assert.NotNull(gone.Error);
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(59));
-        await Settle();
-        Assert.Single(_stub.Requests);
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Minute, 2);
     }
 
     [Fact]
@@ -439,9 +432,7 @@ public class EventStreamTests : IAsyncDisposable
         body.Break(new IOException("reset"));
         var gone = await NextAsync<SyncEvent.Disconnected>();
         Assert.IsType<IOException>(gone.Error);
-        await Settle();
-        _time.Advance(TimeSpan.FromSeconds(1));
-        await AwaitRequestsAsync(2);
+        await ExpectReconnectAfterAsync(Second, 2);
     }
 
     [Fact]

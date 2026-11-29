@@ -23,6 +23,19 @@ public sealed class StubHttpHandler : HttpMessageHandler
 
     public List<RecordedRequest> Requests { get; } = [];
 
+    private readonly SemaphoreSlim _arrived = new(0);
+    private int _count;
+
+    /// <summary>Completes once at least <paramref name="count"/> requests have arrived (no polling).</summary>
+    public async Task WaitForRequestsAsync(int count, CancellationToken ct = default)
+    {
+        while (Volatile.Read(ref _count) < count)
+        {
+            if (!await _arrived.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false) && Volatile.Read(ref _count) < count)
+                throw new TimeoutException($"Expected {count} requests, saw {_count}.");
+        }
+    }
+
     public RecordedRequest Last => Requests[^1];
 
     public StubHttpHandler Respond(Func<HttpRequestMessage, HttpResponseMessage> response)
@@ -54,6 +67,8 @@ public sealed class StubHttpHandler : HttpMessageHandler
         ct.ThrowIfCancellationRequested();
         var body = request.Content == null ? [] : await request.Content.ReadAsByteArrayAsync(ct);
         Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, request.Headers, request.Content?.Headers, body));
+        Interlocked.Increment(ref _count);
+        _arrived.Release();
         if (_responses.Count == 0) throw new InvalidOperationException($"No response prepared for {request.Method} {request.RequestUri}");
         var response = _responses.Dequeue()(request);
         response.RequestMessage = request;

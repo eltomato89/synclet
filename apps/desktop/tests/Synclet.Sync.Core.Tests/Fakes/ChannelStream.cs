@@ -9,6 +9,10 @@ public sealed class ChannelStream : Stream
     private readonly Channel<byte[]> _chunks = Channel.CreateUnbounded<byte[]>();
     private byte[] _current = [];
     private int _offset;
+    private readonly TaskCompletionSource _readStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when the consumer first asks for bytes.</summary>
+    public Task ReadStarted => _readStarted.Task;
 
     public void Send(string text) => _chunks.Writer.TryWrite(Encoding.UTF8.GetBytes(text));
 
@@ -20,6 +24,7 @@ public sealed class ChannelStream : Stream
 
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default)
     {
+        _readStarted.TrySetResult();
         while (_offset >= _current.Length)
         {
             if (!await _chunks.Reader.WaitToReadAsync(ct).ConfigureAwait(false)) return 0;
