@@ -22,7 +22,10 @@ namespace Synclet.Sync.Core.Engine;
 /// This class does not depend on either: collect the changes in the callback and call it after
 /// <c>DrainAsync</c> returned, which is valid under both contracts. Files of a newly listed folder are not
 /// reported as changes by the mirror (the listing is the answer), which is why <see cref="ExpandPinsAsync"/>
-/// returns them itself. Pinned files that are already known are available through <see cref="PinnedFiles"/>.
+/// returns them itself. The listings <see cref="ExpandPinsAsync"/> performs may themselves produce host changes
+/// (items that moved here); no second round is needed, because it walks the whole new subtree itself and returns
+/// every file in it. Call <see cref="CompletePinsAsync"/> once at startup: it finishes interrupted
+/// <see cref="PinAsync"/> calls and listings that never happened. Pinned files that are already known are available through <see cref="PinnedFiles"/>.
 /// </remarks>
 public sealed class PinManager
 {
@@ -53,16 +56,23 @@ public sealed class PinManager
         if (item.IsFolder) await WalkAsync(item.Id, collectAll: false, null, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Removes the pin of the item. Stored records and downloaded content stay.</summary>
+    /// <summary>
+    /// Removes the pin of the item. Stored records and downloaded content stay. Only a pin set on this very item is
+    /// removed: unpinning a child of a pinned folder changes nothing while an ancestor stays pinned
+    /// (<see cref="IsPinned"/> remains true).
+    /// </summary>
     public void Unpin(string itemId) => _db.Unpin(itemId);
 
     /// <summary>True when the item or one of its ancestors is pinned.</summary>
     public bool IsPinned(string itemId)
     {
-        var pins = _db.GetPins().ToHashSet(StringComparer.Ordinal);
-        if (pins.Count == 0) return false;
-        return pins.Contains(itemId) || _db.GetAncestors(itemId).Any(a => pins.Contains(a.Id));
+        return IsPinned(itemId, LoadPins());
     }
+
+    private HashSet<string> LoadPins() => _db.GetPins().ToHashSet(StringComparer.Ordinal);
+
+    private bool IsPinned(string itemId, HashSet<string> pins) =>
+        pins.Count > 0 && (pins.Contains(itemId) || _db.GetAncestors(itemId).Any(a => pins.Contains(a.Id)));
 
     /// <summary>All stored files that are pinned directly or through a pinned ancestor, ordered by id.</summary>
     public IReadOnlyList<ItemRecord> PinnedFiles()
@@ -90,10 +100,11 @@ public sealed class PinManager
     public IReadOnlyList<string> FilesNeedingContent(IReadOnlyList<ItemChange> changes)
     {
         var result = new List<string>();
+        var pins = LoadPins();
         foreach (var c in changes)
         {
-            if (c.New is not { IsFolder: false } file || !IsPinned(file.Id)) continue;
-            if (c.Old is null || ContentChanged(c.Old, file) || !WasPinned(c.Old)) result.Add(file.Id);
+            if (c.New is not { IsFolder: false } file || !IsPinned(file.Id, pins)) continue;
+            if (c.Old is null || ContentChanged(c.Old, file) || !WasPinned(c.Old, pins)) result.Add(file.Id);
         }
         return result;
     }
@@ -102,23 +113,47 @@ public sealed class PinManager
     /// Completes the pins after remote changes: every folder of <paramref name="changes"/> that is (now) pinned and
     /// not listed yet is listed together with its subfolders, and a folder moved into a pin from outside is walked
     /// as a whole. Returns the ids of the files found that way (they need content; not part of the changes).
-    /// Pins of items that moved to another space follow them. Must not be called from a host callback (see the
+    /// Pins follow items that moved to another space. Must not be called from a host callback (see the
     /// class remarks).
     /// </summary>
     public async Task<IReadOnlyList<string>> ExpandPinsAsync(IReadOnlyList<ItemChange> changes, CancellationToken ct = default)
     {
+        SyncPinSpaces();
+        var pins = LoadPins();
         var found = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var c in changes)
         {
-            if (c.New is not { } now) continue;
-            if (c.Old is { } old && old.SpaceId != now.SpaceId && _db.GetPins().Contains(now.Id, StringComparer.Ordinal))
-                _db.Pin(now.Id, now.SpaceId);
-            if (!now.IsFolder || !IsPinned(now.Id) || !seen.Add(now.Id)) continue;
-            var entered = c.Old is null || !WasPinned(c.Old);
-            await WalkAsync(now.Id, entered, found, ct).ConfigureAwait(false);
+            if (c.New is not { IsFolder: true } now || !IsPinned(now.Id, pins) || !seen.Add(now.Id)) continue;
+            if (_db.GetItem(now.Id) is not { } current) continue;
+            var entered = c.Old is null || !WasPinned(c.Old, pins);
+            if (entered || !current.Listed) await WalkAsync(now.Id, entered, found, ct).ConfigureAwait(false);
         }
-        return found;
+        return found.Distinct(StringComparer.Ordinal).ToList();
+    }
+
+    /// <summary>
+    /// Finishes what interrupted or never happened: lists every unlisted folder below every pin and returns all
+    /// pinned files (the platform skips the ones it already holds). Call once at startup.
+    /// </summary>
+    public async Task<IReadOnlyList<string>> CompletePinsAsync(CancellationToken ct = default)
+    {
+        SyncPinSpaces();
+        foreach (var pin in LoadPins().Order(StringComparer.Ordinal))
+            if (_db.GetItem(pin) is not { IsFolder: false })
+                await WalkAsync(pin, false, null, ct).ConfigureAwait(false);
+        return PinnedFiles().Select(f => f.Id).ToList();
+    }
+
+    /// <summary>
+    /// A cross-space move keeps ids but changes the space of the item and its descendants; the pin rows carry the
+    /// space, so every pin (on the moved item or any descendant) is re-assigned to its item's current space.
+    /// </summary>
+    private void SyncPinSpaces()
+    {
+        foreach (var id in _db.GetPins())
+            if (_db.GetItem(id) is { } item && !_db.GetPins(item.SpaceId).Contains(id, StringComparer.Ordinal))
+                _db.Pin(id, item.SpaceId);
     }
 
     /// <summary>Drops the pins of removed items (the mirror already deletes pins with their items).</summary>
@@ -138,7 +173,11 @@ public sealed class PinManager
         {
             var wasListed = _db.GetItem(entry.Id) is { Listed: true };
             var collect = entry.CollectAll || !wasListed;
-            foreach (var child in await _sync.ListChildrenAsync(entry.Id, ct).ConfigureAwait(false))
+            // Listed folders are enumerated locally; only unlisted ones (or an unstored space root) hit the server.
+            var children = wasListed
+                ? _db.GetChildren(entry.Id)
+                : await _sync.ListChildrenAsync(entry.Id, ct).ConfigureAwait(false);
+            foreach (var child in children)
             {
                 if (child.IsFolder) queue.Enqueue((child.Id, collect));
                 else if (collect) found?.Add(child.Id);
@@ -146,8 +185,8 @@ public sealed class PinManager
         }
     }
 
-    private bool WasPinned(ItemRecord old) =>
-        _db.GetPins().Contains(old.Id, StringComparer.Ordinal) || (old.ParentId is { } parent && IsPinned(parent));
+    private bool WasPinned(ItemRecord old, HashSet<string> pins) =>
+        pins.Contains(old.Id) || (old.ParentId is { } parent && IsPinned(parent, pins));
 
     private static bool ContentChanged(ItemRecord old, ItemRecord now) =>
         old.Version is null || now.Version is null ? old.ContentEtag != now.ContentEtag : old.Version != now.Version;

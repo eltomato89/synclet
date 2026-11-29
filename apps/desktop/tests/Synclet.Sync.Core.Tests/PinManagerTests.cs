@@ -219,4 +219,80 @@ public sealed class PinManagerTests : IDisposable
         Assert.NotNull(_db.GetItem(f.Id));
         Assert.True(_db.GetItem(a.Id)!.Listed);
     }
+
+    [Fact]
+    public async Task Unpinning_a_child_of_a_pinned_folder_is_a_no_op()
+    {
+        var a = _server.AddFolder("root", "A");
+        var f = _server.AddFile(a.Id, "f.txt");
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+
+        _pins.Unpin(f.Id);
+
+        Assert.True(_pins.IsPinned(f.Id));
+        Assert.Equal([f.Id], _pins.PinnedFiles().Select(x => x.Id));
+    }
+
+    [Fact]
+    public async Task Pins_follow_a_cross_space_move()
+    {
+        var spaceId = _server.AddSpace("Team");
+        var teamRoot = _server.RootOf(spaceId);
+        var a = _server.AddFolder("root", "A");
+        var b = _server.AddFolder(a.Id, "B");
+        var f = _server.AddFile(b.Id, "f.txt");
+        await _sync.ReloadSpacesAsync(await _server.GetAccountAsync(Ct), new CultureInfo("de-DE"), Ct);
+        await _sync.ListChildrenAsync("root", Ct);
+        await _sync.ListChildrenAsync(teamRoot, Ct);
+        await _pins.PinAsync(a.Id, Ct);
+        await _pins.PinAsync(b.Id, Ct);
+        _host.Clear();
+        _server.Move(a.Id, teamRoot);
+        await _sync.DrainAsync([SyncIds.PersonalSpace, spaceId], Ct);
+
+        var found = await _pins.ExpandPinsAsync(_host.Changes, Ct);
+
+        Assert.Equal(spaceId, _db.GetItem(b.Id)!.SpaceId);
+        Assert.Equal([a.Id, b.Id], _db.GetPins(spaceId).Order(StringComparer.Ordinal));
+        Assert.Empty(_db.GetPins(SyncIds.PersonalSpace));
+        Assert.Empty(found); // already pinned before the move: content is present
+        Assert.True(_pins.IsPinned(f.Id));
+    }
+
+    [Fact]
+    public async Task Expand_does_not_walk_listed_pinned_folders_again()
+    {
+        var a = _server.AddFolder("root", "A");
+        var b = _server.AddFolder(a.Id, "B");
+        _server.AddFile(b.Id, "f.txt");
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        _server.Rename(b.Id, "B2");
+        await DrainAsync();
+        _server.Calls.Clear();
+
+        var found = await _pins.ExpandPinsAsync(_host.Changes, Ct);
+
+        Assert.Empty(found);
+        Assert.Empty(_server.Calls);
+    }
+
+    [Fact]
+    public async Task CompletePins_finishes_an_interrupted_pin_and_returns_pinned_files()
+    {
+        var a = _server.AddFolder("root", "A");
+        var b = _server.AddFolder(a.Id, "B");
+        var f = _server.AddFile(b.Id, "f.txt");
+        var g = _server.AddFile(a.Id, "g.txt");
+        await StartAsync();
+        await _sync.ListChildrenAsync(a.Id, Ct);
+        _db.Pin(a.Id, SyncIds.PersonalSpace); // pin stored, subtree walk never finished
+        Assert.False(_db.GetItem(b.Id)!.Listed);
+
+        var files = await _pins.CompletePinsAsync(Ct);
+
+        Assert.True(_db.GetItem(b.Id)!.Listed);
+        Assert.Equal([f.Id, g.Id], files.Order(StringComparer.Ordinal));
+    }
 }
