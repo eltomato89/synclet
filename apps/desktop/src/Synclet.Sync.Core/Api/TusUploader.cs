@@ -51,6 +51,8 @@ public sealed class TusUploader
     public static readonly TimeSpan LockedDelay = TimeSpan.FromSeconds(2);
 
     private const int MaxRestarts = 3;
+    private const int ItemFetchAttempts = 3;
+    private static readonly TimeSpan ItemFetchDelay = TimeSpan.FromSeconds(1);
 
     private readonly HttpClient _http;
     private readonly Uri _origin;
@@ -79,17 +81,18 @@ public sealed class TusUploader
     /// to the server's offset by seeking, or by reading on when it cannot seek). Resumes a stored upload of the
     /// same target, size and mtime. Returns the published item.
     /// </summary>
-    public async Task<SyncItem> UploadAsync(TusTarget target, Stream content, long length, DateTimeOffset modifiedAt,
+    public async Task<SyncItem> UploadAsync(TusTarget target, Stream content, long length, DateTimeOffset? modifiedAt,
         IProgress<long>? progress, CancellationToken ct)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        var mtime = TruncateToMilliseconds(modifiedAt);
+        DateTimeOffset? mtime = modifiedAt is { } m ? TruncateToMilliseconds(m) : null; // null: no mtime metadata, fixed key part
         var key = Key(target, length, mtime);
         var slot = SlotKey(target);
 
         await DropSupersededAsync(slot, key, ct).ConfigureAwait(false);
 
         var resyncs = 0;
+        var source = new SourceCursor();
         var buffer = new byte[(int)Math.Min(_chunkSize, Math.Max(length, 1))];
         for (var restarts = 0; ; restarts++)
         {
@@ -104,7 +107,7 @@ public sealed class TusUploader
 
             try
             {
-                var item = await SendChunksAsync(location!, offset, content, length, buffer, progress, resyncs, ct)
+                var item = await SendChunksAsync(location!, offset, content, source, length, buffer, progress, () => Forget(key, slot), resyncs, ct)
                     .ConfigureAwait(false);
                 if (item != null)
                 {
@@ -127,7 +130,7 @@ public sealed class TusUploader
     // ---- Create / resume ----
 
     private async Task<(Uri? Location, long Offset, SyncItem? Done)> OpenAsync(TusTarget target, string key, string slot,
-        long length, DateTimeOffset mtime, CancellationToken ct)
+        long length, DateTimeOffset? mtime, CancellationToken ct)
     {
         if (_state.Get(key) is { } stored)
         {
@@ -165,8 +168,8 @@ public sealed class TusUploader
         var created = res.Headers.Location?.OriginalString
             ?? throw new SyncApiException(res.StatusCode, null, "tus: Location missing.", null, null);
         var uri = ResolveLocation(created);
-        _state.Set(key, created, length, mtime);
-        _state.Set(slot, key, length, mtime); // slot -> key -> location
+        _state.Set(key, created, length, mtime ?? DateTimeOffset.UnixEpoch);
+        _state.Set(slot, key, length, mtime ?? DateTimeOffset.UnixEpoch); // slot -> key -> location
         return (uri, 0, null);
     }
 
@@ -197,11 +200,9 @@ public sealed class TusUploader
     // ---- Transfer ----
 
     /// <summary>Null when the upload is gone on the server (404/410).</summary>
-    private async Task<SyncItem?> SendChunksAsync(Uri location, long offset, Stream content, long length, byte[] buffer,
-        IProgress<long>? progress, int resyncs, CancellationToken ct)
+    private async Task<SyncItem?> SendChunksAsync(Uri location, long offset, Stream content, SourceCursor source, long length,
+        byte[] buffer, IProgress<long>? progress, Action completed, int resyncs, CancellationToken ct)
     {
-        await SkipAsync(content, offset, ct).ConfigureAwait(false);
-        var read = offset; // Position of `content`.
         progress?.Report(offset);
         var locked = 0;
         var chunk = 0;
@@ -211,15 +212,10 @@ public sealed class TusUploader
         {
             if (chunk == 0 && offset < length)
             {
-                if (read != offset) // After a resync the source is repositioned.
-                {
-                    if (!content.CanSeek && offset < read) throw new IOException("The upload source cannot rewind to the server's offset.");
-                    await SkipAsync(content, offset, ct).ConfigureAwait(false);
-                    read = offset;
-                }
+                await MoveToAsync(content, source, offset, ct).ConfigureAwait(false);
                 chunk = (int)Math.Min(buffer.Length, length - offset);
                 await ReadExactlyAsync(content, buffer, chunk, offset, ct).ConfigureAwait(false);
-                read += chunk;
+                source.Position += chunk;
                 chunkOffset = offset;
             }
 
@@ -233,7 +229,7 @@ public sealed class TusUploader
             {
                 case HttpStatusCode.OK or HttpStatusCode.Created:
                     progress?.Report(length);
-                    return await ReadItemAsync(res, ct).ConfigureAwait(false);
+                    return await ReadItemAsync(res, ct, completed).ConfigureAwait(false);
 
                 case HttpStatusCode.NoContent:
                     offset = HeaderLong(res, "Upload-Offset")
@@ -242,6 +238,7 @@ public sealed class TusUploader
                         throw new SyncApiException(res.StatusCode, null, "tus: unexpected Upload-Offset.", null, null);
                     progress?.Report(offset);
                     chunk = 0;
+                    locked = 0; // Counts consecutive 423s only.
                     break;
 
                 case HttpStatusCode.Locked:
@@ -279,7 +276,13 @@ public sealed class TusUploader
     }
 
     /// <summary>The completing response carries the item as JSON; otherwise <c>X-Synclet-Item</c> names it (§7.4).</summary>
-    private async Task<SyncItem> ReadItemAsync(HttpResponseMessage res, CancellationToken ct)
+    /// <remarks>
+    /// <paramref name="completed"/> runs before the fallback <c>GET</c>: once the server published the file the
+    /// stored upload is useless, and keeping it would make the next attempt create a second upload (a duplicate
+    /// under <c>onConflict=rename</c>). Residual risk: if the connection drops after the server completed but before
+    /// the response arrives, the next attempt cannot know and the stored upload (404/410 on HEAD) starts over.
+    /// </remarks>
+    private async Task<SyncItem> ReadItemAsync(HttpResponseMessage res, CancellationToken ct, Action? completed = null)
     {
         try
         {
@@ -296,6 +299,25 @@ public sealed class TusUploader
         if (!res.Headers.TryGetValues("X-Synclet-Item", out var ids) || ids.FirstOrDefault() is not { Length: > 0 } id)
             throw new SyncApiException(res.StatusCode, null, "tus: completed upload without item.", null, null);
 
+        completed?.Invoke();
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                return await GetItemAsync(id, ct).ConfigureAwait(false);
+            }
+            catch (SyncApiException e) when (e.IsTransient)
+            {
+                if (attempt >= ItemFetchAttempts)
+                    throw new SyncApiException(e.Status, e.Code, $"The upload completed as item {id}, but it could not be fetched: {e.Message}",
+                        null, e.RetryAfter, e);
+            }
+            await Task.Delay(ItemFetchDelay, _time, ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task<SyncItem> GetItemAsync(string id, CancellationToken ct)
+    {
         using var get = Build(HttpMethod.Get, new Uri(_origin, "/api/sync/v1/items/" + Uri.EscapeDataString(id)));
         using var itemRes = await SendAsync(get, ct).ConfigureAwait(false);
         if (!itemRes.IsSuccessStatusCode) throw await Fail(itemRes, ct).ConfigureAwait(false);
@@ -381,33 +403,42 @@ public sealed class TusUploader
     private static DateTimeOffset TruncateToMilliseconds(DateTimeOffset value) =>
         DateTimeOffset.FromUnixTimeMilliseconds(value.ToUnixTimeMilliseconds());
 
-    private static string MetadataHeader(TusTarget target, DateTimeOffset mtime) =>
+    private static string MetadataHeader(TusTarget target, DateTimeOffset? mtime) =>
         string.Join(',', target.Metadata()
-            .Append(("modifiedAt", mtime.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture)))
+            .Concat(mtime is { } m ? [("modifiedAt", m.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture))] : [])
             .Select(p => $"{p.Item1} {Convert.ToBase64String(Encoding.UTF8.GetBytes(p.Item2))}"));
 
     /// <summary>Resume key: <c>sha256(target + length + modifiedAt)</c>.</summary>
-    public static string Key(TusTarget target, long length, DateTimeOffset modifiedAt) =>
-        Hash($"{target.Description}\n{length.ToString(CultureInfo.InvariantCulture)}\n{modifiedAt.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture)}");
+    public static string Key(TusTarget target, long length, DateTimeOffset? modifiedAt) =>
+        Hash($"{target.Description}\n{length.ToString(CultureInfo.InvariantCulture)}\n{(modifiedAt?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? "none")}");
 
     /// <summary>Points to the key of the latest upload of a target whatever its size and mtime, to find obsolete ones.</summary>
     public static string SlotKey(TusTarget target) => "target:" + Hash(target.Description);
 
     private static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
 
-    private static async Task SkipAsync(Stream content, long offset, CancellationToken ct)
+    /// <summary>Where the (possibly non-seekable) source stands, relative to its start at the first call.</summary>
+    private sealed class SourceCursor
+    {
+        public long Position;
+    }
+
+    /// <summary>Positions the source at <paramref name="offset"/>: seeks, or reads on when it cannot seek.</summary>
+    private static async Task MoveToAsync(Stream content, SourceCursor source, long offset, CancellationToken ct)
     {
         if (content.CanSeek)
         {
             content.Position = offset;
+            source.Position = offset;
             return;
         }
+        if (offset < source.Position) throw new IOException("The upload source cannot rewind to the server's offset.");
         var scratch = new byte[81920];
-        while (offset > 0)
+        while (source.Position < offset)
         {
-            var n = await content.ReadAsync(scratch.AsMemory(0, (int)Math.Min(scratch.Length, offset)), ct).ConfigureAwait(false);
+            var n = await content.ReadAsync(scratch.AsMemory(0, (int)Math.Min(scratch.Length, offset - source.Position)), ct).ConfigureAwait(false);
             if (n == 0) throw new IOException("The upload source ended before the resume offset.");
-            offset -= n;
+            source.Position += n;
         }
     }
 

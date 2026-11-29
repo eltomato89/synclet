@@ -152,11 +152,11 @@ public sealed class SyncApiClient : ISyncApi
         return SendJsonAsync(req, SyncJsonContext.Default.SyncItem, ct);
     }
 
-    /// <summary>Resumable path for large files (SYNC_API §7). Without a modification time the resume key changes per call.</summary>
+    /// <summary>Resumable path for large files (SYNC_API §7).</summary>
     private Task<SyncItem> UploadWithTusAsync(TusTarget target, Stream content, long length, DateTimeOffset? modifiedAt,
         IProgress<long>? progress, CancellationToken ct) =>
         new TusUploader(_http, _origin, _token, _tusState, _time)
-            .UploadAsync(target, content, length, modifiedAt ?? _time.GetUtcNow(), progress, ct);
+            .UploadAsync(target, content, length, modifiedAt, progress, ct);
 
     // ---- Helpers ----
 

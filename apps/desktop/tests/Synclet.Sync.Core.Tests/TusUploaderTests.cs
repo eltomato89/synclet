@@ -15,7 +15,10 @@ public class TusUploaderTests
 
     private readonly FakeTusServer _server = new();
     private readonly MemoryTusStateStore _state = new();
-    private readonly FakeTimeProvider _time = new();
+    private readonly FakeTimeProvider _fake = new();
+    private readonly SignalTime _time;
+
+    public TusUploaderTests() => _time = new SignalTime(_fake);
 
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
@@ -101,6 +104,22 @@ public class TusUploaderTests
     }
 
     [Fact]
+    public async Task Changed_mtime_terminates_stored_upload()
+    {
+        var data = Data(5000);
+        _server.Uploads["u1"] = new FakeTusServer.Upload(data.Length) { Offset = 100 };
+        var oldKey = TusUploader.Key(Target, data.Length, Mtime);
+        _state.Set(oldKey, "/api/sync/v1/uploads/u1", data.Length, Mtime);
+        _state.Set(TusUploader.SlotKey(Target), oldKey, data.Length, Mtime);
+
+        await Uploader(4096).UploadAsync(Target, new MemoryStream(data), data.Length, Mtime.AddSeconds(5), null, Ct);
+
+        Assert.Equal("/api/sync/v1/uploads/u1", Assert.Single(_server.Of("DELETE")).Uri.AbsolutePath);
+        Assert.Single(_server.Of("POST"));
+        Assert.Empty(_state.Entries);
+    }
+
+    [Fact]
     public async Task Stored_upload_with_other_length_on_the_server_is_terminated()
     {
         var data = Data(6000);
@@ -130,19 +149,15 @@ public class TusUploaderTests
     [Fact]
     public async Task Locked_423_is_retried_five_times_at_2s()
     {
-        var data = Data(100);
         var locked = 0;
         _server.Interceptors.Add(r => r.Method.Method == "PATCH" && locked++ < 5 ? FakeTusServer.Plain(HttpStatusCode.Locked) : null);
 
-        var task = Upload(data);
+        var task = Upload(Data(100));
         for (var i = 0; i < 5; i++)
         {
-            await WaitForRequests(i + 2); // POST + (i + 1) PATCH
-            Assert.Equal(i + 2, _server.Requests.Count);
-            _time.Advance(TimeSpan.FromSeconds(1));
-            await Task.Yield();
-            Assert.Equal(i + 2, _server.Requests.Count); // Not yet: 2 s.
-            _time.Advance(TimeSpan.FromSeconds(1));
+            Assert.Equal(TimeSpan.FromSeconds(2), await _time.NextTimer(Ct)); // Armed after the 423 came back.
+            Assert.Equal(i + 2, _server.Requests.Count); // POST + (i + 1) PATCH
+            _fake.Advance(TimeSpan.FromSeconds(2));
         }
         Assert.Equal("f_new", (await task).Id);
         Assert.Equal(6, _server.Of("PATCH").Count());
@@ -156,8 +171,8 @@ public class TusUploaderTests
         var task = Upload(Data(100));
         for (var i = 0; i < 5; i++)
         {
-            await WaitForRequests(i + 2);
-            _time.Advance(TimeSpan.FromSeconds(2));
+            await _time.NextTimer(Ct);
+            _fake.Advance(TimeSpan.FromSeconds(2));
         }
         var ex = await Assert.ThrowsAsync<SyncApiException>(() => task);
         Assert.Equal(HttpStatusCode.Locked, ex.Status);
@@ -166,9 +181,108 @@ public class TusUploaderTests
         Assert.NotEmpty(_state.Entries); // Still resumable.
     }
 
-    private async Task WaitForRequests(int count)
+    [Fact]
+    public async Task Locked_423_counter_resets_after_a_successful_chunk()
     {
-        for (var i = 0; i < 200 && _server.Requests.Count < count; i++) await Task.Delay(5, Ct);
+        var data = Data(300);
+        var locksAt = new Dictionary<string, int>();
+        _server.Interceptors.Add(r =>
+        {
+            if (r.Method.Method != "PATCH" || r.Header("Upload-Offset") is not ("0" or "100")) return null;
+            var n = locksAt.GetValueOrDefault(r.Header("Upload-Offset")!);
+            locksAt[r.Header("Upload-Offset")!] = n + 1;
+            return n < 4 ? FakeTusServer.Plain(HttpStatusCode.Locked) : null; // 4 + 4 > 5, but never 5 in a row.
+        });
+
+        var task = Upload(data, Uploader(100));
+        for (var i = 0; i < 8; i++)
+        {
+            await _time.NextTimer(Ct);
+            _fake.Advance(TimeSpan.FromSeconds(2));
+        }
+        Assert.Equal("f_new", (await task).Id);
+    }
+
+    [Fact]
+    public async Task Non_seekable_source_skips_only_the_missing_bytes_on_forward_resync()
+    {
+        var data = Data(10_000);
+        var injected = false;
+        _server.Interceptors.Add(r =>
+        {
+            if (r.Method.Method != "PATCH" || injected || r.Header("Upload-Offset") != "4096") return null;
+            injected = true;
+            _server.Uploads["u1"].Offset = 8192; // The server is ahead of what we sent.
+            return FakeTusServer.Plain(HttpStatusCode.Conflict, "Upload-Offset mismatch");
+        });
+
+        await Uploader(4096).UploadAsync(Target, new ForwardOnlyStream(data), data.Length, Mtime, null, Ct);
+
+        Assert.Equal(["0", "4096", "8192"], _server.Of("PATCH").Select(p => p.Header("Upload-Offset")));
+        Assert.Equal(data[8192..], _server.Of("PATCH").Last().Body);
+    }
+
+    [Fact]
+    public async Task Non_seekable_source_resumes_from_head_offset()
+    {
+        var data = Data(10_000);
+        _server.Uploads["u1"] = new FakeTusServer.Upload(data.Length) { Offset = 4096 };
+        var key = TusUploader.Key(Target, data.Length, Mtime);
+        _state.Set(key, "/api/sync/v1/uploads/u1", data.Length, Mtime);
+        _state.Set(TusUploader.SlotKey(Target), key, data.Length, Mtime);
+
+        await Uploader(4096).UploadAsync(Target, new ForwardOnlyStream(data), data.Length, Mtime, null, Ct);
+
+        Assert.Equal(data[4096..], _server.Of("PATCH").SelectMany(p => p.Body).ToArray());
+    }
+
+    [Fact]
+    public async Task Lost_item_fetch_after_completion_forgets_the_upload_and_reports_transient_error()
+    {
+        _server.CompleteWithoutBody = true;
+        _server.Interceptors.Add(r => r.Method == HttpMethod.Get ? FakeTusServer.Plain(HttpStatusCode.BadGateway) : null);
+
+        var task = Upload(Data(100));
+        for (var i = 0; i < 2; i++)
+        {
+            Assert.Equal(TimeSpan.FromSeconds(1), await _time.NextTimer(Ct));
+            _fake.Advance(TimeSpan.FromSeconds(1));
+        }
+        var ex = await Assert.ThrowsAsync<SyncApiException>(() => task);
+
+        Assert.True(ex.IsTransient);
+        Assert.Contains("f_new", ex.Message);
+        Assert.Equal(3, _server.Of("GET").Count());
+        Assert.Empty(_state.Entries); // The upload is published: the next attempt must not resume it.
+    }
+
+    [Fact]
+    public async Task Item_fetch_recovers_after_a_transient_error()
+    {
+        _server.CompleteWithoutBody = true;
+        var failed = false;
+        _server.Interceptors.Add(r => r.Method == HttpMethod.Get && !failed && (failed = true) ? FakeTusServer.Plain(HttpStatusCode.BadGateway) : null);
+
+        var task = Upload(Data(100));
+        await _time.NextTimer(Ct);
+        _fake.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("f_new", (await task).Id);
+        Assert.Empty(_state.Entries);
+    }
+
+    [Fact]
+    public async Task Without_mtime_the_key_is_stable_and_no_metadata_is_sent()
+    {
+        var data = Data(100);
+        _server.Interceptors.Add(r => r.Method.Method == "PATCH" ? FakeTusServer.Plain(HttpStatusCode.InternalServerError) : null);
+        await Assert.ThrowsAsync<SyncApiException>(() => Uploader().UploadAsync(Target, new MemoryStream(data), data.Length, null, null, Ct));
+        _server.Interceptors.Clear();
+
+        await Uploader().UploadAsync(Target, new MemoryStream(data), data.Length, null, null, Ct);
+
+        Assert.Single(_server.Of("POST")); // The second call resumed.
+        Assert.DoesNotContain("modifiedAt", _server.Of("POST").Single().Header("Upload-Metadata")!);
     }
 
     [Fact]
@@ -317,6 +431,38 @@ public class TusUploaderTests
         await api.ReplaceContentAsync("f_1", "*", new ZeroStream(length), length, Mtime, null, Ct);
         Assert.Single(_server.Of("PUT"));
         Assert.Single(_server.Of("POST"));
+    }
+
+    /// <summary>Wraps the fake clock and reports the due time of every timer that gets armed.</summary>
+    private sealed class SignalTime(FakeTimeProvider inner) : TimeProvider
+    {
+        private readonly global::System.Threading.Channels.Channel<TimeSpan> _armed = global::System.Threading.Channels.Channel.CreateUnbounded<TimeSpan>();
+
+        public override DateTimeOffset GetUtcNow() => inner.GetUtcNow();
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = inner.CreateTimer(callback, state, dueTime, period);
+            if (dueTime != Timeout.InfiniteTimeSpan) _armed.Writer.TryWrite(dueTime);
+            return timer;
+        }
+
+        public async Task<TimeSpan> NextTimer(CancellationToken ct) => await _armed.Reader.ReadAsync(ct);
+    }
+
+    private sealed class ForwardOnlyStream(byte[] data) : Stream
+    {
+        private readonly MemoryStream _inner = new(data);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => _inner.Read(buffer, offset, count);
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private sealed class Progress(Action<long> report) : IProgress<long>
