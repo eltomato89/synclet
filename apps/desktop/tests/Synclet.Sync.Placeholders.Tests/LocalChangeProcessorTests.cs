@@ -78,31 +78,136 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
-    public async Task Failed_adoption_never_adds_a_second_copy()
+    public async Task Failed_adoption_is_retried_and_a_change_meanwhile_becomes_a_new_version()
     {
         Start();
         Write($"{Top}/neu.txt", "hallo");
         await Settle(2);
         var request = _actions.Uploads.Single();
-        var failed = false;
-        _ph.FailCall = call =>
-        {
-            if (failed || call != $"Convert {Top}/neu.txt") return null;
-            failed = true;
-            return new IOException("access denied");
-        };
+        FailOnce($"Convert {Top}/neu.txt");
 
         _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
         await _processor.WhenIdleAsync();
-        await Settle(180); // past every retry delay
+        Assert.Null(_state.GetByItem("u1"));
+        Write($"{Top}/neu.txt", "hallo, geändert", LocalChangeKind.Changed); // touched before the retry
+        await Settle(1.5);
+        Assert.Single(_actions.Uploads); // never uploaded as a second new item
+        await Settle(5);
 
-        Assert.True(failed);
-        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
-        Assert.Equal("hallo", _fs.ReadText($"{Top}/neu.txt"));
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal([$"Upload {Top}/neu.txt", $"Upload {Top}/neu.txt u1 v1"], _actions.Calls);
         Assert.Single(_view.Items.Values, i => i.Name == "neu.txt");
+        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        Assert.Empty(_state.PendingAdoptions());
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Failed_adoption_survives_a_restart()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        FailOnce($"Convert {Top}/neu.txt");
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        Assert.Single(_state.PendingAdoptions());
+
+        Restart();
+        await _processor.ScanAsync();
+        await Settle(3);
+
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal("u1", _fs.Find($"{Top}/neu.txt")!.PlaceholderId);
+        Assert.Single(_actions.Calls); // no second upload
+        Assert.Empty(_state.PendingAdoptions());
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Failed_adoption_of_a_deleted_file_releases_the_claim()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        FailOnce($"Convert {Top}/neu.txt");
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        Delete($"{Top}/neu.txt");
+        await Settle(5);
+
+        // The server item is shown again (as a placeholder); nothing is deleted on the server.
+        Assert.Equal("u1", _fs.Find($"{Top}/neu.txt")!.PlaceholderId);
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Single(_actions.Calls);
+        Assert.Empty(_state.PendingAdoptions());
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Failed_adoption_of_a_renamed_file_follows_it()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        FailOnce($"Convert {Top}/neu.txt");
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        Rename($"{Top}/neu.txt", $"{Top}/anders.txt");
+        await Settle(5);
+
+        Assert.Equal($"{Top}/anders.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal("anders.txt", _view.Items["u1"].Name); // the item follows the file
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 - anders.txt"], _actions.Calls);
+        Assert.Equal([$"{Top}/anders.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Adoption_failing_after_the_rename_claims_the_new_name()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        FailOnce($"Convert {Top}/neu 2.txt");
+
+        // The server took another name: the file is renamed to it, then the conversion fails.
+        _actions.Complete(request, File("u1", Root, "neu 2.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        RemoteEdit("u1"); // a remote change of the item meanwhile
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([$"{Top}/neu 2.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        await Settle(5);
+        Assert.Equal($"{Top}/neu 2.txt", _state.GetByItem("u1")!.Path);
         Assert.DoesNotContain(_fs.All, n => n.Path.Contains('('));
-        Assert.Equal(["apply u1"], _failures.Select(f => f[..f.IndexOf(':')]));
-        _failures.Clear();
+        Assert.Single(_actions.Uploads);
+        TakeFailure("access denied");
+    }
+
+    /// <summary>The next provider call with this text throws once (access denied).</summary>
+    private void FailOnce(string call)
+    {
+        var failed = false;
+        _ph.FailCall = c =>
+        {
+            if (failed || c != call) return null;
+            failed = true;
+            return new IOException("access denied");
+        };
+    }
+
+    /// <summary>Exactly one processor error with this message was raised (expected); it is taken from the failures.</summary>
+    private void TakeFailure(string message)
+    {
+        Assert.Single(_failures, f => f.StartsWith("processor:", StringComparison.Ordinal) && f.Contains(message, StringComparison.Ordinal));
+        _failures.RemoveAll(f => f.Contains(message, StringComparison.Ordinal));
     }
 
     [Fact]

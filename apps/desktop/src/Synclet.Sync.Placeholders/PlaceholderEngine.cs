@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Synclet.Sync.Core.Hosting;
 using Synclet.Sync.Core.Naming;
 using Synclet.Sync.Core.State;
@@ -701,37 +702,44 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// converts it to an in-sync placeholder. <paramref name="stampsKnown"/> false (the file changed since, or the
     /// uploaded state is unknown): stored as dirty and left a regular file, so Windows never takes content for synced
     /// that is not on the server; its next upload converts it. A placeholder the engine made for the item meanwhile is
-    /// removed. Returns the final path, or null when the local item is gone.
+    /// removed. <see cref="AdoptOutcome.Path"/>: the final path, or null when the local item is gone (or held by
+    /// another item). A failure is not retried by the engine: the local item stays the caller's, claimed at the path
+    /// it got to (<see cref="AdoptOutcome.ClaimPath"/>, after a rename to the server's name), and the caller adopts
+    /// it again later.
     /// </summary>
     /// <param name="keepLocalName">The file moved or was renamed after its request was queued: it keeps its name and
     /// place instead of taking the server's name, and a pending local move to it is stored in the same lock
     /// (<see cref="LocalState.SetPendingMove"/>): until the caller moved the server item and removed it, remote changes
     /// of the item do not move or rename the file.</param>
-    internal string? Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName = false)
+    internal AdoptOutcome Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName = false)
     {
         string? result = null;
+        Exception? error = null;
+        var at = new StrongBox<string>(path);
         Run(batch =>
         {
             _claims.Remove(path, out var skipped);
-            var failures = batch.Failures.Count;
-            Guard(item.Id, batch, () =>
-                result = AdoptLocked(path, item, mtime, size, stampsKnown || item.IsFolder, keepLocalName, batch));
-            if (batch.Failures.Count > failures)
+            try
             {
-                // The local item stays the processor's (claimed again): no engine retry, which would take the server
-                // item for a new one and give it a second placeholder next to the file.
-                _claims[path] = skipped ?? [];
-                batch.NoRetry.Add(item.Id);
+                result = AdoptLocked(at, item, mtime, size, stampsKnown || item.IsFolder, keepLocalName, batch);
+            }
+            catch (Exception e)
+            {
+                // Claimed again where the file is now: no placeholder may appear next to it while the caller retries.
+                error = e;
+                _claims[at.Value!] = skipped ?? [];
                 return;
             }
             ReapplySkipped(skipped, item.Id, batch);
         });
-        return result;
+        return new AdoptOutcome(result, error, at.Value!);
     }
 
-    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName,
+    /// <param name="at">The local item's path; follows the rename to the server's name (also when a later step fails).</param>
+    private string? AdoptLocked(StrongBox<string> at, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName,
         Batch batch)
     {
+        var path = at.Value!;
         var local = _fs.GetEntry(path);
         if (local is null || local.IsFolder != item.IsFolder) return null;
         if (_state.Get(path) is { ItemId: { } held } && held != item.Id) return null;
@@ -750,6 +758,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             {
                 var to = RelPath.Combine(parent, wanted);
                 _ph.Move(path, to);
+                at.Value = to;
                 if (_state.Get(path) is not null) _state.Rebase(path, to);
                 (path, name) = (to, wanted);
             }
@@ -899,11 +908,6 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var (id, (error, old)) in failed)
         {
             if (id == batch.Retrying) continue;
-            if (batch.NoRetry.Contains(id))
-            {
-                batch.GivenUp.Add((id, error));
-                continue;
-            }
             if (_retries.TryGetValue(id, out var pending))
             {
                 pending.Old ??= old;
@@ -1002,9 +1006,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             RemoveItem(itemId, batch);
             return;
         }
-        // Not shown yet and an untracked local item has its name: that is the local file it was uploaded from (its
-        // adoption failed); the processor owns it, a placeholder would be a second copy next to it.
-        if (_state.GetByItem(itemId) is null && UntrackedAt(item)) return;
+        // A file whose adoption failed is claimed (the processor retries it): SkipClaimed keeps it from a second copy.
         var readOnlySpaces = ReadOnlySpaces();
         ApplyUpsert(old, item, readOnlySpaces, batch);
         // The old record is unknown after a restart: a move between spaces may have changed the read-only state.
@@ -1012,12 +1014,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             SetReadOnlyTree(entry.Path, readOnlySpaces.Contains(item.SpaceId));
     }, old);
 
-    private bool UntrackedAt(ItemRecord item)
-    {
-        if (item.ParentId is null || _state.GetByItem(item.ParentId) is not { IsFolder: true, Populated: true } parent) return false;
-        var key = NameKey.Of(WindowsNames.ToLocal(item.Name));
-        return MatchChildren(parent.Path).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key);
-    }
+
 
     private sealed class PendingRetry(ItemRecord? old)
     {
@@ -1084,8 +1081,6 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public HashSet<string> Vacating { get; } = new(StringComparer.Ordinal);
         /// <summary>Items moved to a temporary name (<see cref="MoveAside"/>).</summary>
         public List<string> MovedAside { get; } = [];
-        /// <summary>Failed items that get no retry (reported right away).</summary>
-        public HashSet<string> NoRetry { get; } = new(StringComparer.Ordinal);
         /// <summary>The item this batch retries, or null.</summary>
         public string? Retrying { get; set; }
         public List<(string ItemId, Exception Error, TimeSpan Delay)> Deferred { get; } = [];
@@ -1093,3 +1088,9 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public List<LocalProblem> Problems { get; } = [];
     }
 }
+
+/// <summary>
+/// Result of <see cref="PlaceholderEngine.Adopt"/>: the final path (null: nothing adopted), the error of a failed
+/// adoption, and where the local item is claimed then.
+/// </summary>
+internal readonly record struct AdoptOutcome(string? Path, Exception? Error, string ClaimPath);

@@ -104,6 +104,13 @@ public sealed class LocalChangeProcessor : IDisposable
     private readonly Dictionary<string, (TimeSpan Delay, DateTimeOffset Due)> _polls = new(StringComparer.Ordinal);
     /// <summary>Queued uploads waiting for their completion (persisted in <see cref="LocalState"/>), oldest first.</summary>
     private readonly List<QueuedUpload> _uploads;
+    /// <summary>
+    /// Uploaded new items whose adoption failed, by path (persisted in <see cref="LocalState"/>; the file is claimed):
+    /// adopted again on later rounds; meanwhile the file is never uploaded as a new item.
+    /// </summary>
+    private readonly Dictionary<string, PendingAdoption> _adoptions = new(StringComparer.Ordinal);
+    /// <summary>Item id of a pending adoption → failed attempts and when the next one is due.</summary>
+    private readonly Dictionary<string, (int Attempts, DateTimeOffset Due)> _adoptDue = new(StringComparer.Ordinal);
 
     /// <param name="fullPath">Maps a <see cref="RelPath"/> path to the file's OS path (<see cref="UploadRequest.LocalPath"/>).</param>
     /// <param name="isQueued">
@@ -139,6 +146,13 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         foreach (var u in _uploads)
             if (u.Request.ItemId is null) _engine.Claim(u.CurrentPath); // queued before a restart
+        foreach (var a in state.PendingAdoptions())
+        {
+            _adoptions[a.Path] = a;
+            _adoptDue[a.ItemId] = (0, _time.GetUtcNow());
+            _engine.Claim(a.Path);
+            _touched.Add(a.Path);
+        }
         _engine.SpacesApplied += Policy.SetSpaces;
         _engine.LocalMoveWins += OnLocalMoveWins;
         _actions.UploadCompleted += OnUploadCompleted;
@@ -300,6 +314,7 @@ public sealed class LocalChangeProcessor : IDisposable
             await Guarded(renames[at].To, round, () => RenameAsync(renames, at, round)).ConfigureAwait(false);
         }
         await MissingAsync(round).ConfigureAwait(false);
+        AdoptionsAgain(round);
         await CreatesAsync(round).ConfigureAwait(false);
         SweepOrphans(round);
         foreach (var (id, _) in _engine.Locked(() => _state.PendingMoves()))
@@ -465,6 +480,15 @@ public sealed class LocalChangeProcessor : IDisposable
     /// </summary>
     private void Requeue(string from, string to, Round round)
     {
+        // Failed adoptions follow their file; a renamed or moved file itself keeps its new name and place.
+        foreach (var a in _adoptions.Values.Where(a => RelPath.IsSameOrDescendant(a.Path, from)).ToList())
+        {
+            var now = RelPath.Rebase(a.Path, from, to);
+            DropAdoption(a.Path);
+            _engine.MoveClaim(a.Path, now);
+            SetAdoption(a with { Path = now, KeepLocalName = a.KeepLocalName || a.Path == from });
+            round.Touched.Add(now);
+        }
         var moved = _uploads.Where(u => RelPath.IsSameOrDescendant(u.CurrentPath, from)).ToList();
         if (moved.Count == 0) return;
         foreach (var u in moved)
@@ -537,6 +561,14 @@ public sealed class LocalChangeProcessor : IDisposable
         {
             Forget(u);
             if (u.Request.ItemId is null && _uploads.All(o => o.CurrentPath != u.CurrentPath)) _engine.ReleaseClaim(u.CurrentPath);
+        }
+        // Failed adoptions whose file went away: the claim is released, the server item gets its placeholder.
+        foreach (var a in _adoptions.Values.Where(a => !IsHeld(a.Path, round)
+                     && round.Touched.Any(t => RelPath.IsSameOrDescendant(a.Path, t))
+                     && _engine.Locked(() => _fs.GetEntry(a.Path)) is null).ToList())
+        {
+            DropAdoption(a.Path);
+            _engine.ReleaseClaim(a.Path);
         }
 
         var candidates = _engine.Locked(() => round.Touched
@@ -651,7 +683,7 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private async Task CreateAsync(string path, Round round)
     {
-        if (IsHeld(path, round)) return;
+        if (IsHeld(path, round) || _adoptions.ContainsKey(path)) return; // uploaded already, its adoption is retried
         var local = _engine.Locked(() => NewLocal(path));
         if (local is null) return;
         var decision = Policy.CanWrite(path);
@@ -687,6 +719,7 @@ public sealed class LocalChangeProcessor : IDisposable
         if (path.Length == 0) return (null, false);
         var (entry, local) = _engine.Locked(() => (_state.Get(path), _fs.GetEntry(path)));
         if (entry is { ItemId: { } id }) return entry.IsFolder ? (id, false) : (null, false);
+        if (_adoptions.ContainsKey(path)) return (null, true); // created already; its content follows its adoption
         if (local is not { IsFolder: true } || IsExcluded(path, isFolder: true)) return (null, false);
         var decision = Policy.CanWrite(path);
         if (!decision.Allowed)
@@ -717,8 +750,8 @@ public sealed class LocalChangeProcessor : IDisposable
             round.Wake(round.Now + RetryDelay);
             return (null, true);
         }
-        var final = _engine.Adopt(path, created, 0, 0, stampsKnown: true);
-        if (final is null) return (null, false);
+        var final = Adopt(path, created, 0, 0, known: true, keepLocalName: false, round);
+        if (final is null) return (null, _adoptions.Values.Any(a => a.ItemId == created.Id));
         foreach (var child in children) round.Creates.Enqueue(RelPath.Rebase(child.Path, path, final));
         return (created.Id, false);
     }
@@ -775,6 +808,7 @@ public sealed class LocalChangeProcessor : IDisposable
     private void Upload(string path, FileEntry local, string? itemId, string? parentId, string? baseEtag, Round round)
     {
         if (itemId is null && IsExcluded(path, isFolder: false)) return; // scratch files never become items
+        if (itemId is null && _adoptions.ContainsKey(path)) return; // uploaded already, its adoption is retried
         var latest = _uploads.LastOrDefault(u => u.CurrentPath == path);
         var key = latest?.Request.Key ?? path; // a file keeps its key while it waits (see Requeue)
         UploadRequest Build(string k) => itemId is null
@@ -874,6 +908,87 @@ public sealed class LocalChangeProcessor : IDisposable
         round.Wake(round.Now + after);
     }
 
+    // ----- adoptions -----
+
+    /// <summary>
+    /// Adopts an uploaded new item (<see cref="PlaceholderEngine.Adopt"/>). A failure is logged (<see cref="Error"/>)
+    /// and remembered: the file stays claimed and is adopted again later (<see cref="AdoptionsAgain"/>), never uploaded
+    /// as a second item. Returns the final path, or null.
+    /// </summary>
+    private string? Adopt(string path, ItemRecord item, long mtime, long size, bool known, bool keepLocalName, Round? round)
+    {
+        var outcome = _engine.Adopt(path, item, mtime, size, known, keepLocalName);
+        DropAdoption(path);
+        if (outcome.Error is null)
+        {
+            _adoptDue.Remove(item.Id);
+            return outcome.Path;
+        }
+        RaiseError(outcome.Error);
+        var attempts = _adoptDue.TryGetValue(item.Id, out var due) ? due.Attempts + 1 : 1;
+        var delays = PlaceholderEngine.DefaultRetryDelays;
+        var next = _time.GetUtcNow() + delays[Math.Min(attempts, delays.Count) - 1];
+        _adoptDue[item.Id] = (attempts, next);
+        SetAdoption(new PendingAdoption(outcome.ClaimPath, item.Id, mtime, size, known, keepLocalName));
+        if (round is not null) round.Wake(next);
+        else _wake.Change(Max(next - _time.GetUtcNow(), TimeSpan.Zero), Timeout.InfiniteTimeSpan);
+        return null;
+    }
+
+    /// <summary>
+    /// Failed adoptions that are due are tried again (with the item's current record); a changed file is evaluated
+    /// in this round (uploaded as a new version of the adopted item). One whose server item is gone is dropped: the
+    /// file is a new item again.
+    /// </summary>
+    private void AdoptionsAgain(Round round)
+    {
+        foreach (var a in _adoptions.Values.ToList())
+        {
+            if (IsHeld(a.Path, round)) continue;
+            var local = _engine.Locked(() => _fs.GetEntry(a.Path));
+            if (local is null)
+            {
+                DropAdoption(a.Path);
+                _engine.ReleaseClaim(a.Path);
+                continue;
+            }
+            if (_view.GetItem(a.ItemId) is not { } item)
+            {
+                DropAdoption(a.Path);
+                _adoptDue.Remove(a.ItemId);
+                _engine.ReleaseClaim(a.Path);
+                round.Touched.Add(a.Path);
+                continue;
+            }
+            if (_adoptDue.TryGetValue(a.ItemId, out var due) && due.Due > round.Now)
+            {
+                round.Wake(due.Due);
+                continue;
+            }
+            // Listed before the conversion: enumerating a placeholder folder could ask for its placeholders.
+            var children = local.IsFolder ? _engine.Locked(() => _fs.GetChildren(a.Path)) : [];
+            var final = Adopt(a.Path, item, a.Mtime, a.Size, a.StampsKnown, a.KeepLocalName, round);
+            if (final is null)
+            {
+                if (!_adoptions.ContainsKey(a.Path) && _adoptions.Values.All(o => o.ItemId != a.ItemId)) round.Touched.Add(a.Path);
+                continue;
+            }
+            round.Touched.Add(final);
+            foreach (var child in children) round.Creates.Enqueue(RelPath.Rebase(child.Path, a.Path, final));
+        }
+    }
+
+    private void SetAdoption(PendingAdoption a)
+    {
+        _adoptions[a.Path] = a;
+        _state.SetPendingAdoption(a);
+    }
+
+    private void DropAdoption(string path)
+    {
+        if (_adoptions.Remove(path)) _state.RemovePendingAdoption(path);
+    }
+
     private void Forget(QueuedUpload upload)
     {
         _uploads.Remove(upload);
@@ -931,7 +1046,7 @@ public sealed class LocalChangeProcessor : IDisposable
             var stale = match is not null && local is not null
                 && (parentId is null || match.Request.ParentId != parentId || match.Request.Name != name);
             // Stale: Adopt stores the pending move in the same lock, so no remote change moves the file back first.
-            var final = _engine.Adopt(path, item, mtime, size, known, keepLocalName: stale);
+            var final = Adopt(path, item, mtime, size, known, keepLocalName: stale, round: null);
             if (stale && final is not null) Add(new LocalChange(LocalChangeKind.Changed, final)); // a round soon moves it
         }
         else _engine.CompleteReplace(path, item, mtime, size, known);
