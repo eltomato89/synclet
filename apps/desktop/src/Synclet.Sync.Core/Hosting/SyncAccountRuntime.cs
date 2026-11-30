@@ -130,9 +130,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>
     /// An upload was given up (a permanent error, or retries exhausted; see <see cref="UploadQueue"/>): its entry
-    /// leaves the queue. Raised on the upload worker after the problem of the upload was added to
-    /// <see cref="SyncStatus.Problems"/> (it stays there). Not raised when a newer request replaced the entry.
-    /// A throwing handler becomes an <c>upload_callback</c> problem.
+    /// leaves the queue. Raised on the upload worker. Not raised when a newer request replaced the entry.
+    /// With a handler attached, the platform shows the failure itself: the runtime adds no problem of its own for it.
+    /// Without one (or when the handler throws) the failure is a problem in <see cref="SyncStatus.Problems"/> (it
+    /// stays there); a throwing handler is also an <c>upload_callback</c> problem.
     /// </summary>
     public event Action<UploadRequest, SyncApiException>? UploadFailed;
 
@@ -603,13 +604,19 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     private Task OnUploadFailedAsync(UploadRequest request, SyncApiException error)
     {
-        AddProblem(UploadKey(request), request.LocalPath, CodeOf(error), error.Message);
+        var handler = UploadFailed;
+        if (handler is null)
+        {
+            AddProblem(UploadKey(request), request.LocalPath, CodeOf(error), error.Message);
+            return Task.CompletedTask;
+        }
         try
         {
-            UploadFailed?.Invoke(request, error);
+            handler(request, error);
         }
         catch (Exception e)
         {
+            AddProblem(UploadKey(request), request.LocalPath, CodeOf(error), error.Message);
             AddProblem(null, "upload_callback", e.Message);
         }
         return Task.CompletedTask;

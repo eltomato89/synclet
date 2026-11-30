@@ -14,6 +14,8 @@
   <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Files with this name are not synced – the file stays on this device only.</value></data>
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: The item was renamed or moved on the server. The name and place on this device win and are sent to the server.</value></data>
   <data name="LocalProblem_create_failed" xml:space="preserve"><value>The server refused to create the folder – it stays on this device only.</value></data>
+  <data name="LocalProblem_upload_forbidden" xml:space="preserve"><value>The server refused the upload (no permission) – the file stays on this device only. Saving it again tries again.</value></data>
+  <data name="LocalProblem_upload_failed" xml:space="preserve"><value>The upload failed – the file stays on this device only. Saving it again tries again.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>The change was not synced ({0}).</value></data>
   <data name="Start_Failed" xml:space="preserve"><value>The account could not be started. Details are in the log.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>The account is still starting.</value></data>

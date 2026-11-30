@@ -1151,6 +1151,157 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal("f1", _state.Get(book)!.ItemId);
     }
 
+    // ----- failed uploads -----
+
+    [Fact]
+    public async Task Forbidden_upload_releases_claim_reports_once_and_next_save_retries()
+    {
+        Start();
+        var path = $"{Top}/neu.txt";
+        Write(path, "hallo");
+        await Settle(2);
+        var request = Assert.Single(_actions.Uploads);
+        // Another device creates the same name meanwhile: skipped while the local file claims the name.
+        var other = Add(File("r9", Root, "neu.txt"));
+        _engine.OnRemoteChanged([new ItemChange(null, other)]);
+        Assert.DoesNotContain(_fs.All, n => n.PlaceholderId == "r9");
+
+        _actions.FailUpload(request, new SyncApiException(HttpStatusCode.Forbidden, "forbidden", "no", null, null));
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([new LocalProblem(path, LocalProblemCodes.UploadForbidden)], _problems);
+        Assert.Empty(_state.Uploads());
+        Assert.Contains(_fs.All, n => n.PlaceholderId == "r9"); // the claim is released
+        var node = _fs.Find(path)!;
+        Assert.Null(node.PlaceholderId); // the local file is untouched
+        Assert.Equal("hallo", System.Text.Encoding.UTF8.GetString(node.Content!));
+
+        await Settle(60);
+        Assert.Single(_actions.Calls); // no retry by itself
+        Assert.Single(_problems);
+
+        Write(path, "hallo, nochmal", LocalChangeKind.Changed);
+        await Settle(3);
+        Assert.Equal(2, _actions.Uploads.Count);
+        Assert.Equal(request, _actions.Uploads[^1]); // the same request again: a new attempt
+        Assert.Single(_state.Uploads());
+    }
+
+    [Fact]
+    public async Task Failed_replace_keeps_the_file_and_the_next_save_retries()
+    {
+        Add(File("f1", Root, "notiz.txt") with { Version = 3, ContentEtag = "v3" });
+        Start();
+        var path = $"{Top}/notiz.txt";
+        Write(path, "neuer Inhalt", LocalChangeKind.Changed);
+        await Settle(2);
+        var request = Assert.Single(_actions.Uploads);
+
+        _actions.FailUpload(request, new SyncApiException(HttpStatusCode.ServiceUnavailable, null, "down", null, null));
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([new LocalProblem(path, LocalProblemCodes.UploadFailed)], _problems);
+        Assert.Empty(_state.Uploads());
+        Assert.Equal("neuer Inhalt", System.Text.Encoding.UTF8.GetString(_fs.Find(path)!.Content!));
+        Assert.Equal("f1", _state.Get(path)!.ItemId);
+        await Settle(60);
+        Assert.Single(_actions.Calls);
+
+        Write(path, "noch neuer", LocalChangeKind.Changed);
+        await Settle(3);
+        Assert.Equal([$"Upload {path} f1 v3", $"Upload {path} f1 v3"], _actions.Calls);
+        Assert.Single(_problems);
+    }
+
+    [Fact]
+    public async Task Failure_of_a_superseded_request_keeps_the_newer_one()
+    {
+        Start();
+        var path = $"{Top}/neu.txt";
+        Write(path, "hallo");
+        await Settle(2);
+        var first = Assert.Single(_actions.Uploads);
+        // The next round saves the file again, after creating a new folder (sorted first) that takes a while.
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _actions.HoldCreateFolder = hold;
+        _fs.UserCreateFolder($"{Top}/Ordner");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Ordner"));
+        Write(path, "hallo, länger", LocalChangeKind.Changed);
+        _time.Advance(LocalChangeProcessor.Quiet);
+        Assert.Equal("CreateFolder root Ordner", _actions.Calls[^1]); // the round waits for the server
+
+        // Meanwhile the queue gives the first request up (it checked: nothing newer was queued yet).
+        _actions.FailUpload(first, new SyncApiException(HttpStatusCode.Forbidden, null, "no", null, null));
+        hold.SetResult();
+        await _processor.WhenIdleAsync();
+
+        var newer = _actions.Uploads[^1];
+        Assert.Equal(2, _actions.Uploads.Count);
+        Assert.Empty(_problems); // the newer request is still trying
+        Assert.Equal(newer, Assert.Single(_state.Uploads()).Request);
+        // Still claimed: the newer request's completion is adopted at the file.
+        _actions.Complete(newer, File("u1", Root, "neu.txt", size: _fs.Find(path)!.Size));
+        await _processor.WhenIdleAsync();
+        Assert.Equal("u1", _fs.Find(path)!.PlaceholderId);
+        Assert.Empty(_state.Uploads());
+    }
+
+    [Fact]
+    public async Task Failure_after_move_into_read_only_space_is_not_reported_again()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, Team, canWrite: false));
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Rename($"{Top}/neu.txt", $"{Team}/neu.txt");
+        await Settle(20);
+        Assert.Equal([new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.ReadOnly)], _problems);
+
+        _actions.FailUpload(first, new SyncApiException(HttpStatusCode.Forbidden, null, "no", null, null));
+        await Settle(20);
+
+        Assert.Single(_problems); // the move was reported; nothing reached the server
+        Assert.Single(_actions.Uploads);
+        Assert.Empty(_state.Uploads());
+        Assert.NotNull(_fs.Find($"{Team}/neu.txt"));
+    }
+
+    [Fact]
+    public async Task Failure_while_a_pending_move_waits_keeps_the_move_and_the_file()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = Assert.Single(_actions.Uploads);
+        _actions.Fail = c => c.StartsWith("Move ", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+        var path = $"{Top}/anders.txt";
+        Rename($"{Top}/neu.txt", path);
+        await Settle(10);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(3);
+        Assert.Equal(path, _state.PendingMove("u1")); // offline: the move waits
+
+        Write(path, "hallo, neu", LocalChangeKind.Changed);
+        await Settle(3);
+        var replace = _actions.Uploads[^1];
+        Assert.Equal("u1", replace.ItemId);
+        _actions.FailUpload(replace, new SyncApiException(HttpStatusCode.Forbidden, null, "no", null, null));
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([new LocalProblem(path, LocalProblemCodes.UploadForbidden)], _problems);
+        Assert.Empty(_state.Uploads());
+        Assert.Equal(path, _state.PendingMove("u1"));
+
+        _actions.Fail = null;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 1);
+        Assert.Equal("Move u1 - anders.txt", _actions.Calls[^1]);
+        Assert.Null(_state.PendingMove("u1"));
+        Assert.Equal("hallo, neu", System.Text.Encoding.UTF8.GetString(_fs.Find(path)!.Content!));
+        Assert.Single(_problems);
+    }
+
     // ----- harness -----
 
     /// <summary>A new engine and processor on the same disk and state (an app start).</summary>

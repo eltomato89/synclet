@@ -718,28 +718,44 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Upload_failure_raises_UploadFailed()
+    public async Task Upload_failure_raises_UploadFailed_and_leaves_showing_it_to_the_handler()
     {
         await StartAsync();
         _server.BeforeCall = c =>
         {
             if (c.StartsWith("upload ", StringComparison.Ordinal)) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
         };
-        var failed = new TaskCompletionSource<(UploadRequest Request, SyncApiException Error, SyncProblem? Problem)>(
+        var failed = new TaskCompletionSource<(UploadRequest Request, SyncApiException Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        var path = LocalFile("x.txt", "x");
-        // The problem entry exists when the event is raised.
-        _runtime.UploadFailed += (r, e) => failed.TrySetResult((r, e, _runtime.Status.Problems.FirstOrDefault(p => p.Path == path)));
+        _runtime.UploadFailed += (r, e) => failed.TrySetResult((r, e));
 
-        var request = new UploadRequest("k1", null, "root", "x.txt", path, null);
+        var request = new UploadRequest("k1", null, "root", "x.txt", LocalFile("x.txt", "x"), null);
         _runtime.EnqueueUpload(request);
-        var (raised, error, problem) = await failed.Task.WaitAsync(Timeout, Ct);
+        var (raised, error) = await failed.Task.WaitAsync(Timeout, Ct);
 
         Assert.Equal(request, raised);
         Assert.Equal(HttpStatusCode.Forbidden, error.Status);
-        Assert.Equal(SyncErrorCodes.Forbidden, problem?.Code);
         await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0);
-        Assert.Equal(path, Assert.Single(_runtime.Status.Problems).Path); // still shown
+        Assert.Empty(_runtime.Status.Problems); // the platform shows it (once)
+    }
+
+    [Fact]
+    public async Task Upload_failure_without_handler_is_a_problem_with_path()
+    {
+        await StartAsync();
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload ", StringComparison.Ordinal)) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
+        };
+        var path = LocalFile("x.txt", "x");
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "x.txt", path, null));
+        await WaitUntilAsync(() => _runtime.Status.Problems.Count == 1);
+
+        var problem = Assert.Single(_runtime.Status.Problems);
+        Assert.Equal((path, SyncErrorCodes.Forbidden), (problem.Path, problem.Code));
+        await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0);
+        Assert.Single(_runtime.Status.Problems); // still shown
     }
 
     [Fact]
