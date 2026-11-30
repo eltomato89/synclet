@@ -251,13 +251,21 @@
           <p class="eyebrow">Download</p>
           <h2 id="download-title" class="h2">Get Synclet.</h2>
           <p class="lead">Set up the server first, then add the apps. The web app works in any modern browser.</p>
-          <ul class="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
+          <ul class="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-3">
             <li class="card flex flex-col bg-canvas">
               <h3 class="text-lg font-semibold">Mac</h3>
               <p class="mt-2 text-muted-foreground">Your files right in Finder, plus a small menu bar app.</p>
               <p class="mt-1 text-[13px] text-muted-foreground">Requires macOS 26 or later.</p>
               <div class="mt-auto pt-6">
                 <a class="btn btn-primary w-full" data-link="mac-dmg" href="https://github.com/eltomato89/synclet/releases/latest/download/Synclet.dmg">Download Synclet.dmg</a>
+              </div>
+            </li>
+            <li class="card flex flex-col bg-canvas">
+              <h3 class="flex items-center gap-2 text-lg font-semibold">Windows <span class="rounded-full border px-2 py-0.5 text-[11px] font-semibold tracking-wide text-primary uppercase">Beta</span></h3>
+              <p class="mt-2 text-muted-foreground">Your files right in File Explorer, downloaded when you open them, plus a small tray app.</p>
+              <p class="mt-1 text-[13px] text-muted-foreground">Requires Windows 10 (2004) or Windows 11. The installer is not signed yet: in the SmartScreen prompt choose “More info”, then “Run anyway”.</p>
+              <div class="mt-auto pt-6">
+                <a class="btn btn-secondary w-full" data-link="windows-setup" href="https://github.com/eltomato89/synclet/releases/download/windows-v0.1.0-beta.1/Synclet-Setup.exe">Download beta installer</a>
               </div>
             </li>
             <li class="card flex flex-col bg-canvas">
@@ -287,7 +295,6 @@
               </div>
             </li>
           </ul>
-          <p class="mt-6 text-sm text-muted-foreground">A Windows app is coming later.</p>
         </div>
       </section>
 
@@ -404,7 +411,7 @@ SYNCLET_VERSION=…</code></pre>
             </details>
             <details>
               <summary>Is there a Windows app?</summary>
-              <div><p>Not yet, it's planned. Until then, the web app works in any browser.</p></div>
+              <div><p>Yes, as a beta: Synclet shows up in File Explorer and downloads files when you open them. <a class="prose-link" href="#download">Download the beta installer</a> and tell us on GitHub what breaks.</p></div>
             </details>
             <details>
               <summary>Is it free?</summary>

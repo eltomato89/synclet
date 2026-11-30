@@ -74,6 +74,14 @@ If the app does not quit, the uninstall aborts before anything is touched. An up
 silently). A silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
 `unins000.exe /VERYSILENT /REMOVEROOTS /REMOVEDATA`.
 
+**Beta releases.** A Windows beta is a GitHub *pre-release* with the tag `windows-v<version>-beta.<n>` (for example
+`windows-v0.1.0-beta.1`) whose only asset is the installer, uploaded as `Synclet-Setup.exe`. Pre-releases never become
+the "latest" release, so the Mac and Android download links stay put; the tag does not match `v*`, so no server images
+are built, and the DMG/APK release jobs skip it. For a new beta: set `<Version>`, run `scripts/windows-remote.sh setup`,
+copy `out/windows/Synclet-Setup-<version>.exe` to `Synclet-Setup.exe` and create the pre-release from `main`
+(`gh release create <tag> --prerelease --target main Synclet-Setup.exe`), then point `WINDOWS_SETUP_URL` in
+`apps/site/src/config.ts` and the `windows-setup` links in `apps/site/index.html` at the new tag.
+
 The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the
 neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.
 

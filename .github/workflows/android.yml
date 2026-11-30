@@ -59,7 +59,8 @@ jobs:
           retention-days: 7
 
   release:
-    if: github.event_name == 'release' || inputs.tag != ''
+    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || inputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write # gh release upload

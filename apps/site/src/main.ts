@@ -1,6 +1,6 @@
 import '@fontsource-variable/inter';
 import './styles.css';
-import { ANDROID_APK_URL, APP_STORE_URL, MAC_DMG_URL, PLAY_URL } from './config';
+import { ANDROID_APK_URL, APP_STORE_URL, MAC_DMG_URL, PLAY_URL, WINDOWS_SETUP_URL } from './config';
 import phoneDarkMp4 from './assets/hero/phone-dark.mp4';
 import phoneDarkWebm from './assets/hero/phone-dark.webm';
 import phoneDarkPoster from './assets/hero/phone-dark.webp';
@@ -19,6 +19,7 @@ for (const a of document.querySelectorAll<HTMLAnchorElement>('[data-link="mac-dm
 for (const a of document.querySelectorAll<HTMLAnchorElement>('[data-link="android-apk"]')) a.href = ANDROID_APK_URL;
 for (const a of document.querySelectorAll<HTMLAnchorElement>('[data-link="app-store"]')) a.href = APP_STORE_URL;
 for (const a of document.querySelectorAll<HTMLAnchorElement>('[data-link="google-play"]')) a.href = PLAY_URL;
+for (const a of document.querySelectorAll<HTMLAnchorElement>('[data-link="windows-setup"]')) a.href = WINDOWS_SETUP_URL;
 
 // Hero: the web app and the iPhone app as short muted loops (scripts/hero-motion.ts), in the
 // visitor's color scheme; with reduced motion only the still frame (poster) shows.

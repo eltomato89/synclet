@@ -15,3 +15,9 @@ export const ANDROID_APK_URL = 'https://github.com/eltomato89/synclet/releases/l
 
 /** Google Play listing of the Android app. */
 export const PLAY_URL = 'https://play.google.com/store/apps/details?id=tech.jensk.synclet';
+
+/**
+ * Download link of the Windows app (beta): the asset `Synclet-Setup.exe` of a GitHub pre-release. Beta builds are
+ * pre-releases with a `windows-v…` tag, so they never become the "latest" release the Mac and Android links use.
+ */
+export const WINDOWS_SETUP_URL = 'https://github.com/eltomato89/synclet/releases/download/windows-v0.1.0-beta.1/Synclet-Setup.exe';
