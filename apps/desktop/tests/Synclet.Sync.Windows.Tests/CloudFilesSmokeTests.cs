@@ -196,9 +196,10 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
         var path = Path.Combine(_root, "slow.bin");
         var ct = TestContext.Current.CancellationToken;
 
-        // The reader goes away while its read waits for data. Windows keeps the hydration request alive (full
+        // The reader goes away while its read waits for data. Client Windows keeps the hydration request alive (full
         // hydration policy) and sends CANCEL_FETCH_DATA (IO_TIMEOUT) once the provider has reported nothing for
-        // 60 s. The request is gone by then, so the provider cancels the source read and does not answer it.
+        // 60 s; Windows Server (CI runners) cancels right away with no flag. Either way the request is gone, so the
+        // provider cancels the source read and does not answer it.
         using var reader = Reader.Start($"[IO.File]::ReadAllBytes('{path}') | Out-Null");
         await _source.SlowReadStarted.WaitAsync(Wait, ct);
         reader.Kill(entireProcessTree: true);
@@ -206,7 +207,8 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
 
         var flags = await cancels.Task.WaitAsync(TimeSpan.FromSeconds(120), ct);
         _log.Line($"CANCEL_FETCH_DATA ({flags}) {killed.Elapsed} after the reader was killed");
-        Assert.True(flags.HasFlag(CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT));
+        Assert.True(flags is CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_NONE
+            || flags.HasFlag(CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT), $"unexpected cancel flags {flags}");
         Assert.Equal(CloudFilesProvider.StatusCloudFileRequestCanceled, await completed.Task.WaitAsync(Wait, ct));
         Assert.True(_source.SlowReadCancelled);
         Assert.DoesNotContain(CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA, executed);

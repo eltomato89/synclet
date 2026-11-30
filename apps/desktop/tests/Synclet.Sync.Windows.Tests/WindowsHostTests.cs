@@ -760,9 +760,24 @@ public sealed class WindowsHostTests : IAsyncLifetime
             }
         }
 
-        Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size));
+        // A scanner (Defender on CI runners) may hold the file briefly after the holder exits; the host retries
+        // sharing violations, so does the test.
+        Assert.True(await DeleteRetryingSharingViolationsAsync(placeholders, "Team/info.txt", mtime, size));
         Assert.False(File.Exists(path));
         Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size)); // nothing there
+    }
+
+    private static async Task<bool> DeleteRetryingSharingViolationsAsync(
+        CloudFilesPlaceholders placeholders, string relative, long mtime, long size)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return placeholders.DeleteIfUnchanged(relative, mtime, size); }
+            catch (IOException e) when (e.HResult == unchecked((int)0x80070020) && attempt < 50)
+            {
+                await Task.Delay(100, TestContext.Current.CancellationToken);
+            }
+        }
     }
 
     // ------------------------------------------------------------ dehydration is safe
