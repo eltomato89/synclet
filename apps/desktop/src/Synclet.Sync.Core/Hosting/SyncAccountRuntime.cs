@@ -3,6 +3,7 @@ using System.Threading.Channels;
 using Synclet.Sync.Core.Accounts;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Localization;
 using Synclet.Sync.Core.State;
 
 namespace Synclet.Sync.Core.Hosting;
@@ -82,7 +83,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         _ui = ui;
         _mirror = new MirrorSync(api, db, new HostProxy(this, host));
         _mirror.HostCallbackFailed += e => AddProblem(null, "host_callback", e.Message);
-        _mirror.RefetchAbandoned += (_, e) => AddProblem(null, CodeOf(e), e.Message);
+        _mirror.RefetchAbandoned += OnRefetchAbandoned;
         _pins = new PinManager(_mirror, db);
         _uploads = new UploadQueue(api, db, time, deviceName, fallbackDevice);
         _uploads.Changed += OnUploadsChanged;
@@ -126,6 +127,14 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>An upload finished; the mirror already holds <see cref="UploadResult.Item"/>.</summary>
     public event Action<UploadResult>? UploadCompleted;
+
+    /// <summary>
+    /// An upload was given up (a permanent error, or retries exhausted; see <see cref="UploadQueue"/>): its entry
+    /// leaves the queue. Raised on the upload worker after the problem of the upload was added to
+    /// <see cref="SyncStatus.Problems"/> (it stays there). Not raised when a newer request replaced the entry.
+    /// A throwing handler becomes an <c>upload_callback</c> problem.
+    /// </summary>
+    public event Action<UploadRequest, SyncApiException>? UploadFailed;
 
     public SyncStatus Status
     {
@@ -595,14 +604,25 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     private Task OnUploadFailedAsync(UploadRequest request, SyncApiException error)
     {
         AddProblem(UploadKey(request), request.LocalPath, CodeOf(error), error.Message);
+        try
+        {
+            UploadFailed?.Invoke(request, error);
+        }
+        catch (Exception e)
+        {
+            AddProblem(null, "upload_callback", e.Message);
+        }
         return Task.CompletedTask;
     }
 
     private void OnUploadsChanged()
     {
-        var pending = _uploads.Pending;
         lock (_statusLock)
         {
+            // Read under the lock: Changed is raised on several threads, and a count read before the lock could be
+            // stored after a newer one (a finished upload would stay pending). The database lock nests inside
+            // _statusLock here; nothing takes _statusLock while holding the database lock.
+            var pending = _uploads.Pending;
             if (_pendingUploads == pending) return;
             _pendingUploads = pending;
         }
@@ -711,6 +731,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             finally
             {
                 runtime._pinWork.Writer.TryWrite(new PinWork(changes));
+                // The server's state of the item arrived: a given-up refetch no longer matters. Local changes (this
+                // client's own writes) say nothing about the server state and keep the problem.
+                foreach (var c in changes)
+                    if (!c.Local && (c.New ?? c.Old) is { } item) runtime.RemoveProblem(RefetchKey(item.Id));
             }
         }
     }
@@ -752,6 +776,31 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
                 break;
         }
     }
+
+    /// <summary>
+    /// A refetch was given up: one problem per item (<c>refetch:&lt;id&gt;</c>, updated in place), with the item's
+    /// path in the mirror and its name in the text.
+    /// </summary>
+    private void OnRefetchAbandoned(string id, Exception e)
+    {
+        var item = _db.GetItem(id);
+        var text = CoreStrings.Format(_ui, "Problem_RefetchAbandoned", item?.Name ?? id, e.Message);
+        AddProblem(RefetchKey(id), item is null ? null : MirrorPath(item), CodeOf(e), text);
+    }
+
+    /// <summary>
+    /// The item's path below the sync root, <c>/</c>-separated: the space's display name, then the names below the
+    /// space root. Null when the chain up to the space root is not stored.
+    /// </summary>
+    private string? MirrorPath(ItemRecord item)
+    {
+        var chain = _db.GetAncestors(item.Id).Append(item).ToList();
+        var space = _mirror.GetSpaceViews().FirstOrDefault(v => v.Space.RootId == chain[0].Id);
+        if (space is null) return null;
+        return string.Join('/', chain.Skip(1).Select(i => i.Name).Prepend(space.DisplayName));
+    }
+
+    private static string RefetchKey(string id) => "refetch:" + id;
 
     private const string RoundKey = "round";
     private const string PinsKey = "pins";
