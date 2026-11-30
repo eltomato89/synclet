@@ -5,13 +5,14 @@ using Synclet.Sync.Core.Naming;
 namespace Synclet.Sync.Core.State;
 
 /// <summary>
-/// SQLite state of one account: space list and cursors, the lazily mirrored item tree, pins, the upload queue and
+/// SQLite state of one account: space list and cursors, the lazily mirrored item tree, pins and pin exclusions, the upload queue and
 /// resumable tus locations. All timestamps are stored as unix milliseconds (UTC) integers; capabilities as a bit mask
 /// (read=1, write=2, rename=4, move=8, delete=16, addChildren=32). Thread-safe: one connection guarded by a lock.
 /// </summary>
 public sealed class SyncStateDb : IDisposable, ITusStateStore
 {
-    public const int SchemaVersion = 1;
+    /// <summary>1: initial layout. 2: <c>pin_exclusions</c>.</summary>
+    public const int SchemaVersion = 2;
     public static readonly TimeSpan TusRetention = TimeSpan.FromHours(24);
 
     private const string ItemColumns =
@@ -64,6 +65,13 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         Exec("PRAGMA journal_mode=WAL");
         Exec("PRAGMA synchronous=NORMAL");
         Exec("PRAGMA foreign_keys=OFF");
+        // Tables, schema check and migration in one transaction: a crash midway leaves the old schema intact.
+        RunInTransaction(Migrate);
+        PurgeTus();
+    }
+
+    private void Migrate()
+    {
         Exec("""
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS spaces(
@@ -77,6 +85,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
             CREATE INDEX IF NOT EXISTS items_parent_name ON items(parent_id, name_key);
             CREATE INDEX IF NOT EXISTS items_space ON items(space_id);
             CREATE TABLE IF NOT EXISTS pins(item_id TEXT PRIMARY KEY, space_id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pin_exclusions(item_id TEXT PRIMARY KEY, space_id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS uploads(
               id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, item_id TEXT NULL,
               parent_id TEXT NULL, name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL,
@@ -87,12 +96,14 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
             """);
 
         var existing = Scalar("SELECT value FROM meta WHERE key='schema'");
-        if (existing is null)
-            Exec("INSERT INTO meta(key, value) VALUES('schema', $v)", ("$v", SchemaVersion.ToString()));
-        else if (int.Parse(existing) > SchemaVersion)
+        var version = existing is null ? 0 : int.Parse(existing, System.Globalization.CultureInfo.InvariantCulture);
+        if (version > SchemaVersion)
             throw new InvalidOperationException($"State database schema {existing} is newer than supported {SchemaVersion}.");
-
-        PurgeTus();
+        // Migrations only add tables, which the CREATE ... IF NOT EXISTS above already did; 1 → 2 added pin_exclusions
+        // (empty: no exclusions before). Then the version is recorded.
+        if (version < SchemaVersion)
+            Exec("INSERT INTO meta(key, value) VALUES('schema', $v) ON CONFLICT(key) DO UPDATE SET value=$v",
+                ("$v", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)));
     }
 
     // ----- infrastructure -----
@@ -197,10 +208,11 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     public void SetCursor(string spaceId, string? cursor) =>
         Exec("UPDATE spaces SET cursor=$c WHERE id=$id", ("$c", cursor), ("$id", spaceId));
 
-    /// <summary>Removes the space with its items, pins and cursor. Queued uploads are kept (they are not space-bound).</summary>
+    /// <summary>Removes the space with its items, pins, exclusions and cursor. Queued uploads are kept (they are not space-bound).</summary>
     public void DeleteSpace(string spaceId) => RunInTransaction<object?>(() =>
     {
         Exec("DELETE FROM pins WHERE space_id=$id", ("$id", spaceId));
+        Exec("DELETE FROM pin_exclusions WHERE space_id=$id", ("$id", spaceId));
         Exec("DELETE FROM items WHERE space_id=$id", ("$id", spaceId));
         Exec("DELETE FROM spaces WHERE id=$id", ("$id", spaceId));
         return null;
@@ -258,7 +270,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     public void MarkListed(string folderId, bool listed) =>
         Exec("UPDATE items SET listed=$l WHERE id=$id", ("$l", listed ? 1 : 0), ("$id", folderId));
 
-    /// <summary>Deletes the item and all its descendants (and their pins). Returns every deleted id, the item first.</summary>
+    /// <summary>Deletes the item and all its descendants (and their pins and exclusions). Returns every deleted id, the item first.</summary>
     public IReadOnlyList<string> DeleteSubtree(string id) => RunInTransaction<IReadOnlyList<string>>(() =>
     {
         var ids = Query("""
@@ -272,6 +284,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         {
             Exec("DELETE FROM items WHERE id=$id", ("$id", d));
             Exec("DELETE FROM pins WHERE item_id=$id", ("$id", d));
+            Exec("DELETE FROM pin_exclusions WHERE item_id=$id", ("$id", d));
         }
         return ids;
     });
@@ -303,6 +316,22 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         spaceId is null
             ? Query("SELECT item_id FROM pins ORDER BY item_id", r => r.GetString(0))
             : Query("SELECT item_id FROM pins WHERE space_id=$s ORDER BY item_id", r => r.GetString(0), ("$s", spaceId));
+
+    /// <summary>
+    /// Records that the item (with its subtree) is not kept on the device although a pinned ancestor covers it. The
+    /// rules (nearest pin or exclusion wins) live in <c>PinManager</c>; this is only the row.
+    /// </summary>
+    public void Exclude(string itemId, string spaceId) =>
+        Exec("INSERT INTO pin_exclusions(item_id, space_id) VALUES($i, $s) ON CONFLICT(item_id) DO UPDATE SET space_id=$s",
+            ("$i", itemId), ("$s", spaceId));
+
+    public void Include(string itemId) => Exec("DELETE FROM pin_exclusions WHERE item_id=$i", ("$i", itemId));
+
+    /// <summary>Excluded item ids, of one space or (null) of all.</summary>
+    public IReadOnlyList<string> GetExclusions(string? spaceId = null) =>
+        spaceId is null
+            ? Query("SELECT item_id FROM pin_exclusions ORDER BY item_id", r => r.GetString(0))
+            : Query("SELECT item_id FROM pin_exclusions WHERE space_id=$s ORDER BY item_id", r => r.GetString(0), ("$s", spaceId));
 
     // ----- uploads -----
 

@@ -19,6 +19,9 @@ internal sealed class FakeRuntime : IAccountRuntimeView
 
     public HashSet<string> Pins { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Pin exclusions (the core's <c>PinManager.Exclude</c>): the nearest pin or exclusion going up wins.</summary>
+    public HashSet<string> Excluded { get; } = new(StringComparer.Ordinal);
+
     public List<string> Listed { get; } = [];
 
     public Exception? PinError { get; set; }
@@ -65,7 +68,8 @@ internal sealed class FakeRuntime : IAccountRuntimeView
     public Task PinAsync(string itemId, CancellationToken ct = default)
     {
         if (PinError is { } e) return Task.FromException(e);
-        Pins.Add(itemId);
+        // Like the core: pinning an excluded item lifts the exclusion; covered by an ancestor pin, no own pin.
+        if (!Excluded.Remove(itemId) || !IsPinned(itemId)) Pins.Add(itemId);
         return Task.CompletedTask;
     }
 
@@ -74,7 +78,10 @@ internal sealed class FakeRuntime : IAccountRuntimeView
     public bool IsPinned(string id)
     {
         for (string? cur = id; cur is not null; cur = _parents.GetValueOrDefault(cur))
+        {
+            if (Excluded.Contains(cur)) return false;
             if (Pins.Contains(cur)) return true;
+        }
         return false;
     }
 

@@ -77,5 +77,7 @@ event stream, mirror, pins and upload queue together.
 - **Pins.** `PinManager` stores pins per item. `PinAsync` lists the pinned subtree once; the runtime calls
   `ExpandPinsAsync` after each drain (it lists newly appeared pinned folders and returns the files that need content, no
   fixpoint) and `CompletePinsAsync` at start to finish interrupted pins. Unpinning evicts nothing and never touches server data.
+  Exclusions (`PinManager.Exclude`, "free up space" inside a pinned folder) cut a subtree out of a pin while the folder
+  stays pinned for new files; the nearest pin or exclusion on the way up decides, and pinning lifts exclusions again.
 - **Tests.** The unit tests run against an in-memory fake server on Linux and Windows. `LiveServerTests` run the client
   against a real server when `SYNCLET_LIVE_URL` and `SYNCLET_LIVE_TOKEN` are set (see `apps/desktop/README.md`).
