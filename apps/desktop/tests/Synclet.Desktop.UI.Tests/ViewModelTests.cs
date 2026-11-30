@@ -179,10 +179,11 @@ public class ViewModelTests
         var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
         var account = Assert.Single(main.Accounts);
 
-        account.SignOutCommand.Execute(null);
+        await account.SignOutCommand.ExecuteAsync(null);
 
         Assert.Empty(platform.SignOuts);
         var prompt = Assert.IsType<SignOutViewModel>(account.SignOutPrompt);
+        Assert.True(main.IsModalOpen);
         Assert.True(prompt.HasUnsynced);
         Assert.Equal(2, prompt.ListedPaths.Count);
         Assert.True(prompt.CreateBackup);
@@ -190,12 +191,23 @@ public class ViewModelTests
         // Cancel: nothing happens.
         prompt.CancelCommand.Execute(null);
         Assert.Null(account.SignOutPrompt);
+        Assert.False(main.IsModalOpen);
         Assert.Empty(platform.SignOuts);
 
         // Confirm with backup: the rescue folder is passed.
-        account.SignOutCommand.Execute(null);
+        await account.SignOutCommand.ExecuteAsync(null);
         prompt = account.SignOutPrompt!;
+
+        // A chosen backup needs a folder.
+        prompt.BackupFolder = "  ";
+        Assert.False(prompt.ConfirmCommand.CanExecute(null));
+        prompt.CreateBackup = false;
+        Assert.True(prompt.ConfirmCommand.CanExecute(null));
+        Assert.True(prompt.ShowsLossWarning);
+        prompt.CreateBackup = true;
+        Assert.False(prompt.ConfirmCommand.CanExecute(null));
         prompt.BackupFolder = "/backup/here";
+        Assert.True(prompt.ConfirmCommand.CanExecute(null));
         await prompt.ConfirmCommand.ExecuteAsync(null);
 
         var (signedOut, rescue) = Assert.Single(platform.SignOuts);
@@ -214,12 +226,12 @@ public class ViewModelTests
         platform.SessionList.AddRange([withUnsynced, clean]);
         var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
 
-        main.Accounts[0].SignOutCommand.Execute(null);
+        await main.Accounts[0].SignOutCommand.ExecuteAsync(null);
         var prompt = main.Accounts[0].SignOutPrompt!;
         prompt.CreateBackup = false;
         await prompt.ConfirmCommand.ExecuteAsync(null);
 
-        main.Accounts[0].SignOutCommand.Execute(null);
+        await main.Accounts[0].SignOutCommand.ExecuteAsync(null);
         prompt = main.Accounts[0].SignOutPrompt!;
         Assert.False(prompt.HasUnsynced);
         Assert.False(prompt.CreateBackup);
@@ -345,6 +357,115 @@ public class ViewModelTests
         var fresh = Assert.Single(main.Accounts);
         Assert.NotSame(old, fresh);
         Assert.Equal(0, runtime.StatusHandlers);
+    }
+
+    [Fact]
+    public async Task Sign_out_when_unsynced_files_are_unknown_needs_explicit_acceptance()
+    {
+        var platform = new FakePlatform();
+        var session = FakePlatform.Session(Origin, unsyncedProvider: () => throw new IOException("db locked"));
+        platform.SessionList.Add(session);
+        var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
+        var account = Assert.Single(main.Accounts);
+
+        await account.SignOutCommand.ExecuteAsync(null);
+
+        var prompt = Assert.IsType<SignOutViewModel>(account.SignOutPrompt);
+        Assert.True(prompt.IsUnknown);
+        Assert.Equal(Strings.Format("SignOut_UnsyncedUnknown", "db locked"), prompt.UnknownText);
+        Assert.False(prompt.ConfirmCommand.CanExecute(null));
+        prompt.AcceptRisk = true;
+        Assert.True(prompt.ConfirmCommand.CanExecute(null));
+        await prompt.ConfirmCommand.ExecuteAsync(null);
+
+        Assert.Equal((session, (string?)null), Assert.Single(platform.SignOuts));
+    }
+
+    [Fact]
+    public async Task Add_account_timeout_is_a_network_error_not_a_cancel()
+    {
+        var platform = new FakePlatform
+        {
+            OnAdd = (_, _) => throw new TaskCanceledException("HttpClient.Timeout elapsed", new TimeoutException()),
+        };
+        var vm = new AddAccountViewModel(platform) { ServerUrl = "files.example.com" };
+
+        await vm.SignInAsync();
+
+        Assert.Equal(Strings.Format("AddAccount_Network", "files.example.com"), vm.ErrorText);
+    }
+
+    [Fact]
+    public async Task Offline_tree_follows_space_changes_in_place()
+    {
+        var runtime = new FakeRuntime()
+            .AddSpace(SyncIds.PersonalSpace, SyncIds.PersonalSpace, "Meine Dateien", "root")
+            .AddSpace("sp1", "team", "Team", "sp1-root")
+            .Add("root", "f1", "Projekte");
+        var platform = new FakePlatform();
+        platform.SessionList.Add(FakePlatform.Session(Origin, runtime: runtime));
+        var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
+        var account = Assert.Single(main.Accounts);
+        var offline = account.Offline;
+        var mine = offline.Roots[0];
+        mine.IsExpanded = true;
+        await mine.LoadChildrenAsync();
+        var projects = Assert.Single(mine.Children);
+
+        // Unchanged spaces: nothing is rebuilt on selection or status updates.
+        main.ShowSettings();
+        main.SelectedAccount = account;
+        runtime.Raise(FakeRuntime.Snapshot(SyncState.Syncing));
+        Assert.Same(mine, offline.Roots[0]);
+
+        // A renamed space, a new one and a removed one: updated in place after the next round.
+        runtime.Spaces.RemoveAt(1);
+        runtime.Spaces[0] = runtime.Spaces[0] with { DisplayName = "Meine Dateien (Anna)" };
+        runtime.AddSpace("sp2", "team", "Neu", "sp2-root");
+        runtime.Raise(FakeRuntime.Snapshot(SyncState.Idle) with { LastSync = DateTimeOffset.UnixEpoch });
+
+        Assert.Equal(["Meine Dateien (Anna)", "Neu"], offline.Roots.Select(r => r.Name));
+        Assert.Same(mine, offline.Roots[0]);
+        Assert.True(mine.IsExpanded);
+        Assert.Same(projects, Assert.Single(mine.Children));
+
+        // Progress-only updates do not read the spaces.
+        var reads = runtime.SpaceReads;
+        runtime.Raise(FakeRuntime.Snapshot(SyncState.Idle, transfers: [new TransferInfo("i", "a", TransferDirection.Download, 1, 2)])
+            with { LastSync = DateTimeOffset.UnixEpoch });
+        Assert.Equal(reads, runtime.SpaceReads);
+
+        // Selecting the offline tab checks again.
+        account.SelectedTab = 1;
+        Assert.Equal(reads + 1, runtime.SpaceReads);
+    }
+
+    [Fact]
+    public void Account_without_spaces_is_not_reloaded_on_every_selection()
+    {
+        var runtime = new FakeRuntime();
+        var platform = new FakePlatform();
+        platform.SessionList.Add(FakePlatform.Session(Origin, runtime: runtime));
+        var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
+        var account = Assert.Single(main.Accounts);
+        Assert.True(account.Offline.IsLoaded);
+        Assert.Empty(account.Offline.Roots);
+
+        main.ShowSettings();
+        main.SelectedAccount = account;
+
+        // Read again (cheap), but nothing changed so nothing is rebuilt.
+        Assert.Empty(account.Offline.Roots);
+        Assert.Null(account.Offline.ErrorText);
+    }
+
+    [Fact]
+    public void Tray_tooltip_truncation_keeps_surrogate_pairs()
+    {
+        var text = new string('a', 126) + "\U0001F600" + "b";
+        var cut = TrayViewModel.Truncate(text, 127);
+        Assert.Equal(126, cut.Length);
+        Assert.Equal("abc", TrayViewModel.Truncate("abc", 127));
     }
 
     private sealed class QueueDispatcher : IUiDispatcher

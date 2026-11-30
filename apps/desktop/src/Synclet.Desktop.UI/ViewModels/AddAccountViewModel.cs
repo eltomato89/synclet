@@ -70,7 +70,7 @@ public sealed partial class AddAccountViewModel : ObservableObject
         }
         catch (Exception e)
         {
-            ErrorText = Describe(e, origin);
+            ErrorText = Describe(e, origin, cts.IsCancellationRequested);
         }
         finally
         {
@@ -85,10 +85,14 @@ public sealed partial class AddAccountViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(IsBusy))]
     public void Cancel() => _cts?.Cancel();
 
-    /// <summary>The text shown for a failed sign-in.</summary>
-    public static string Describe(Exception e, Uri origin) => e switch
+    /// <summary>
+    /// The text shown for a failed sign-in. A cancellation counts as "cancelled" only when the user cancelled
+    /// (<paramref name="userCancelled"/>); otherwise it is a timeout (e.g. of the HttpClient), shown as a network error.
+    /// </summary>
+    public static string Describe(Exception e, Uri origin, bool userCancelled) => e switch
     {
-        OperationCanceledException => Strings.Get("AddAccount_Cancelled"),
+        OperationCanceledException when userCancelled => Strings.Get("AddAccount_Cancelled"),
+        OperationCanceledException => Strings.Format("AddAccount_Network", origin.Authority),
         LoginException { Failure: LoginFailure.Denied } l => Strings.Format("AddAccount_Denied", l.Error ?? "access_denied"),
         LoginException => Strings.Get("AddAccount_NotVerified"),
         SyncApiException { IsTransport: true } or HttpRequestException =>

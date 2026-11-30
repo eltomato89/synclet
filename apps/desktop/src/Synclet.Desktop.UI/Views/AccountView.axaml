@@ -6,7 +6,8 @@
              x:Class="Synclet.Desktop.UI.Views.AccountView"
              x:DataType="vm:AccountViewModel">
   <Grid>
-    <DockPanel>
+    <!-- Disabled while the sign-out confirmation is open, so keyboard focus cannot leave it. -->
+    <DockPanel IsEnabled="{Binding SignOutPrompt, Converter={x:Static ObjectConverters.IsNull}}">
       <StackPanel DockPanel.Dock="Top" Spacing="4">
         <TextBlock Classes="title" Text="{Binding DisplayName}" />
         <TextBlock Classes="muted" Text="{Binding Address}" />
@@ -19,11 +20,11 @@
           <Button Margin="0,0,8,8" Content="{l:Loc Account_SignOut}" Command="{Binding SignOutCommand}" />
         </WrapPanel>
         <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsSigningOut}">
-          <ProgressBar IsIndeterminate="True" Width="80" />
+          <ProgressBar IsIndeterminate="True" Width="80" AutomationProperties.Name="{l:Loc Account_SigningOut}" />
           <TextBlock Text="{l:Loc Account_SigningOut}" />
         </StackPanel>
       </StackPanel>
-      <TabControl Margin="0,8,0,0">
+      <TabControl Margin="0,8,0,0" SelectedIndex="{Binding SelectedTab}">
         <TabItem Header="{l:Loc Account_TabStatus}">
           <ScrollViewer>
             <StackPanel Spacing="4" Margin="0,0,12,0">
@@ -35,7 +36,8 @@
                     <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" Margin="0,4">
                       <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
                       <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding Direction}" />
-                      <ProgressBar Grid.Row="1" Margin="0,4,8,0" Value="{Binding PercentValue}" IsIndeterminate="{Binding IsIndeterminate}" />
+                      <ProgressBar Grid.Row="1" Margin="0,4,8,0" Value="{Binding PercentValue}" IsIndeterminate="{Binding IsIndeterminate}"
+                                   AutomationProperties.Name="{Binding AccessibleName}" />
                       <TextBlock Grid.Row="1" Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding Progress}" />
                     </Grid>
                   </DataTemplate>

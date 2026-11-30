@@ -78,7 +78,13 @@ internal sealed class FakeRuntime : IAccountRuntimeView
         return false;
     }
 
-    public IReadOnlyList<SpaceView> GetSpaceViews() => Spaces;
+    public int SpaceReads { get; private set; }
+
+    public IReadOnlyList<SpaceView> GetSpaceViews()
+    {
+        SpaceReads++;
+        return Spaces.ToList();
+    }
 }
 
 internal sealed class FakePlatform : IPlatformServices
@@ -132,7 +138,7 @@ internal sealed class FakePlatform : IPlatformServices
     public void SyncNow() => SyncNowCalls++;
 
     public static AccountSession Session(Uri origin, string key = "srv:u1", FakeRuntime? runtime = null,
-        IReadOnlyList<string>? unsynced = null) =>
+        IReadOnlyList<string>? unsynced = null, Func<IReadOnlyList<string>>? unsyncedProvider = null) =>
         new(new Account(key, "0123456789abcdef", origin, "u1", "anna", "Anna", "PC", DateTimeOffset.UnixEpoch),
-            runtime ?? new FakeRuntime(), "/home/anna/Synclet", () => unsynced ?? []);
+            runtime ?? new FakeRuntime(), "/home/anna/Synclet", unsyncedProvider ?? (() => unsynced ?? []));
 }

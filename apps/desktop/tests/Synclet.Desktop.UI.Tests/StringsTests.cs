@@ -2,7 +2,9 @@ using System.Collections;
 using System.Globalization;
 using System.Resources;
 using System.Text.RegularExpressions;
+using System.Reflection;
 using Synclet.Desktop.UI.Localization;
+using Synclet.Sync.Core.Api;
 
 namespace Synclet.Desktop.UI.Tests;
 
@@ -33,6 +35,12 @@ public class StringsTests
 
         // Every key the code and the views use exists.
         foreach (var key in UsedKeys()) Assert.True(de.ContainsKey(key), $"Missing resource key '{key}'.");
+
+        // Dynamic keys: "Problem_" + a server error code (ProblemViewModel); each must name a real code.
+        var codes = typeof(SyncErrorCodes).GetFields(BindingFlags.Public | BindingFlags.Static)
+            .Where(f => f.IsLiteral).Select(f => (string)f.GetRawConstantValue()!).ToHashSet();
+        foreach (var key in de.Keys.Where(k => k.StartsWith("Problem_", StringComparison.Ordinal) && k != "Problem_General"))
+            Assert.Contains(key["Problem_".Length..], codes);
     }
 
     [Fact]
@@ -48,7 +56,10 @@ public class StringsTests
     private static string[] Placeholders(string text) =>
         Regex.Matches(text, @"\{\d+\}").Select(m => m.Value).Distinct().Order().ToArray();
 
-    /// <summary>Keys referenced in the UI sources: <c>{l:Loc Key}</c>, <c>Strings.Get("Key")</c>, <c>Strings.Format("Key"</c>.</summary>
+    /// <summary>
+    /// Keys referenced in the UI sources: <c>{l:Loc Key}</c> in XAML and every C# string literal shaped like a key
+    /// (<c>"Area_Name"</c>), so keys passed around as arguments (<c>ReportError("Offline_PinFailed", e)</c>) count too.
+    /// </summary>
     private static IEnumerable<string> UsedKeys()
     {
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -61,7 +72,7 @@ public class StringsTests
                      .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
         {
             var text = File.ReadAllText(file);
-            foreach (Match m in Regex.Matches(text, @"\{l:Loc\s+(\w+)\}|Strings\.(?:Get|Format)\(""(\w+)"""))
+            foreach (Match m in Regex.Matches(text, @"\{l:Loc\s+(\w+)\}|""([A-Z][A-Za-z0-9]*_[A-Za-z0-9_]+)"""))
                 keys.Add(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
         }
         Assert.NotEmpty(keys);

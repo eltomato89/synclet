@@ -32,7 +32,11 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private AccountViewModel? _selectedAccount;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsModalOpen))]
     private object? _page;
+
+    /// <summary>The sign-out confirmation is open: everything behind it is disabled (keyboard focus stays in it).</summary>
+    public bool IsModalOpen => Page is AccountViewModel { SignOutPrompt: not null };
 
     public bool HasAccounts => Accounts.Count > 0;
 
@@ -42,7 +46,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     partial void OnSelectedAccountChanged(AccountViewModel? value)
     {
         if (value is null) return;
-        if (value.Offline.Roots.Count == 0) value.Offline.Reload();
+        value.Offline.RefreshSpaces();
         Page = value;
     }
 
@@ -120,6 +124,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void OnAccountPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(AccountViewModel.Status)) StatusChanged?.Invoke();
+        else if (e.PropertyName == nameof(AccountViewModel.SignOutPrompt)) OnPropertyChanged(nameof(IsModalOpen));
     }
 
     public void Dispose()

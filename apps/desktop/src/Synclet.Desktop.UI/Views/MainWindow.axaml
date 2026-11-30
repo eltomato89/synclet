@@ -16,7 +16,7 @@
     <DataTemplate DataType="vm:SignOutViewModel"><v:SignOutView /></DataTemplate>
   </Window.DataTemplates>
   <Grid ColumnDefinitions="240,*">
-    <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" Padding="12">
+    <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" Padding="12" IsEnabled="{Binding !IsModalOpen}">
       <DockPanel>
         <StackPanel DockPanel.Dock="Bottom" Spacing="6">
           <Button Content="{l:Loc Main_AddAccount}" Command="{Binding AddAccountCommand}" HorizontalAlignment="Stretch" />

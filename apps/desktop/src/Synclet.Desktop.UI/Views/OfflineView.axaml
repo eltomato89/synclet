@@ -18,11 +18,13 @@
       <TreeView.ItemTemplate>
         <TreeDataTemplate DataType="vm:OfflineNodeViewModel" ItemsSource="{Binding Children}">
           <StackPanel Orientation="Horizontal" Spacing="6">
-            <CheckBox IsChecked="{Binding IsPinned}" IsEnabled="{Binding CanToggle}" IsVisible="{Binding !IsPlaceholder}" MinWidth="0" />
+            <CheckBox IsChecked="{Binding IsPinned}" IsEnabled="{Binding CanToggle}" IsVisible="{Binding !IsPlaceholder}" MinWidth="0"
+                      AutomationProperties.Name="{Binding Name}" />
             <TextBlock VerticalAlignment="Center" Text="{Binding Name}" />
             <TextBlock VerticalAlignment="Center" Classes="muted" FontSize="12" Text="{Binding Detail}"
                        IsVisible="{Binding Detail, Converter={x:Static ObjectConverters.IsNotNull}}" />
-            <ProgressBar VerticalAlignment="Center" Width="40" MinWidth="40" IsIndeterminate="True" IsVisible="{Binding IsBusy}" />
+            <ProgressBar VerticalAlignment="Center" Width="40" MinWidth="40" IsIndeterminate="True" IsVisible="{Binding IsBusy}"
+                         AutomationProperties.Name="{l:Loc A11y_Working}" />
           </StackPanel>
         </TreeDataTemplate>
       </TreeView.ItemTemplate>

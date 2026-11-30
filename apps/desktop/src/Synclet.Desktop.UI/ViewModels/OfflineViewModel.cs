@@ -31,12 +31,25 @@ public sealed partial class OfflineViewModel : ObservableObject
     [ObservableProperty]
     private string? _errorText;
 
-    /// <summary>Rebuilds the roots from the runtime's spaces (keeps nothing of a previous tree).</summary>
+    /// <summary>The spaces were read at least once.</summary>
+    public bool IsLoaded => _signature is not null;
+
+    private string? _signature;
+
+    /// <summary>"Aktualisieren": reads the spaces and the check marks again (keeps the expanded folders).</summary>
     [RelayCommand]
     public void Reload()
     {
-        ErrorText = null;
-        Roots.Clear();
+        RefreshSpaces(force: true);
+        foreach (var root in Roots) root.Refresh();
+    }
+
+    /// <summary>
+    /// Brings the roots up to date with the runtime's spaces when they changed (cheap signature compare): changed
+    /// spaces are updated in place, so expanded folders stay expanded; new spaces are added, removed ones dropped.
+    /// </summary>
+    public void RefreshSpaces(bool force = false)
+    {
         IReadOnlyList<SpaceView> spaces;
         try
         {
@@ -44,10 +57,31 @@ public sealed partial class OfflineViewModel : ObservableObject
         }
         catch (Exception e)
         {
-            ErrorText = Strings.Format("Offline_LoadFailed", e.Message);
+            ReportError("Offline_LoadFailed", e);
             return;
         }
-        foreach (var view in spaces) Roots.Add(OfflineNodeViewModel.ForSpace(this, view));
+        var signature = string.Join("\n", spaces.Select(v =>
+            $"{v.Space.Id}|{v.Space.RootId}|{v.DisplayName}|{v.Space.Kind}|{v.Space.CanWrite}|{v.Space.Status}"));
+        if (!force && signature == _signature) return;
+        _signature = signature;
+        ErrorText = null;
+
+        var existing = Roots.ToDictionary(r => r.ItemId, StringComparer.Ordinal);
+        for (var i = 0; i < spaces.Count; i++)
+        {
+            var view = spaces[i];
+            if (existing.Remove(view.Space.RootId, out var node))
+            {
+                node.UpdateSpace(view);
+                var at = Roots.IndexOf(node);
+                if (at != i) Roots.Move(at, i);
+            }
+            else
+            {
+                Roots.Insert(i, OfflineNodeViewModel.ForSpace(this, view));
+            }
+        }
+        foreach (var gone in existing.Values) Roots.Remove(gone);
     }
 
     internal void ReportError(string key, Exception e) => ErrorText = Strings.Format(key, e.Message);
@@ -67,9 +101,9 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
         _owner = owner;
         Parent = parent;
         ItemId = itemId;
-        Name = name;
-        Detail = detail;
-        IsAvailable = isAvailable;
+        _name = name;
+        _detail = detail;
+        _isAvailable = isAvailable;
         _isPinned = owner.Runtime.IsPinned(itemId);
         // Placeholder so the tree shows an expander until the children are loaded.
         if (isAvailable) Children.Add(Loading(owner, this));
@@ -86,7 +120,7 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
         _owner = owner;
         Parent = parent;
         ItemId = "";
-        Name = text;
+        _name = text;
         IsPlaceholder = true;
     }
 
@@ -94,12 +128,16 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
 
     public string ItemId { get; }
 
-    public string Name { get; }
+    [ObservableProperty]
+    private string _name;
 
-    /// <summary>"Geteilter Bereich", "Nur lesen", "Nicht verfügbar" for spaces; null for folders.</summary>
-    public string? Detail { get; }
+    /// <summary>"Geteilter Bereich", "Nur lesen", "Bereich nicht verfügbar" for spaces; null for folders.</summary>
+    [ObservableProperty]
+    private string? _detail;
 
-    public bool IsAvailable { get; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanToggle))]
+    private bool _isAvailable;
 
     /// <summary>"Wird geladen …" before the children are loaded.</summary>
     public bool IsPlaceholder { get; }
@@ -135,6 +173,22 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
         {
             if (!SetProperty(ref _isExpanded, value) || !value) return;
             _ = LoadChildrenAsync();
+        }
+    }
+
+    /// <summary>A space's name, kind or availability changed; a space that became (un)available reloads its folders.</summary>
+    internal void UpdateSpace(SpaceView view)
+    {
+        Name = view.DisplayName;
+        Detail = SpaceDetail(view.Space);
+        if (IsAvailable == view.Space.IsAvailable) return;
+        IsAvailable = view.Space.IsAvailable;
+        _loading = null;
+        Children.Clear();
+        if (IsAvailable)
+        {
+            Children.Add(Loading(_owner, this));
+            if (_isExpanded) _ = LoadChildrenAsync();
         }
     }
 

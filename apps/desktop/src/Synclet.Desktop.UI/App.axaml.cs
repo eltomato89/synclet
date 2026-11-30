@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
@@ -15,6 +16,9 @@ namespace Synclet.Desktop.UI;
 /// The shared app: tray icon and main window. The platform sets <see cref="Platform"/> before the framework is
 /// initialised (e.g. <c>AppBuilder.AfterSetup</c>); without it the app shows nothing (designer, tests).
 /// Closing the window hides it; "Beenden" shuts the app down (the platform stops the accounts afterwards).
+/// The UI language is fixed in <see cref="Initialize"/> from <see cref="CultureInfo.CurrentUICulture"/> (German or
+/// English, <see cref="Strings.Resolve"/>); a host that wants another language sets <see cref="UiCulture"/> before
+/// the app is built (texts are read when the XAML loads and are not switched later).
 /// </summary>
 public class App : Application
 {
@@ -24,6 +28,9 @@ public class App : Application
     private TrayIcon? _trayIcon;
     private NativeMenuItem? _statusItem;
     private bool _quitting;
+
+    /// <summary>The language of the texts; null = the system language.</summary>
+    public static CultureInfo? UiCulture { get; set; }
 
     public IPlatformServices? Platform { get; set; }
 
@@ -37,12 +44,18 @@ public class App : Application
 
     public TrayViewModel? Tray { get; private set; }
 
-    public override void Initialize() => AvaloniaXamlLoader.Load(this);
+    public override void Initialize()
+    {
+        Strings.Culture = UiCulture ?? CultureInfo.CurrentUICulture;
+        AvaloniaXamlLoader.Load(this);
+    }
 
     public override void OnFrameworkInitializationCompleted()
     {
-        if (Platform is { } platform && ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop && !Design.IsDesignMode)
         {
+            var platform = Platform ?? throw new InvalidOperationException(
+                "App.Platform must be set before the framework is initialised (AppBuilder.AfterSetup).");
             _desktop = desktop;
             desktop.ShutdownMode = ShutdownMode.OnExplicitShutdown;
             Main = new MainViewModel(platform, AvaloniaUiDispatcher.Instance, Version);

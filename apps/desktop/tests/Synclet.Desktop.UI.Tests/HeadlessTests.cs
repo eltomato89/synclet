@@ -44,7 +44,15 @@ public class HeadlessTests
             Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Meine Dateien");
 
             main.Accounts[0].SignOutCommand.Execute(null);
+            var until = DateTime.UtcNow.AddSeconds(10);
+            while (main.Accounts[0].SignOutPrompt is null && DateTime.UtcNow < until)
+            {
+                Dispatcher.UIThread.RunJobs();
+                Thread.Sleep(10);
+            }
             Single<SignOutView>(window);
+            Assert.True(main.IsModalOpen);
+            Assert.False(Single<AccountView>(window).GetVisualDescendants().OfType<TabControl>().Single().IsEffectivelyEnabled);
 
             main.AddAccount();
             Single<AddAccountView>(window);

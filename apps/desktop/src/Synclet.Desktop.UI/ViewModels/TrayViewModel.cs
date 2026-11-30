@@ -41,7 +41,15 @@ public sealed partial class TrayViewModel : ObservableObject
         Icon = StatusPresenter.Overall(statuses);
         StatusText = StatusPresenter.OverallText(statuses);
         var tip = Strings.Format("Tray_ToolTip", StatusText);
-        ToolTip = tip.Length > 127 ? tip[..127] : tip;
+        ToolTip = Truncate(tip, 127);
+    }
+
+    /// <summary>At most <paramref name="max"/> UTF-16 units, never splitting a surrogate pair.</summary>
+    public static string Truncate(string text, int max)
+    {
+        if (text.Length <= max) return text;
+        var cut = char.IsHighSurrogate(text[max - 1]) ? max - 1 : max;
+        return text[..cut];
     }
 
     [RelayCommand]

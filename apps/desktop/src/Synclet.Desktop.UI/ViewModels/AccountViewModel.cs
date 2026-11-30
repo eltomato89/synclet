@@ -85,6 +85,7 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
 
     private void Apply(SyncStatus status)
     {
+        var refreshSpaces = status.State != Status.State || status.LastSync != Status.LastSync;
         Status = status;
         StatusText = StatusPresenter.Text(status);
         LastSyncText = StatusPresenter.LastSync(status.LastSync);
@@ -96,6 +97,17 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(NeedsSignIn));
         OnPropertyChanged(nameof(HasTransfers));
         OnPropertyChanged(nameof(HasProblems));
+        // Spaces only change in a sync round; reading them on every progress update is not needed.
+        if (refreshSpaces && Offline.IsLoaded) Offline.RefreshSpaces();
+    }
+
+    /// <summary>The selected tab (0 = status, 1 = "Offline verfügbar"); selecting the offline tab refreshes its spaces.</summary>
+    [ObservableProperty]
+    private int _selectedTab;
+
+    partial void OnSelectedTabChanged(int value)
+    {
+        if (value == 1) Offline.RefreshSpaces();
     }
 
     [RelayCommand]
@@ -115,23 +127,26 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private void SignInAgain() => SignInAgainRequested?.Invoke(this);
 
-    /// <summary>"Abmelden…": always asks first; lists the files that were not uploaded yet.</summary>
+    /// <summary>
+    /// "Abmelden…": always asks first; lists the files that were not uploaded yet (read off the UI thread). When the
+    /// platform cannot list them, the prompt says so and asks for an explicit acceptance.
+    /// </summary>
     [RelayCommand(CanExecute = nameof(CanSignOut))]
-    private void SignOut()
+    private async Task SignOutAsync()
     {
         ErrorText = null;
-        IReadOnlyList<string> unsynced;
+        IReadOnlyList<string>? unsynced = null;
+        string? reason = null;
         try
         {
-            unsynced = Session.UnsyncedLocalPaths();
+            unsynced = await Task.Run(Session.UnsyncedLocalPaths);
         }
         catch (Exception e)
         {
-            ErrorText = Strings.Format("Error_SignOut", e.Message);
-            return;
+            reason = e.Message;
         }
         SignOutPrompt = new SignOutViewModel(DisplayName, unsynced, SignOutViewModel.DefaultBackupFolder(DateTime.Now),
-            ConfirmSignOutAsync, () => SignOutPrompt = null);
+            ConfirmSignOutAsync, () => SignOutPrompt = null, reason);
     }
 
     private bool CanSignOut() => !IsSigningOut;
@@ -176,6 +191,9 @@ public sealed class TransferViewModel(TransferInfo info)
     public double? Percent { get; } = info.BytesTotal is > 0 and var total ? 100.0 * info.BytesDone / total : null;
 
     public bool IsIndeterminate => Percent is null;
+
+    /// <summary>Screen reader name of the progress bar: "a.txt, Hochladen, 1,0 KB von 2,0 KB".</summary>
+    public string AccessibleName => Name + ", " + Direction + ", " + Progress;
 
     public double PercentValue => Percent ?? 0;
 }
