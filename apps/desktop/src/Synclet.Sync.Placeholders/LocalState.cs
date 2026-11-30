@@ -75,6 +75,7 @@ public sealed class LocalState : IDisposable
               is_folder INTEGER NOT NULL, local_mtime INTEGER NOT NULL, local_size INTEGER NOT NULL,
               synced_version INTEGER NULL, populated INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS entries_item ON entries(item_id);
+            CREATE TABLE IF NOT EXISTS unconfirmed(item_id TEXT PRIMARY KEY);
             """);
     }
 
@@ -160,6 +161,25 @@ public sealed class LocalState : IDisposable
         RemoveSubtree(from);
         foreach (var e in moved) Upsert(e with { Path = RelPath.Rebase(e.Path, from, to) });
     });
+
+    /// <summary>
+    /// Remembers that the placeholder of <paramref name="itemId"/> is stored but not known to exist on disk yet
+    /// (Windows creates it after FETCH_PLACEHOLDERS). Missing on disk, it is not a local delete.
+    /// </summary>
+    public void MarkUnconfirmed(string itemId) =>
+        Exec("INSERT OR IGNORE INTO unconfirmed(item_id) VALUES($i)", ("$i", itemId));
+
+    /// <summary>The placeholder of <paramref name="itemId"/> exists (or existed) on disk.</summary>
+    public void Confirm(string itemId) => Exec("DELETE FROM unconfirmed WHERE item_id=$i", ("$i", itemId));
+
+    public bool IsUnconfirmed(string itemId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT 1 FROM unconfirmed WHERE item_id=$i", [("$i", itemId)]);
+            return cmd.ExecuteScalar() is not null;
+        }
+    }
 
     public void SetPopulated(string path, bool populated) =>
         Exec("UPDATE entries SET populated=$v WHERE path=$p", ("$v", populated ? 1 : 0), ("$p", path));

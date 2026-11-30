@@ -28,6 +28,13 @@ namespace Synclet.Sync.Placeholders;
 /// Provider calls run under the lock (see <see cref="IPlaceholderProvider"/>). Each change is applied on its own: a
 /// failure is reported through <see cref="ApplyFailed"/> and the rest of the batch continues.
 /// <see cref="ContentNeeded"/> and <see cref="ApplyFailed"/> are raised after the lock was released.
+/// <para>
+/// Local to remote (<see cref="LocalChangeProcessor"/>) shares the lock and the state. Every provider call is first
+/// registered in <see cref="Echoes"/>, so the events Windows reports for it are not taken for user changes. A local
+/// file being uploaded as a new item is <i>claimed</i>: a remote item that would get its name is not given a
+/// placeholder until the upload adopted the local file (or gave up), so the upload's own echo does not create a
+/// second copy next to the file.
+/// </para>
 /// </remarks>
 public sealed class PlaceholderEngine : ISyncHost
 {
@@ -41,16 +48,22 @@ public sealed class PlaceholderEngine : ISyncHost
     private readonly object _lock = new();
     /// <summary>Read-only state per space id as last applied to its tree (unknown after a start: applied once).</summary>
     private readonly Dictionary<string, bool> _appliedReadOnly = new(StringComparer.Ordinal);
+    /// <summary>Claimed local paths (new local items being uploaded) → ids of remote items skipped for them.</summary>
+    private readonly Dictionary<string, List<string>> _claims = new(StringComparer.Ordinal);
 
     public PlaceholderEngine(ILocalFileSystem fs, IPlaceholderProvider placeholders, LocalState state, IAccountView runtime,
         TimeProvider? time = null)
     {
         _fs = fs;
-        _ph = placeholders;
         _state = state;
         _runtime = runtime;
         _time = time ?? TimeProvider.System;
+        Echoes = new LocalEchoes(_time);
+        _ph = new EchoMarkingPlaceholders(placeholders, Echoes);
     }
+
+    /// <summary>Paths the sync is changing itself; their file system events are echoes, not user changes.</summary>
+    public LocalEchoes Echoes { get; }
 
     /// <summary>
     /// A pinned file got a new version and was dehydrated, or is new: fetch its content. Argument: the local path. For
@@ -101,8 +114,10 @@ public sealed class PlaceholderEngine : ISyncHost
                 foreach (var child in children.Where(c => _state.GetByItem(c.Id) is null))
                     Guard(child.Id, batch, () =>
                     {
+                        if (SkipClaimed(folder.Path, child)) return;
                         var (info, entry) = Plan(folder, child, readOnly, batch);
                         _state.Upsert(entry); // Windows creates it from the result
+                        _state.MarkUnconfirmed(child.Id);
                         result.Add(info);
                         if (!child.IsFolder && _runtime.IsPinned(child.Id)) batch.ContentNeeded.Add(entry.Path);
                     });
@@ -124,6 +139,15 @@ public sealed class PlaceholderEngine : ISyncHost
 
     /// <summary>Local-only paths (kept after a remote delete) that must be uploaded as new items, ordered by path.</summary>
     public IReadOnlyList<string> UnsyncedLocalPaths() => _state.UnsyncedPaths();
+
+    /// <summary>
+    /// Windows created the placeholders <see cref="PopulateAsync"/> returned (TRANSFER_PLACEHOLDERS succeeded). Until
+    /// then a missing one is not a local delete.
+    /// </summary>
+    public void ConfirmCreated(IEnumerable<string> itemIds)
+    {
+        foreach (var id in itemIds) _state.Confirm(id);
+    }
 
     // ----- ISyncHost -----
 
@@ -216,10 +240,12 @@ public sealed class PlaceholderEngine : ISyncHost
         }
         if (entry is null)
         {
+            if (SkipClaimed(parent.Path, item)) return;
             var (info, created) = Plan(parent, item, readOnlySpaces, batch);
             _ph.Create(parent.Path, info);
             var stamp = Stamp(created.Path, info);
             _state.Upsert(item.IsFolder ? created : created with { LocalMtime = stamp.Mtime, LocalSize = stamp.Size });
+            _state.Confirm(item.Id);
             if (!item.IsFolder && _runtime.IsPinned(item.Id)) batch.ContentNeeded.Add(created.Path);
             return;
         }
@@ -375,7 +401,8 @@ public sealed class PlaceholderEngine : ISyncHost
         // The folder being populated is not enumerated (on Windows that would ask for its placeholders again).
         // Only untracked disk siblings count here; stored ones were checked above.
         if (parentPath == batch.Populating) return true;
-        return !MatchChildren(parentPath).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key);
+        return !MatchChildren(parentPath).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key
+            && !string.Equals(m.Disk.Path, selfPath, StringComparison.OrdinalIgnoreCase));
     }
 
     /// <summary>
@@ -403,6 +430,179 @@ public sealed class PlaceholderEngine : ISyncHost
             if (matched[i] is { } e) used.Add(e.Path);
         }
         return disk.Select((d, i) => (d, matched[i])).ToList();
+    }
+
+    // ----- local to remote (LocalChangeProcessor) -----
+
+    /// <summary>The provider, with every call registered in <see cref="Echoes"/>.</summary>
+    internal IPlaceholderProvider Placeholders => _ph;
+
+    /// <summary>Runs <paramref name="work"/> under the engine lock (consistent reads of state and disk).</summary>
+    internal T Locked<T>(Func<T> work)
+    {
+        lock (_lock) return work();
+    }
+
+    /// <summary>A new local item at <paramref name="path"/> is being uploaded: no placeholder may take its name.</summary>
+    internal void Claim(string path)
+    {
+        lock (_lock) _claims.TryAdd(path, []);
+    }
+
+    /// <summary>The upload of <paramref name="path"/> gave up or the item went away: skipped remote items get their placeholders.</summary>
+    internal void ReleaseClaim(string path) => Run(batch =>
+    {
+        if (_claims.Remove(path, out var skipped)) ReapplySkipped(skipped, null, batch);
+    });
+
+    /// <summary>
+    /// The new local item at <paramref name="path"/> is now <paramref name="item"/> on the server: converts it to an
+    /// in-sync placeholder (renamed to the server's name if that differs) and stores it with the given stamps (the
+    /// file's state when the upload was queued). A placeholder the engine made for the item meanwhile is removed.
+    /// Returns the final path, or null when the local item is gone.
+    /// </summary>
+    internal string? Adopt(string path, ItemRecord item, long mtime, long size)
+    {
+        string? result = null;
+        Run(batch =>
+        {
+            _claims.Remove(path, out var skipped);
+            Guard(item.Id, batch, () => result = AdoptLocked(path, item, mtime, size, batch));
+            ReapplySkipped(skipped, item.Id, batch);
+        });
+        return result;
+    }
+
+    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, Batch batch)
+    {
+        var local = _fs.GetEntry(path);
+        if (local is null || local.IsFolder != item.IsFolder) return null;
+        if (_state.Get(path) is { ItemId: { } held } && held != item.Id) return null;
+        if (_state.GetByItem(item.Id) is { } other && other.Path != path)
+        {
+            RemoveLocal(other.Path, batch); // dirty: kept as a local-only item
+            if (_state.GetByItem(item.Id) is not null) return null;
+        }
+
+        var parent = RelPath.Parent(path);
+        var name = RelPath.Name(path);
+        if (WindowsNames.ToServer(name) != item.Name)
+        {
+            var wanted = AssignName(parent, item.Name, item.Id, path, batch);
+            if (wanted != name)
+            {
+                var to = RelPath.Combine(parent, wanted);
+                _ph.Move(path, to);
+                if (_state.Get(path) is not null) _state.Rebase(path, to);
+                (path, name) = (to, wanted);
+            }
+        }
+        _ph.ConvertToPlaceholder(path, ToInfo(item, name, ReadOnlySpaces().Contains(item.SpaceId)));
+        _state.Upsert(new StateEntry(path, item.Id, name, item.Name, item.IsFolder, item.IsFolder ? 0 : mtime,
+            item.IsFolder ? 0 : size, item.IsFolder ? null : item.Version, item.IsFolder));
+        _state.Confirm(item.Id);
+        return path;
+    }
+
+    /// <summary>
+    /// A content upload of <paramref name="path"/> finished as <paramref name="item"/>. Stores the new version and
+    /// the stamps; when the file is still in the uploaded state it is (again) an in-sync placeholder (after a save
+    /// pattern it is a regular file). <paramref name="stampsKnown"/> false: the uploaded state is unknown, the file
+    /// stays dirty.
+    /// </summary>
+    internal void CompleteReplace(string path, ItemRecord item, long mtime, long size, bool stampsKnown) => Run(batch =>
+        Guard(item.Id, batch, () =>
+        {
+            var entry = _state.Get(path) is { } e && e.ItemId == item.Id ? e : _state.GetByItem(item.Id);
+            if (entry is null || entry.IsFolder) return;
+            var clean = stampsKnown && _fs.GetEntry(entry.Path) is { } local
+                && local.ModifiedTicksUtc == mtime && local.Size == size;
+            _state.Upsert(entry with
+            {
+                SyncedVersion = item.Version,
+                LocalMtime = stampsKnown ? mtime : -1,
+                LocalSize = stampsKnown ? size : -1,
+            });
+            if (clean)
+                _ph.ConvertToPlaceholder(entry.Path, ToInfo(item, entry.LocalName, ReadOnlySpaces().Contains(item.SpaceId)));
+        }));
+
+    /// <summary>
+    /// The upload of <paramref name="path"/> ran into a conflict: its content is on the server as a conflict copy, so
+    /// the file becomes the server's version (<paramref name="item"/>) again, dehydrated (pinned: reloaded). A file
+    /// changed since the upload was queued keeps its content and stays dirty (it is uploaded on top).
+    /// </summary>
+    internal void ReloadFromServer(string path, ItemRecord item, long mtime, long size, bool stampsKnown) => Run(batch =>
+        Guard(item.Id, batch, () =>
+        {
+            var entry = _state.Get(path) is { } e && e.ItemId == item.Id ? e : _state.GetByItem(item.Id);
+            if (entry is null || entry.IsFolder) return;
+            var local = _fs.GetEntry(entry.Path);
+            if (local is null || !stampsKnown || local.ModifiedTicksUtc != mtime || local.Size != size)
+            {
+                _state.Upsert(entry with { SyncedVersion = item.Version });
+                return;
+            }
+            var info = ToInfo(item, entry.LocalName, ReadOnlySpaces().Contains(item.SpaceId));
+            _ph.ConvertToPlaceholder(entry.Path, info);
+            _ph.Update(entry.Path, info, dehydrate: true);
+            var (m, s) = Stamp(entry.Path, info);
+            _state.Upsert(entry with { LocalMtime = m, LocalSize = s, SyncedVersion = item.Version });
+            if (_runtime.IsPinned(item.Id)) batch.ContentNeeded.Add(entry.Path);
+        }));
+
+    /// <summary>
+    /// Brings back a tracked item that was deleted locally although that is not allowed (a space folder, an item in a
+    /// read-only space, or the server refused): as a placeholder from the mirror (folders: dehydrated, not populated).
+    /// </summary>
+    internal void RestoreDeleted(string path, string itemId) => Run(batch =>
+        Guard(itemId, batch, () =>
+        {
+            _state.RemoveSubtree(path);
+            if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
+            else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
+        }));
+
+    /// <summary>Undoes a local rename/move on disk only: <paramref name="diskPath"/> goes back to <paramref name="originalPath"/>.</summary>
+    internal void RevertMove(string diskPath, string originalPath)
+    {
+        lock (_lock) _ph.Move(diskPath, originalPath);
+    }
+
+    /// <summary>Is a remote item that would be placed at a claimed path? Then it is skipped (remembered for the claim).</summary>
+    private bool SkipClaimed(string parentPath, ItemRecord item)
+    {
+        if (_claims.Count == 0) return false;
+        var key = NameKey.Of(WindowsNames.ToLocal(item.Name));
+        foreach (var (path, skipped) in _claims)
+        {
+            if (RelPath.Parent(path) != parentPath || NameKey.Of(RelPath.Name(path)) != key) continue;
+            skipped.Add(item.Id);
+            return true;
+        }
+        return false;
+    }
+
+    private void ReapplySkipped(List<string>? skipped, string? adoptedId, Batch batch)
+    {
+        if (skipped is null) return;
+        var readOnly = ReadOnlySpaces();
+        foreach (var id in skipped.Distinct(StringComparer.Ordinal))
+            if (id != adoptedId && _runtime.GetItem(id) is { } item)
+                Guard(id, batch, () => ApplyUpsert(null, item, readOnly, batch));
+    }
+
+    private void Run(Action<Batch> work)
+    {
+        var batch = new Batch();
+        try
+        {
+            lock (_lock) work(batch);
+        }
+        finally
+        {
+            Raise(batch);
+        }
     }
 
     // ----- helpers -----

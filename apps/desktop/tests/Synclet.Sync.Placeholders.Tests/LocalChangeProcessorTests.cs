@@ -1,0 +1,607 @@
+using System.Net;
+using Microsoft.Extensions.Time.Testing;
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.State;
+
+namespace Synclet.Sync.Placeholders.Tests;
+
+public sealed class LocalChangeProcessorTests : IDisposable
+{
+    private static readonly DateTimeOffset T0 = new(2026, 11, 1, 12, 0, 0, TimeSpan.Zero);
+    private const string Root = "root";
+    private const string Top = "Meine Dateien";
+    private const string TeamRoot = "r_team";
+    private const string Team = "Team";
+
+    private readonly FakeTimeProvider _time = new(T0);
+    private readonly InMemoryFileSystem _fs = new();
+    private readonly FakePlaceholders _ph;
+    private readonly LocalState _state = LocalState.InMemory();
+    private readonly FakeAccountView _view = new();
+    private readonly FakeAccountActions _actions;
+    private readonly PlaceholderEngine _engine;
+    private readonly LocalChangeProcessor _processor;
+    private readonly List<LocalProblem> _problems = [];
+    private readonly List<string> _failures = [];
+
+    public LocalChangeProcessorTests()
+    {
+        _ph = new FakePlaceholders(_fs);
+        _actions = new FakeAccountActions(_view);
+        _engine = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        _actions.Host = _engine;
+        _engine.ApplyFailed += (id, ex) => _failures.Add($"apply {id}: {ex}");
+        _processor = new LocalChangeProcessor(_fs, _engine, _state, _view, _actions, p => "C:/sync/" + p, _time);
+        _processor.Problem += _problems.Add;
+        _processor.Error += ex => _failures.Add($"processor: {ex}");
+        _view.Spaces.Add(Space(SyncIds.PersonalSpace, Root, Top));
+        _fs.Hydrator = id => System.Text.Encoding.UTF8.GetBytes($"{id} v{_view.Items[id].Version}");
+    }
+
+    public void Dispose()
+    {
+        _processor.Dispose();
+        _state.Dispose();
+        Assert.Empty(_failures);
+    }
+
+    // ----- new items -----
+
+    [Fact]
+    public async Task New_local_file_uploads_and_becomes_placeholder()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+
+        await Settle(1);
+        Assert.Empty(_actions.Calls); // still debouncing
+        await Settle(1);
+
+        Assert.Equal([$"Upload {Top}/neu.txt"], _actions.Calls);
+        var request = _actions.Uploads.Single();
+        Assert.Equal(new UploadRequest($"{Top}/neu.txt", null, Root, "neu.txt", $"C:/sync/{Top}/neu.txt", null), request);
+
+        // The runtime reports the new item to the engine before the completion: no second copy appears.
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        var node = _fs.Find($"{Top}/neu.txt")!;
+        Assert.Equal("u1", node.PlaceholderId);
+        Assert.True(node.InSync);
+        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        var entry = _state.GetByItem("u1")!;
+        Assert.Equal($"{Top}/neu.txt", entry.Path);
+        Assert.Equal(1, entry.SyncedVersion);
+        Assert.Equal(node.Mtime, entry.LocalMtime);
+
+        await Settle(20);
+        Assert.Single(_actions.Calls); // clean: nothing more to upload
+    }
+
+    [Fact]
+    public async Task New_folder_with_content_uploads_tree()
+    {
+        Start();
+        _fs.UserCreateFolder($"{Top}/Projekt");
+        _fs.UserCreateFolder($"{Top}/Projekt/Sub");
+        _fs.UserWrite($"{Top}/Projekt/a.txt", "a");
+        _fs.UserWrite($"{Top}/Projekt/Sub/b.txt", "b");
+        _fs.UserWrite($"{Top}/Projekt/Thumbs.db", "x");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Projekt"));
+
+        await Settle(2);
+
+        Assert.Equal(
+            ["CreateFolder root Projekt", "CreateFolder n1 Sub", $"Upload {Top}/Projekt/a.txt", $"Upload {Top}/Projekt/Sub/b.txt"],
+            _actions.Calls);
+        Assert.Equal("n1", _fs.Find($"{Top}/Projekt")!.PlaceholderId);
+        Assert.Equal("n2", _fs.Find($"{Top}/Projekt/Sub")!.PlaceholderId);
+        Assert.True(_state.GetByItem("n1")!.Populated);
+        Assert.Equal("n1", _actions.Uploads.Single(u => u.Name == "a.txt").ParentId);
+        Assert.Equal("n2", _actions.Uploads.Single(u => u.Name == "b.txt").ParentId);
+        Assert.Equal(6, _fs.All.Count()); // no placeholder next to the new folders
+    }
+
+    // ----- changed files -----
+
+    [Fact]
+    public async Task Local_edit_replaces_with_if_match()
+    {
+        Add(File("f1", Root, "notiz.txt") with { Version = 3, ContentEtag = "v3" });
+        Start();
+        Write($"{Top}/notiz.txt", "neuer Inhalt", LocalChangeKind.Changed);
+
+        await Settle(2);
+
+        Assert.Equal([$"Upload {Top}/notiz.txt f1 v3"], _actions.Calls);
+        _actions.Complete(_actions.Uploads[0], File("f1", Root, "notiz.txt", size: 12) with { Version = 4, ContentEtag = "v4" });
+        await _processor.WhenIdleAsync();
+
+        var entry = _state.GetByItem("f1")!;
+        Assert.Equal(4, entry.SyncedVersion);
+        var node = _fs.Find($"{Top}/notiz.txt")!;
+        Assert.Equal((node.Mtime, node.Size), (entry.LocalMtime, entry.LocalSize));
+        Assert.True(node.InSync);
+        Assert.True(node.Hydrated); // the new version came from here
+    }
+
+    [Fact]
+    public async Task Office_save_pattern_is_one_replace()
+    {
+        Add(File("f1", Root, "Bericht.docx"));
+        Start();
+        var doc = $"{Top}/Bericht.docx";
+        Assert.True(_processor.Policy.CanRename(doc, $"{Top}/~WRL0001.tmp").Allowed); // NOTIFY_RENAME lets Word do it
+
+        // Word: owner file, new content into a temp file, original → ~WRL, temp → original, ~WRL and owner deleted.
+        Write($"{Top}/~$Bericht.docx", "owner");
+        Write($"{Top}/~WRD0000.tmp", "neue Fassung");
+        _processor.Add(new LocalChange(LocalChangeKind.Changed, $"{Top}/~WRD0000.tmp"));
+        Rename(doc, $"{Top}/~WRL0001.tmp");
+        Rename($"{Top}/~WRD0000.tmp", doc);
+        Delete($"{Top}/~WRL0001.tmp");
+        Delete($"{Top}/~$Bericht.docx");
+
+        await Settle(10);
+
+        Assert.Equal([$"Upload {doc} f1 v1"], _actions.Calls);
+        _actions.Complete(_actions.Uploads[0], File("f1", Root, "Bericht.docx", size: 12) with { Version = 2 });
+        await _processor.WhenIdleAsync();
+        var node = _fs.Find(doc)!;
+        Assert.Equal("f1", node.PlaceholderId); // the temp file became the placeholder of the same item
+        Assert.True(node.InSync);
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        await Settle(20);
+        Assert.Single(_actions.Calls);
+    }
+
+    [Fact]
+    public async Task Gtk_style_temp_rename_is_one_replace()
+    {
+        Add(File("f1", Root, "notes.txt"));
+        Start();
+        var file = $"{Top}/notes.txt";
+
+        Write($"{Top}/.goutputstream-ABC123", "neu");
+        Write($"{Top}/notes.txt~", "backup");
+        _fs.UserReplace($"{Top}/.goutputstream-ABC123", file);
+        _processor.Add(new LocalChange(LocalChangeKind.Renamed, file, $"{Top}/.goutputstream-ABC123"));
+
+        await Settle(10);
+
+        Assert.Equal([$"Upload {file} f1 v1"], _actions.Calls);
+        Assert.Equal("f1", _state.Get(file)!.ItemId);
+    }
+
+    // ----- deletes -----
+
+    [Fact]
+    public async Task Delete_waits_5s_and_survives_quick_recreate()
+    {
+        Add(File("f1", Root, "weg.txt"));
+        Add(File("f2", Root, "bleibt.txt"));
+        Start();
+
+        Delete($"{Top}/weg.txt");
+        Delete($"{Top}/bleibt.txt");
+        await Settle(3);
+        Write($"{Top}/bleibt.txt", "wieder da"); // recreated after 3 s (a slow save)
+        await Settle(1.5);
+        Assert.Empty(_actions.Calls); // missing for 4.5 s: not yet
+
+        await Settle(10);
+
+        Assert.Equal(["Delete f1", $"Upload {Top}/bleibt.txt f2 v1"], _actions.Calls.Order());
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.Equal($"{Top}/bleibt.txt", _state.GetByItem("f2")!.Path);
+    }
+
+    [Fact]
+    public async Task Placeholder_never_created_on_disk_is_not_a_delete()
+    {
+        Add(File("f1", Root, "da.txt"));
+        Add(File("f2", Root, "nie.txt"));
+        _engine.RefreshSpaces();
+        var infos = _engine.Populate(Root, TestContext.Current.CancellationToken);
+        _ph.Create(Top, infos.Single(i => i.Id == "f1")); // Windows created only one of them so far
+
+        Write($"{Top}/neu.txt", "x");
+        await _processor.ScanAsync();
+        await Settle(20);
+
+        Assert.Equal([$"Upload {Top}/neu.txt"], _actions.Calls);
+        Assert.NotNull(_state.GetByItem("f2"));
+
+        // Created later and confirmed by Windows: now its disappearance is a delete.
+        _ph.Create(Top, infos.Single(i => i.Id == "f2"));
+        _engine.ConfirmCreated(["f2"]);
+        _fs.UserDelete($"{Top}/nie.txt");
+        await _processor.ScanAsync();
+        await Settle(10);
+        Assert.Contains("Delete f2", _actions.Calls);
+    }
+
+    // ----- renames and moves -----
+
+    [Fact]
+    public async Task Local_rename_patches_name()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _ph.Calls.Clear();
+
+        Rename($"{Top}/a.txt", $"{Top}/b：c.txt"); // full-width colon: ":" on the server
+
+        await Settle(10);
+
+        Assert.Equal(["Move f1 - b:c.txt"], _actions.Calls);
+        var entry = _state.GetByItem("f1")!;
+        Assert.Equal($"{Top}/b：c.txt", entry.Path);
+        Assert.Equal("b：c.txt", entry.LocalName);
+        Assert.Equal("b:c.txt", entry.ServerName);
+        Assert.DoesNotContain(_ph.Calls, c => c.StartsWith("Move", StringComparison.Ordinal)); // the echo moved nothing
+        Assert.Equal("f1", _fs.Find($"{Top}/b：c.txt")!.PlaceholderId);
+    }
+
+    [Fact]
+    public async Task Move_keeps_server_name()
+    {
+        Add(Folder("a", Root, "A"));
+        Add(Folder("b", Root, "B"));
+        Add(File("f1", "a", "x:y.txt"));
+        Start();
+        Open("a");
+        Open("b");
+
+        Rename($"{Top}/A/x：y.txt", $"{Top}/B/x：y.txt");
+
+        await Settle(10);
+
+        Assert.Equal(["Move f1 b -"], _actions.Calls);
+        Assert.Equal("x:y.txt", _view.Items["f1"].Name);
+        Assert.Equal($"{Top}/B/x：y.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public async Task Move_into_new_folder_creates_it_and_moves()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+
+        _fs.UserCreateFolder($"{Top}/Neu");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Neu"));
+        Rename($"{Top}/a.txt", $"{Top}/Neu/a.txt");
+
+        await Settle(10);
+
+        Assert.Equal(["CreateFolder root Neu", "Move f1 n1 -"], _actions.Calls);
+        Assert.Equal($"{Top}/Neu/a.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public async Task Pending_upload_follows_a_renamed_folder()
+    {
+        Add(Folder("d1", Root, "Alt"));
+        Start();
+        Open("d1");
+        Write($"{Top}/Alt/neu.txt", "x");
+        await Settle(2);
+        Assert.Equal([$"Upload {Top}/Alt/neu.txt"], _actions.Calls);
+
+        Rename($"{Top}/Alt", $"{Top}/Neu"); // before the upload ran: the queue drops it (file gone)
+        await Settle(2);
+
+        Assert.Equal([$"Upload {Top}/Alt/neu.txt", "Move d1 - Neu", $"Upload {Top}/Neu/neu.txt"], _actions.Calls);
+        Assert.Equal("d1", _actions.Uploads[1].ParentId);
+    }
+
+    [Fact]
+    public async Task Failed_move_is_retried_and_never_deletes()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var offline = true;
+        _actions.Fail = call => offline && call.StartsWith("Move", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(20);
+        Assert.Equal(["Move f1 - b.txt"], _actions.Calls);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f1")!.Path);
+
+        offline = false;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 5);
+
+        Assert.Equal(["Move f1 - b.txt", "Move f1 - b.txt"], _actions.Calls);
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public async Task Rename_rejected_by_server_is_undone()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _actions.Fail = call => call.StartsWith("Move", StringComparison.Ordinal)
+            ? new SyncApiException(HttpStatusCode.Conflict, SyncErrorCodes.NameConflict, "taken", null, null) : null;
+
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(20);
+
+        Assert.NotNull(_fs.Find($"{Top}/a.txt"));
+        Assert.Null(_fs.Find($"{Top}/b.txt"));
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f1")!.Path);
+        Assert.Equal([new LocalProblem($"{Top}/a.txt", LocalProblemCodes.NameConflict)], _problems);
+        Assert.DoesNotContain(_actions.Calls, c => c.StartsWith("Delete", StringComparison.Ordinal));
+    }
+
+    // ----- forbidden actions -----
+
+    [Fact]
+    public async Task Rename_space_folder_is_denied_and_reverted()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        Assert.Equal(LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder), _processor.Policy.CanRename(Top, "Anders"));
+        Assert.Equal(LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder), _processor.Policy.CanRename(Top, null));
+        Assert.Equal(LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder), _processor.Policy.CanDelete(Top));
+        Assert.True(_processor.Policy.CanRename($"{Top}/a.txt", $"{Top}/b.txt").Allowed);
+        Assert.True(_processor.Policy.CanDelete($"{Top}/a.txt").Allowed);
+
+        // Landed on disk anyway: moved back.
+        Rename(Top, "Anders");
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.NotNull(_fs.Find($"{Top}/a.txt"));
+        Assert.Null(_fs.Find("Anders"));
+        Assert.Equal([new LocalProblem(Top, LocalProblemCodes.SpaceFolder)], _problems);
+    }
+
+    [Fact]
+    public async Task Deleted_space_folder_is_restored()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+
+        Delete(Top);
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Equal(Root, _fs.Find(Top)!.PlaceholderId);
+        Assert.Equal(Root, _state.Get(Top)!.ItemId);
+        Assert.Equal([new LocalProblem(Top, LocalProblemCodes.SpaceFolder)], _problems);
+    }
+
+    [Fact]
+    public async Task File_in_read_only_space_stays_local_and_reports()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, Team, canWrite: false));
+        Add(File("t1", TeamRoot, "plan.txt", space: "team"));
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var policy = _processor.Policy;
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanDelete($"{Team}/plan.txt").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanRename($"{Team}/plan.txt", $"{Team}/p.txt").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanRename($"{Top}/a.txt", $"{Team}/a.txt").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanWrite($"{Team}/neu.txt").Reason);
+
+        Write($"{Team}/neu.txt", "lokal");
+        Write($"{Team}/plan.txt", "geändert", LocalChangeKind.Changed);
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Equal("lokal", _fs.ReadText($"{Team}/neu.txt"));
+        Assert.Equal("geändert", _fs.ReadText($"{Team}/plan.txt"));
+        Assert.Equal(
+            [new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.ReadOnly), new LocalProblem($"{Team}/plan.txt", LocalProblemCodes.ReadOnly)],
+            _problems.OrderBy(p => p.Path, StringComparer.Ordinal));
+
+        // A deleted read-only file comes back.
+        Delete($"{Team}/plan.txt");
+        await Settle(10);
+        Assert.Equal("t1", _fs.Find($"{Team}/plan.txt")!.PlaceholderId);
+        Assert.Empty(_actions.Calls);
+    }
+
+    [Fact]
+    public async Task File_at_account_level_stays_local_and_reports()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        Assert.Equal(LocalProblemCodes.AccountLevel, _processor.Policy.CanRename($"{Top}/a.txt", "a.txt").Reason);
+        Assert.Equal(LocalProblemCodes.AccountLevel, _processor.Policy.CanWrite("x.txt").Reason);
+
+        Write("notiz.txt", "lokal");
+        _fs.UserCreateFolder("Ordner");
+        _fs.UserWrite("Ordner/b.txt", "b");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, "Ordner"));
+        Rename($"{Top}/a.txt", "a.txt"); // moved to the account level anyway: moved back
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.NotNull(_fs.Find("notiz.txt"));
+        Assert.NotNull(_fs.Find($"{Top}/a.txt"));
+        Assert.Equal(
+            [new LocalProblem($"{Top}/a.txt", LocalProblemCodes.AccountLevel), new LocalProblem("Ordner", LocalProblemCodes.AccountLevel),
+             new LocalProblem("notiz.txt", LocalProblemCodes.AccountLevel)],
+            _problems.OrderBy(p => p.Path, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task Ignored_and_temporary_files_are_never_uploaded()
+    {
+        Start();
+        string[] names =
+        [
+            "Thumbs.db", "desktop.ini", "~$Bericht.docx", "~WRL0001.tmp", ".~lock.Liste.ods#", "notes.txt~",
+            ".goutputstream-XY12", "lu12ab.tmp", "._notes.txt",
+        ];
+        foreach (var name in names) Write($"{Top}/{name}", "x");
+        _fs.UserCreateFolder($"{Top}/@eaDir");
+        Write($"{Top}/@eaDir/thumb.jpg", "x");
+
+        await Settle(10);
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Empty(_problems);
+    }
+
+    // ----- conflicts -----
+
+    [Fact]
+    public async Task Conflict_result_reloads_original()
+    {
+        Add(File("f1", Root, "notiz.txt"));
+        Start();
+        Write($"{Top}/notiz.txt", "meine Fassung", LocalChangeKind.Changed);
+        await Settle(2);
+        var request = Assert.Single(_actions.Uploads);
+
+        // Changed elsewhere meanwhile: the local content went to a conflict copy, the item is at v2.
+        var server = File("f1", Root, "notiz.txt", size: 20) with { Version = 2, ModifiedAt = T0.AddHours(1) };
+        var copy = File("c1", Root, "notiz (Konflikt PC 2026-11-01 13-00).txt", size: 13);
+        _actions.Complete(request, server, copy);
+        await _processor.WhenIdleAsync();
+
+        var node = _fs.Find($"{Top}/notiz.txt")!;
+        Assert.False(node.Hydrated);
+        Assert.True(node.InSync);
+        Assert.Equal(20, node.Size);
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.Equal("c1", _fs.Find($"{Top}/notiz (Konflikt PC 2026-11-01 13-00).txt")!.PlaceholderId);
+        await Settle(20);
+        Assert.Single(_actions.Calls);
+    }
+
+    // ----- startup scan -----
+
+    [Fact]
+    public async Task Startup_scan_finds_offline_edits()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(Folder("d2", Root, "Archiv")); // never opened: not enumerated
+        Add(File("f1", "d1", "edit.txt"));
+        Add(File("f2", "d1", "weg.txt"));
+        Add(File("f3", "d1", "gleich.txt"));
+        Start();
+        Open("d1");
+
+        // While the app was not running:
+        _fs.UserWrite($"{Top}/Docs/edit.txt", "offline geändert");
+        _fs.UserDelete($"{Top}/Docs/weg.txt");
+        _fs.UserWrite($"{Top}/Docs/neu.txt", "neu");
+        _fs.UserCreateFolder($"{Top}/Docs/Neuer Ordner");
+
+        await _processor.ScanAsync();
+        Assert.Equal(
+            ["CreateFolder d1 Neuer Ordner", $"Upload {Top}/Docs/edit.txt f1 v1", $"Upload {Top}/Docs/neu.txt"],
+            _actions.Calls.Order(StringComparer.Ordinal));
+
+        await Settle(10);
+        Assert.Contains("Delete f2", _actions.Calls);
+        Assert.Equal(4, _actions.Calls.Count);
+    }
+
+    // ----- echoes -----
+
+    [Fact]
+    public async Task Engine_changes_are_not_taken_for_local_changes()
+    {
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Name = "b.txt" }))]);
+        // Windows reports the engine's move back.
+        _processor.Add(new LocalChange(LocalChangeKind.Renamed, $"{Top}/b.txt", $"{Top}/a.txt"));
+        Assert.Equal(0, _processor.PendingPaths);
+
+        // An expectation absorbs one event only, and only of the expected kind …
+        _processor.Add(new LocalChange(LocalChangeKind.Renamed, $"{Top}/b.txt", $"{Top}/a.txt"));
+        Assert.Equal(2, _processor.PendingPaths);
+        await Settle(3);
+        _engine.OnRemoteChanged([new ItemChange(null, Add(File("f2", Root, "neu.txt")))]);
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/neu.txt"));
+        Assert.Equal(0, _processor.PendingPaths);
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, $"{Top}/b.txt"));
+        Assert.Equal(1, _processor.PendingPaths);
+        await Settle(3);
+
+        // … and lapses.
+        var b = _view.Items["f1"];
+        _engine.OnRemoteChanged([new ItemChange(b, Add(b with { Name = "c.txt" }))]);
+        _time.Advance(LocalEchoes.Ttl + TimeSpan.FromSeconds(1));
+        _processor.Add(new LocalChange(LocalChangeKind.Changed, $"{Top}/c.txt"));
+        Assert.Equal(1, _processor.PendingPaths);
+
+        await Settle(10);
+        Assert.Empty(_actions.Calls);
+    }
+
+    // ----- harness -----
+
+    /// <summary>Applies the spaces and opens every space root (as Explorer would).</summary>
+    private void Start()
+    {
+        _engine.RefreshSpaces();
+        foreach (var v in _view.Spaces) Open(v.Space.RootId);
+    }
+
+    /// <summary>Populates a folder, creates the returned placeholders and confirms them (TRANSFER_PLACEHOLDERS).</summary>
+    private void Open(string folderId)
+    {
+        var infos = _engine.Populate(folderId, TestContext.Current.CancellationToken);
+        var path = _state.GetByItem(folderId)!.Path;
+        foreach (var info in infos) _ph.Create(path, info);
+        _engine.ConfirmCreated(infos.Select(i => i.Id));
+    }
+
+    /// <summary>Advances the clock second by second (timers fire in order) and waits for the rounds.</summary>
+    private async Task Settle(double seconds)
+    {
+        var end = _time.GetUtcNow() + TimeSpan.FromSeconds(seconds);
+        while (_time.GetUtcNow() < end)
+        {
+            var step = end - _time.GetUtcNow();
+            _time.Advance(step < TimeSpan.FromSeconds(0.5) ? step : TimeSpan.FromSeconds(0.5));
+            await _processor.WhenIdleAsync();
+        }
+    }
+
+    private void Write(string path, string text, LocalChangeKind kind = LocalChangeKind.Created)
+    {
+        _fs.UserWrite(path, text);
+        _processor.Add(new LocalChange(kind, path));
+    }
+
+    private void Rename(string from, string to)
+    {
+        _fs.UserRename(from, to);
+        _processor.Add(new LocalChange(LocalChangeKind.Renamed, to, from));
+    }
+
+    private void Delete(string path)
+    {
+        _fs.UserDelete(path);
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, path));
+    }
+
+    private ItemRecord Add(ItemRecord item)
+    {
+        _view.Items[item.Id] = item;
+        return item;
+    }
+
+    private static SpaceView Space(string id, string rootId, string name, bool canWrite = true) =>
+        new(new SyncSpace(id, id == SyncIds.PersonalSpace ? "personal" : "team", name, rootId, canWrite, null), name);
+
+    private static ItemRecord Folder(string id, string parent, string name, string space = SyncIds.PersonalSpace) =>
+        new(id, space, parent, name, true, 0, null, "e1", null, null, T0, T0, new SyncCapabilities(), false);
+
+    private static ItemRecord File(string id, string parent, string name, long size = 5, string space = SyncIds.PersonalSpace) =>
+        new(id, space, parent, name, false, size, 1, "e1", "v1", null, T0, T0, new SyncCapabilities(), false);
+}
