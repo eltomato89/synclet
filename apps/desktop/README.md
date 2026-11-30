@@ -8,10 +8,21 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 
 | Path | Contents |
 | --- | --- |
+| `src/Synclet.Sync.Core` | Platform-neutral sync core (no platform APIs): naming rules, API client (HTTP, tus, event stream), sign-in, accounts, SQLite state, lazy mirror, pins, upload queue and the per-account runtime `SyncAccountRuntime`; the platform plugs in through `ISyncHost` |
 | `src/Synclet.Sync.Linux` | libfuse3 low-level binding (P/Invoke): structures, session, dispatcher, `IFuseFileSystem` |
 | `spike/Synclet.FuseSpike` | Mounts an in-memory tree through that binding; used to prove the approach |
+| `tests/Synclet.Sync.Core.Tests` | Unit tests of the core (in-memory fake server) and the live server tests; run on Linux and Windows |
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
-| `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `smoke.sh`, `distro-smoke.sh` |
+| `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
+
+## Using the core
+
+Platforms build one `SyncAccountRuntime` per account with `SyncAccountRuntime.Create(account, deviceToken, db, host,
+ui, "Linux" | "Windows")`. It uses `SyncHttp.Shared` (no overall `HttpClient.Timeout`, 30 s connect timeout, 120 s
+inactivity limit per request) and keeps the tus resume state in the account's `SyncStateDb`. Building
+`SyncApiClient`/`EventStream` by hand needs `SyncHttp.CreateClient()` and `SyncApiClient.Create(..., db, ...)` for the
+same reasons. In `ISyncHost.OnRemoteChanged`, changes with `ItemChange.Local` are the client's own writes: update
+metadata only, never dehydrate or overwrite the local file.
 
 ## Build and test
 
@@ -26,7 +37,65 @@ SYNCLET_DISTRO=debian13 apps/desktop/scripts/linux.sh dotnet test          # Deb
 On Windows (or any machine with the .NET 10 SDK), `dotnet build` and `dotnet test` in `apps/desktop` work
 directly; tests that need FUSE or the libfuse3 headers are skipped there.
 
+To run the tests on Windows from a Mac or Linux machine, `windows-remote.sh` ships the current working tree
+(tracked and untracked files that are not ignored, so uncommitted work counts) over SSH to
+`C:\src\synclet-build\<worktree folder>` on the build server, runs `dotnet test` there, streams the output and
+exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (default `jens@172.20.90.23`) selects the server:
+
+```bash
+apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+```
+
+CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (with libfuse3) and Windows.
+
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
+
+## Live server tests
+
+`LiveServerTests` in `tests/Synclet.Sync.Core.Tests` run the API client against a real Synclet server (account and
+spaces, create/upload/replace/conflict/rename/delete with awkward names, the event stream, a 40 MiB tus upload).
+They are skipped unless both variables are set:
+
+| Variable | Meaning |
+| --- | --- |
+| `SYNCLET_LIVE_URL` | Server origin without `/api`, e.g. `http://localhost:8080` (from the Linux container: `http://host.docker.internal:8080`) |
+| `SYNCLET_LIVE_TOKEN` | A device token `syd_...` of the account to test with |
+
+Every test works in its own folder `synclet-core-live-<guid>` of the personal space and deletes it, including its
+trash entry, at the end, also when the test fails. Use a throwaway server, not one with data you care about.
+
+A local server from a checkout (Docker; ports and project name are examples):
+
+```bash
+mkdir -p /tmp/synclet-live/{data,meta,teams}
+cat > /tmp/synclet-live/env <<EOF
+SYNCLET_DATA=/tmp/synclet-live/data
+SYNCLET_META=/tmp/synclet-live/meta
+SYNCLET_TEAMS=/tmp/synclet-live/teams
+PUID=$(id -u)
+PGID=$(id -g)
+POSTGRES_PASSWORD=live
+SYNCLET_PORT=18193
+SYNCLET_TLS_PORT=18194
+EOF
+docker compose -p synclet-live -f deploy/compose.yml -f deploy/compose.build.yml \
+  --env-file /tmp/synclet-live/env up -d --build
+
+# first administrator and a device token (or: web app -> Settings -> Devices)
+B=http://localhost:18193/api
+AT=$(curl -s -X POST $B/setup -H 'content-type: application/json' \
+  -d '{"username":"live","displayName":"Live","password":"a-long-password"}' | jq -r .accessToken)
+export SYNCLET_LIVE_TOKEN=$(curl -s -X POST $B/sync/v1/devices -H "authorization: Bearer $AT" \
+  -H 'content-type: application/json' \
+  -d '{"name":"core-live","platform":"linux","appVersion":"0.0.0","installationId":"live-0001"}' | jq -r .token)
+export SYNCLET_LIVE_URL=http://host.docker.internal:18193
+
+apps/desktop/scripts/linux.sh dotnet test --project tests/Synclet.Sync.Core.Tests --filter-class '*LiveServerTests'
+docker compose -p synclet-live down -v       # tear down
+```
+
+`linux.sh` passes both variables into the container. On Windows (or with a local SDK) set them and run the same
+`dotnet test` directly. The conformance suite in `packages/sync-contract` obtains a token the same way (see its README).
 
 ## Try the spike
 
