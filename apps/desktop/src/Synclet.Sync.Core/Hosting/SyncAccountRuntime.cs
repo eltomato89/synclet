@@ -384,6 +384,12 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     public void Unpin(string itemId) => _pins.Unpin(itemId);
 
+    /// <summary>
+    /// "Free up space": no pin is left on the item or below it, and a pinned ancestor keeps everything else
+    /// (<see cref="PinManager.Exclude"/>). Downloads and evicts nothing.
+    /// </summary>
+    public void Exclude(string itemId) => _pins.Exclude(itemId);
+
     public bool IsPinned(string id) => _pins.IsPinned(id);
 
     // ---------------- rounds ----------------
@@ -713,6 +719,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     private void RaiseContentNeeded(IReadOnlyList<string> files)
     {
+        if (files.Count == 0) return;
+        // The list was computed before (listings in between): an Exclude/Unpin meanwhile must not download.
+        files = _pins.WherePinned(files);
         if (files.Count == 0) return;
         try
         {

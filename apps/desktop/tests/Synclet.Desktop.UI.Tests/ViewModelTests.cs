@@ -358,6 +358,41 @@ public class ViewModelTests
     }
 
     [Fact]
+    public async Task Offline_tree_shows_an_excluded_child_unchecked_and_lets_it_be_pinned_again()
+    {
+        var runtime = new FakeRuntime()
+            .AddSpace(SyncIds.PersonalSpace, SyncIds.PersonalSpace, "Meine Dateien", "root")
+            .Add("root", "f1", "Projekte")
+            .Add("f1", "f2", "Alt")
+            .Add("f1", "f3", "Neu");
+        runtime.Pins.Add("f1");
+        runtime.Excluded.Add("f2"); // "Free up space" on Alt in Explorer
+        var offline = new OfflineViewModel(runtime, ImmediateDispatcher.Instance);
+        offline.Reload();
+        var mine = offline.Roots[0];
+        await mine.LoadChildrenAsync();
+        var projects = Assert.Single(mine.Children);
+        await projects.LoadChildrenAsync();
+        var old = projects.Children.Single(c => c.Name == "Alt");
+        var fresh = projects.Children.Single(c => c.Name == "Neu");
+
+        Assert.True(projects.IsPinned);
+        Assert.False(old.IsPinned);
+        Assert.False(old.IsInherited);
+        Assert.True(old.CanToggle);
+        Assert.True(fresh.IsInherited);
+        Assert.False(fresh.CanToggle);
+
+        await old.SetPinnedAsync(true);
+
+        Assert.Empty(runtime.Excluded);
+        Assert.Equal(["f1"], runtime.Pins);
+        Assert.True(old.IsPinned);
+        Assert.True(old.IsInherited);
+        Assert.False(old.CanToggle);
+    }
+
+    [Fact]
     public void Settings_toggle_autostart_and_open_logs()
     {
         var platform = new FakePlatform { AutostartValue = true };

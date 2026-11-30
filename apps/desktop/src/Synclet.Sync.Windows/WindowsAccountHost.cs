@@ -914,6 +914,8 @@ internal sealed class RuntimeAdapter(SyncAccountRuntime runtime) : IAccountView,
     public Task PinAsync(string itemId, CancellationToken ct = default) => runtime.PinAsync(itemId, ct);
 
     public void Unpin(string itemId) => runtime.Unpin(itemId);
+
+    public void Exclude(string itemId) => runtime.Exclude(itemId);
 }
 
 /// <summary>Result of <see cref="WindowsAccountHost.SignOutAsync"/>.</summary>

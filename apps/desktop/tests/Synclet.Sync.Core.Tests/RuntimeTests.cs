@@ -368,6 +368,31 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Exclude_during_pin_work_keeps_the_file_out_of_content_needed()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        await StartAsync();
+        await _runtime.PinAsync(folder.Id, Ct);
+        await PinWorkDoneAsync(folder.Id);
+        var added = _server.AddFile(folder.Id, "neu.txt");
+        var sub = _server.AddFolder(folder.Id, "Unter");
+        var deep = _server.AddFile(sub.Id, "tief.txt");
+        // The pin worker has computed its files (neu.txt among them) and lists the new folder: "Free up space" on
+        // neu.txt arrives right then.
+        _server.BeforeCall = call =>
+        {
+            if (call == $"children {sub.Id}") _runtime.Exclude(added.Id);
+        };
+
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => Needed().Contains(deep.Id));
+
+        _server.BeforeCall = null;
+        Assert.DoesNotContain(added.Id, Needed());
+        Assert.False(_runtime.IsPinned(added.Id));
+    }
+
+    [Fact]
     public async Task Pinned_change_raises_content_needed()
     {
         var folder = _server.AddFolder("root", "Akten");

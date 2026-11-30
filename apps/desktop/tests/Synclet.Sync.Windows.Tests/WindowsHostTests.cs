@@ -835,7 +835,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
     // ------------------------------------------------------------ pins inside pinned folders
 
     [Fact]
-    public async Task Free_up_space_inside_pinned_folder_demotes_the_folder_pin()
+    public async Task Free_up_space_inside_pinned_folder_excludes_the_child()
     {
         RequireWindows();
         var docs = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
@@ -851,17 +851,24 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
         Reader.Run($"attrib -P +U '{pathA}'");
 
-        await Eventually(() => !_host.Runtime.IsPinned(a.Id));
-        await Eventually(() => IsDehydrated(pathA));
-        Assert.True(_host.Runtime.IsPinned(b.Id));
-        Assert.False(_host.Runtime.IsPinned(docs.Id));
-        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs/b.txt"));
-        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED, _host.Placeholders.GetPinState($"{Personal}/Docs"));
+        // Unspecified is the bridge's last step for a.txt: the core decision is made by then.
         await Eventually(() => _host.Placeholders.GetPinState($"{Personal}/Docs/a.txt") == CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
-        // Nothing downloads it again.
-        await Task.Delay(3000, Ct);
         Assert.True(IsDehydrated(pathA));
+        Assert.False(_host.Runtime.IsPinned(a.Id));
+        Assert.True(_host.Runtime.IsPinned(docs.Id));
+        Assert.True(_host.Runtime.IsPinned(b.Id));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs"));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs/b.txt"));
         Assert.False(IsDehydrated(pathB));
+
+        // A file added to the folder later is kept on the device; the freed one is not downloaded with it.
+        var c = _api.Locked(() => _server.AddFile(docs.Id, "c.txt", "ccc"));
+        _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+        var pathC = Local(Personal, "Docs", "c.txt");
+        await Eventually(() => File.Exists(pathC) && !IsDehydrated(pathC));
+        Assert.True(_host.Runtime.IsPinned(c.Id));
+        Assert.True(IsDehydrated(pathA));
+        Assert.False(_host.Runtime.IsPinned(a.Id));
     }
 
     // ------------------------------------------------------------ stopping
