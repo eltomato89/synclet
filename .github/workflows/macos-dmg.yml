@@ -24,6 +24,8 @@ concurrency:
 
 jobs:
   attach:
+    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}

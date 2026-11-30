@@ -6,7 +6,7 @@
     <LangVersion>latest</LangVersion>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.0.1</Version>
+    <Version>0.1.0</Version>
     <Company>Synclet</Company>
   </PropertyGroup>
   <!-- linux.sh sets SYNCLET_ARTIFACTS for foreign-architecture runs so their builds do not share bin/obj. -->
