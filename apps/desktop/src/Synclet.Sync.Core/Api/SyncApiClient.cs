@@ -26,7 +26,8 @@ public sealed class SyncApiClient : ISyncApi
     private readonly Uri _origin;
     private readonly ITusStateStore _tusState;
 
-    /// <param name="http">Shared client without <c>BaseAddress</c>; not disposed here.</param>
+    /// <param name="http">Shared client without <c>BaseAddress</c>; not disposed here. Use <see cref="SyncHttp.CreateClient"/>
+    /// (the default 100 s <see cref="HttpClient.Timeout"/> breaks large transfers).</param>
     /// <param name="origin">Server origin, see <see cref="ServerUrl.Normalize"/>.</param>
     /// <param name="deviceToken">Device token <c>syd_…</c>.</param>
     /// <param name="time">Clock for <c>Retry-After</c> dates; default <see cref="TimeProvider.System"/>.</param>
@@ -41,8 +42,21 @@ public sealed class SyncApiClient : ISyncApi
         BaseUri = new Uri(origin, "/api/sync/v1/");
     }
 
+    /// <summary>
+    /// The client as the platforms should build it: interrupted tus uploads are remembered in <paramref name="db"/>
+    /// (so they resume after a restart instead of starting over). <paramref name="http"/>: see <see cref="SyncHttp.CreateClient"/>.
+    /// </summary>
+    public static SyncApiClient Create(HttpClient http, Uri origin, string deviceToken, State.SyncStateDb db, TimeProvider? time = null)
+    {
+        ArgumentNullException.ThrowIfNull(db);
+        return new SyncApiClient(http, origin, deviceToken, time, db);
+    }
+
     /// <summary><c>&lt;origin&gt;/api/sync/v1/</c>.</summary>
     public Uri BaseUri { get; }
+
+    /// <summary>Where interrupted tus uploads are remembered.</summary>
+    public ITusStateStore TusState => _tusState;
 
     // ---- Account, devices ----
 

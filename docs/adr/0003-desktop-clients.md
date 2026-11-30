@@ -51,8 +51,26 @@ event stream, mirror, pins and upload queue together.
 - **Uploads.** Files up to 32 MiB go as one request, larger ones through tus in 16 MiB blocks. Failures back off
   (`min(2 s * 2^n, 300 s)`, 10 attempts, 2 parallel); `423` is retried. `503 space_unavailable` and `507` do not count as
   attempts: the upload is deferred every 300 s without limit and shown as a problem, so a local edit is never dropped. A
-  `412` keeps the local content as a conflict copy (`<name> (Konflikt <Gerät> <yyyy-MM-dd HH-mm>).<ext>`). Saving a file
-  again during its upload supersedes the queue row; the completion of the old upload is ignored.
+  `412` keeps the local content as a conflict copy (`<name> (Konflikt <Gerät> <yyyy-MM-dd HH-mm>).<ext>`) and asks the
+  platform to reload the server version (`UploadResult.ServerVersionOf`). Saving a file again during its upload supersedes
+  the queue row: the old upload still completes and is applied to the mirror (its row stays until the `completed`
+  callback ran), and the newer row is rebased onto the uploaded version. After a conflict it is not rebased and no reload
+  is asked for (that would overwrite the newer save); the newer row conflicts with the server version on its own and
+  gets its own conflict copy. Before a new file is sent, a name already taken in a listed folder is resolved from the
+  mirror (same content: the existing item; other content: `onConflict: rename` at once), so a large file is not sent
+  twice. Running uploads appear in `SyncStatus.Transfers` like downloads.
+- **Own writes.** Changes the client applies from its own requests (`MirrorSync.ApplyAsync`: created folders, moves,
+  deletes, finished uploads, conflict copies) reach `ISyncHost` with `ItemChange.Local = true`. The platform updates only
+  metadata for them and never dehydrates or overwrites the local file; pins request no content for them. The server
+  version after an upload conflict is the exception (`Local = false`): the platform fetches it.
+- **Structure changes with If-Match.** `MoveAsync` and `DeleteAsync` send the stored etag as `If-Match`. On `412` the
+  server's current item is applied to the mirror (a remote change, so the platform restores the placeholder) and the
+  error is rethrown.
+- **HTTP.** `HttpClient.Timeout` (100 s) would kill 16–32 MiB bodies on a slow uplink. `SyncHttp.CreateClient()` (or
+  `SyncHttp.Shared`) has no overall timeout, a 30 s connect timeout, pooled connections renewed every 5 min and an
+  inactivity limit of 120 s per request (no header, no byte sent or received; progress restarts it). Platforms compose
+  an account with `SyncAccountRuntime.Create` (or `SyncApiClient.Create`), which keeps the tus resume state in the
+  account's `SyncStateDb` so interrupted large uploads resume after a restart.
 - **Pins.** `PinManager` stores pins per item. `PinAsync` lists the pinned subtree once; the runtime calls
   `ExpandPinsAsync` after each drain (it lists newly appeared pinned folders and returns the files that need content, no
   fixpoint) and `CompletePinsAsync` at start to finish interrupted pins. Unpinning evicts nothing and never touches server data.

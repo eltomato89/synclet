@@ -104,6 +104,18 @@ public sealed class RuntimeTests : IAsyncDisposable
         return path;
     }
 
+    /// <summary>
+    /// Barrier for the pin worker: a remote file in the pinned folder, drained; once it is needed, every pin work
+    /// queued before (the start's pin completion, earlier changes) was handled. Returns that file.
+    /// </summary>
+    private async Task<SyncItem> PinWorkDoneAsync(string pinnedFolder)
+    {
+        var barrier = _server.AddFile(pinnedFolder, "barrier-" + Guid.NewGuid().ToString("N") + ".txt");
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => Needed().Contains(barrier.Id));
+        return barrier;
+    }
+
     private static SyncApiException Error(HttpStatusCode status, string? code) => new(status, code, $"{(int)status} {code}", null, null);
 
     // ---------------- tests ----------------
@@ -365,6 +377,140 @@ public sealed class RuntimeTests : IAsyncDisposable
         // Then its space is drained; the drain finds nothing new to report.
         await WaitUntilAsync(() => CallCount("changes personal ") == 1 && _runtime.Status is { State: SyncState.Idle, PendingUploads: 0 });
         Assert.Single(_host.Changes, c => c.New?.Id == result.Item.Id);
+    }
+
+    [Fact]
+    public async Task Own_upload_into_a_pinned_folder_is_local_and_needs_no_content()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        await StartAsync();
+        await _runtime.PinAsync(folder.Id, Ct);
+        await PinWorkDoneAsync(folder.Id);
+        var done = new TaskCompletionSource<UploadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runtime.UploadCompleted += r => done.TrySetResult(r);
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, folder.Id, "neu.txt", LocalFile("neu.txt", "hallo"), null));
+        var result = await done.Task.WaitAsync(Timeout, Ct);
+        Assert.Contains(_host.Changes, c => c is { Old: null, Local: true } && c.New?.Id == result.Item.Id);
+        // A later remote file in the same pin is needed; pin work runs in order, so the upload's was handled before.
+        var remote = await PinWorkDoneAsync(folder.Id);
+
+        Assert.DoesNotContain(result.Item.Id, Needed());
+        Assert.Contains(_host.Changes, c => c is { Local: false } && c.New?.Id == remote.Id);
+    }
+
+    [Fact]
+    public async Task Upload_conflict_reports_the_server_version_as_remote_and_needs_its_content()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        var file = _server.AddFile(folder.Id, "a.txt", "original");
+        await StartAsync();
+        await _runtime.PinAsync(folder.Id, Ct);
+        await PinWorkDoneAsync(folder.Id);
+        _server.Write(file.Id, "vom Server"); // not drained: the mirror still knows v1
+        var done = new TaskCompletionSource<UploadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runtime.UploadCompleted += r => done.TrySetResult(r);
+        lock (_needed) _needed.Clear();
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", file.Id, folder.Id, "a.txt", LocalFile("a.txt", "lokal"), "v1"));
+        var result = await done.Task.WaitAsync(Timeout, Ct);
+        Assert.Equal(file.Id, result.ServerVersionOf);
+        await WaitUntilAsync(() => Needed().Contains(file.Id));
+        var remote = await PinWorkDoneAsync(folder.Id);
+
+        Assert.DoesNotContain(result.ConflictCopy!.Id, Needed());
+        Assert.Contains(_host.Changes, c => c is { Local: false } && c.New is { Version: 2 } && c.New.Id == file.Id);
+        Assert.Contains(_host.Changes, c => c is { Old: null, Local: true } && c.New?.Id == result.ConflictCopy.Id);
+    }
+
+    [Fact]
+    public async Task Move_and_delete_send_the_stored_etag()
+    {
+        var folder = _server.AddFolder("root", "Ordner");
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+
+        await _runtime.MoveAsync(folder.Id, null, "Umbenannt", Ct);
+        await _runtime.DeleteAsync(file.Id, Ct);
+
+        Assert.Equal([$"patch {folder.Id} {folder.Etag}", $"delete {file.Id} v1"], _api.IfMatches);
+    }
+
+    [Fact]
+    public async Task Move_of_an_item_changed_on_the_server_applies_the_server_state_and_throws()
+    {
+        var folder = _server.AddFolder("root", "Ordner");
+        await StartAsync();
+        _server.Rename(folder.Id, "Fremd"); // new etag, not drained
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => _runtime.MoveAsync(folder.Id, null, "Meins", Ct));
+
+        Assert.Equal(HttpStatusCode.PreconditionFailed, e.Status);
+        Assert.Equal("Fremd", _db.GetItem(folder.Id)!.Name);
+        Assert.Equal("Fremd", _server[folder.Id].Name);
+        Assert.Contains(_host.Changes, c => c is { Local: false } && c.Old?.Name == "Ordner" && c.New?.Name == "Fremd");
+    }
+
+    [Fact]
+    public async Task Delete_of_a_file_changed_on_the_server_keeps_it_and_throws()
+    {
+        var file = _server.AddFile("root", "a.txt", "alt");
+        await StartAsync();
+        _server.Write(file.Id, "neu"); // v2, not drained
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => _runtime.DeleteAsync(file.Id, Ct));
+
+        Assert.Equal(HttpStatusCode.PreconditionFailed, e.Status);
+        Assert.True(_server.Exists(file.Id));
+        Assert.Equal("v2", _db.GetItem(file.Id)!.ContentEtag);
+        Assert.Contains(_host.Changes, c => c is { Local: false } && c.New?.ContentEtag == "v2");
+    }
+
+    [Fact]
+    public async Task Upload_reports_transfer_with_progress()
+    {
+        await StartAsync();
+        var reporting = new TaskCompletionSource<IProgress<long>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _api.BeforeUpload = async progress =>
+        {
+            reporting.TrySetResult(progress!);
+            await release.Task;
+        };
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "neu.txt", LocalFile("neu.txt", "hallo welt"), null));
+        try
+        {
+            var progress = await reporting.Task.WaitAsync(Timeout, Ct);
+            await WaitUntilAsync(() => _runtime.Status.Transfers.Count == 1);
+            var t = _runtime.Status.Transfers[0];
+            Assert.Equal(("k1", "neu.txt", TransferDirection.Upload, 0L, (long?)10), (t.ItemId, t.Name, t.Direction, t.BytesDone, t.BytesTotal));
+
+            progress.Report(4); // the first report raises the status
+            await WaitUntilAsync(() => _runtime.Status.Transfers is [{ BytesDone: 4 }]);
+            progress.Report(6); // within ProgressInterval: no raise, but the snapshot holds it
+            Assert.Equal(6, _runtime.Status.Transfers[0].BytesDone);
+            _time.Advance(SyncAccountRuntime.ProgressInterval);
+            progress.Report(7);
+            await WaitUntilAsync(() => _runtime.Status.Transfers is [{ BytesDone: 7 }]);
+        }
+        finally
+        {
+            release.TrySetResult(); // also on failure: a held upload would block the runtime's disposal
+        }
+        await WaitUntilAsync(() => _runtime.Status is { Transfers.Count: 0, PendingUploads: 0 });
+    }
+
+    [Fact]
+    public async Task Create_composes_the_runtime_from_the_account()
+    {
+        var account = new Account("srv1:u1", "0123456789abcdef", new Uri("https://sync.example"), "u1", "anna", "Anna",
+            "Annas PC", Start);
+        using var http = new HttpClient(new StubHttpHandler());
+        await using var runtime = SyncAccountRuntime.Create(account, "syd_token", _db, _host, new CultureInfo("de-DE"), "Linux", http, _time);
+
+        Assert.Same(account, runtime.Account);
+        Assert.Equal(SyncState.Starting, runtime.Status.State);
     }
 
     [Fact]

@@ -7,10 +7,17 @@ namespace Synclet.Sync.Core.Hosting;
 public sealed record SpaceView(SyncSpace Space, string DisplayName);
 
 /// <summary>
-/// One change of the local mirror caused by the server. <see cref="Old"/> null = new item, <see cref="New"/> null =
-/// removed (with its whole subtree: descendants are not reported separately), both set = changed or moved.
+/// One change of the local mirror. <see cref="Old"/> null = new item, <see cref="New"/> null = removed (with its whole
+/// subtree: descendants are not reported separately), both set = changed or moved.
 /// </summary>
-public sealed record ItemChange(ItemRecord? Old, ItemRecord? New);
+/// <param name="Local">
+/// True when the change is this client's own write coming back (<c>MirrorSync.ApplyAsync</c>: a created folder, a
+/// move or rename, a delete, a finished upload or its conflict copy). The platform already holds that state on disk:
+/// it updates its placeholder metadata (id, etag, version) only and must not dehydrate, download or overwrite the
+/// local file. Exception: after an upload conflict the server's version of the target is reported with
+/// <see cref="Local"/> false, because the platform must fetch it (<c>UploadResult.ServerVersionOf</c>).
+/// </param>
+public sealed record ItemChange(ItemRecord? Old, ItemRecord? New, bool Local = false);
 
 /// <summary>
 /// The platform side of the sync core (Cloud Files on Windows, FUSE on Linux). Called after the state database
@@ -23,6 +30,9 @@ public interface ISyncHost
     /// <summary>The space list or a space's name, status or write access changed. Holds every space, in account order.</summary>
     void OnSpacesChanged(IReadOnlyList<SpaceView> spaces);
 
-    /// <summary>Items of listed folders changed on the server.</summary>
+    /// <summary>
+    /// Items of listed folders changed: on the server (drains, listings) or through this client's own writes
+    /// (<see cref="ItemChange.Local"/>; content of local changes must not be replaced, see there).
+    /// </summary>
     void OnRemoteChanged(IReadOnlyList<ItemChange> changes);
 }

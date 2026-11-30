@@ -20,8 +20,18 @@ public sealed record UploadRequest(string Key, string? ItemId, string? ParentId,
 /// identical file already on the server, or, after a conflict, the server's current version of the target).
 /// After a conflict the local content went to <see cref="ConflictCopy"/> in the same folder and
 /// <see cref="ServerVersionOf"/> is the target's id: the platform reloads the server version into the local file.
+/// <see cref="ServerVersionOf"/> stays null after a conflict when the local file was saved again meanwhile (a newer
+/// request of the same key is queued): the platform must not reload then, or it would overwrite that newer save;
+/// the newer request runs against the old base and produces its own conflict copy.
 /// </summary>
 public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem? ConflictCopy, string? ServerVersionOf);
+
+/// <summary>
+/// A running upload attempt: <see cref="BytesSent"/> of <see cref="BytesTotal"/> sent by the current request (a
+/// retry or a second request of the attempt, such as a conflict copy, starts at 0 again). <see cref="Ended"/> is
+/// true once, when the attempt finished in any way.
+/// </summary>
+public sealed record UploadProgress(UploadRequest Request, string Name, long BytesSent, long BytesTotal, bool Ended);
 
 /// <summary>
 /// Persistent upload queue (rows in <see cref="SyncStateDb"/>, so it survives restarts). <see cref="RunAsync"/>
@@ -30,8 +40,8 @@ public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem
 /// <list type="bullet">
 /// <item><c>503 space_unavailable</c> and <c>507</c>: retried every 300 s without limit (no attempt counted),
 /// reported through <see cref="Blocked"/>.</item>
-/// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, 412, 423 and 429 (e.g. 413, 403,
-/// <c>400 invalid_name</c>): given up at once.</item>
+/// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, a 409 without code (a tus offset mismatch
+/// that outlasted its resyncs), 412, 423 and 429 (e.g. 413, 403, <c>400 invalid_name</c>): given up at once.</item>
 /// <item>Everything else (transport, 5xx, 408, 423, 429, a 404/412 left over, unreadable local file): back off
 /// <c>min(2 s · 2^n, 300 s)</c>, given up after <see cref="MaxAttempts"/> attempts.</item>
 /// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
@@ -86,6 +96,12 @@ public sealed class UploadQueue
     /// completed or given up as decided, so a faulty callback neither stops the dispatcher nor repeats the upload.
     /// </summary>
     public event Action<Exception>? CallbackError;
+
+    /// <summary>
+    /// Progress of the running uploads (on any thread; at every chunk the API client reports, not throttled). The
+    /// last event of an attempt has <see cref="UploadProgress.Ended"/> set.
+    /// </summary>
+    public event Action<UploadProgress>? Progress;
 
     /// <summary>Queued uploads, including running ones.</summary>
     public int Pending => _db.PendingUploadCount();
@@ -165,10 +181,11 @@ public sealed class UploadQueue
         Func<UploadRequest, SyncApiException, Task> failed, CancellationToken ct)
     {
         var request = new UploadRequest(row.Key, row.ItemId, row.ParentId, row.Name, row.LocalPath, row.BaseEtag);
+        var tracker = new Tracker(this, request);
         UploadResult result;
         try
         {
-            result = await UploadAsync(row, ct).ConfigureAwait(false);
+            result = await UploadAsync(row, tracker, ct).ConfigureAwait(false);
         }
         catch (Exception) when (ct.IsCancellationRequested)
         {
@@ -209,6 +226,17 @@ public sealed class UploadQueue
             return;
         }
 
+        finally
+        {
+            tracker.End();
+        }
+
+        if (result.ServerVersionOf is not null)
+        {
+            // Saved again during this upload: the newer save is the local file now, a reload would overwrite it.
+            lock (_gate)
+                if (_db.GetUploadByKey(row.Key)?.Id != row.Id) result = result with { ServerVersionOf = null };
+        }
         try
         {
             await completed(result).ConfigureAwait(false);
@@ -230,10 +258,11 @@ public sealed class UploadQueue
     /// <summary>
     /// A row that replaced <paramref name="done"/> while it was running (same key, same base) was enqueued before
     /// the platform knew this result: point it at the uploaded item, or it would conflict with its own predecessor.
+    /// Not after a conflict: the item is then the server's version, which the newer row must conflict with too.
     /// </summary>
     private void Rebase(UploadRow done, UploadResult result)
     {
-        if (result.ServerVersionOf is not null || result.Item.ContentEtag is null) return;
+        if (result.ConflictCopy is not null || result.Item.ContentEtag is null) return;
         var next = _db.GetUploadByKey(done.Key);
         if (next is null || next.Id == done.Id || next.ItemId != done.ItemId || next.BaseEtag != done.BaseEtag) return;
         Store(new UploadRequest(next.Key, result.Item.Id, result.Item.ParentId, result.Item.Name, next.LocalPath,
@@ -275,12 +304,15 @@ public sealed class UploadQueue
     /// <summary>The space is not mounted (503 space_unavailable) or the server storage is full (507): wait, never give up.</summary>
     private static bool IsBlocked(SyncApiException e) => e.IsSpaceUnavailable || e.Status == HttpStatusCode.InsufficientStorage;
 
-    /// <summary>A 4xx that a retry cannot fix (401 is handled before; 404 and 412 have their own paths).</summary>
+    /// <summary>
+    /// A 4xx that a retry cannot fix (401 is handled before; 404 and 412 have their own paths). A 409 without code is
+    /// tus' plain-text offset mismatch: the tus upload is dropped, a retry starts a fresh one.
+    /// </summary>
     private static bool IsPermanent(SyncApiException e) =>
         (int)e.Status is >= 400 and < 500
         && e.Status is not (HttpStatusCode.Unauthorized or HttpStatusCode.NotFound or HttpStatusCode.RequestTimeout
             or HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked or HttpStatusCode.TooManyRequests)
-        && !(e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict);
+        && !(e.Status == HttpStatusCode.Conflict && e.Code is SyncErrorCodes.NameConflict or null);
 
     private static string ErrorText(SyncApiException e) => e.Code ?? e.Message;
 
@@ -334,9 +366,47 @@ public sealed class UploadQueue
         public bool Matches(SyncItem? item) =>
             item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
             && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
+
+        public bool Matches(ItemRecord? item) =>
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
+            && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>Reports the bytes the current request sent.</summary>
+        public IProgress<long>? Progress { get; init; }
     }
 
-    private async Task<UploadResult> UploadAsync(UploadRow row, CancellationToken ct)
+    /// <summary>Raises <see cref="Progress"/> for one attempt: from <see cref="Begin"/> on, ending once with <see cref="End"/>.</summary>
+    private sealed class Tracker(UploadQueue queue, UploadRequest request) : IProgress<long>
+    {
+        private readonly object _lock = new();
+        private long _total = -1;
+        private bool _ended;
+
+        public void Begin(long total)
+        {
+            lock (_lock) _total = total;
+            Report(0);
+        }
+
+        public void Report(long value) => Raise(value, false);
+
+        public void End() => Raise(-1, true);
+
+        private void Raise(long sent, bool end)
+        {
+            long total;
+            lock (_lock)
+            {
+                if (_total < 0 || _ended) return; // never begun (file unreadable) or already ended
+                _ended = end;
+                total = _total;
+            }
+            var name = request.Name ?? Path.GetFileName(request.LocalPath);
+            queue.Raise(() => queue.Progress?.Invoke(new UploadProgress(request, name, end ? total : sent, total, end)));
+        }
+    }
+
+    private async Task<UploadResult> UploadAsync(UploadRow row, Tracker tracker, CancellationToken ct)
     {
         var request = new UploadRequest(row.Key, row.ItemId, row.ParentId, row.Name, row.LocalPath, row.BaseEtag);
         // Shared read: editors (Office) keep the file open for writing or rename it away while we read.
@@ -347,7 +417,8 @@ public sealed class UploadQueue
         });
         var length = file.Length;
         var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file.SafeFileHandle), TimeSpan.Zero);
-        var local = new Local(file, length, await HashAsync(file, length, ct).ConfigureAwait(false), mtime);
+        var local = new Local(file, length, await HashAsync(file, length, ct).ConfigureAwait(false), mtime) { Progress = tracker };
+        tracker.Begin(length);
 
         if (row.ItemId is null)
             return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row.ItemId, ct)
@@ -356,7 +427,7 @@ public sealed class UploadQueue
         SyncItem? server;
         try
         {
-            var item = await _api.ReplaceContentAsync(row.ItemId, row.BaseEtag!, local.Rewound(), length, mtime, null, ct)
+            var item = await _api.ReplaceContentAsync(row.ItemId, row.BaseEtag!, local.Rewound(), length, mtime, local.Progress, ct)
                 .ConfigureAwait(false);
             return new UploadResult(request, item, null, null);
         }
@@ -389,8 +460,10 @@ public sealed class UploadQueue
 
     /// <summary>
     /// <c>onConflict: fail</c> first: a sibling with the same content is the result (an earlier attempt whose
-    /// answer got lost, or the same file from elsewhere); otherwise <c>rename</c>. A missing parent falls back to
-    /// the root of its space.
+    /// answer got lost, or the same file from elsewhere); otherwise <c>rename</c>. When the parent is listed, the
+    /// mirror's sibling of that name is checked first, so the content is not sent twice (tus sends the whole file
+    /// before the server reports the clash): the same content → the server's item (fetched, re-checked), other
+    /// content → <c>rename</c> at once. A missing parent falls back to the root of its space.
     /// </summary>
     private async Task<SyncItem> UploadNewAsync(Local local, string parentId, string name, string? itemId, CancellationToken ct)
     {
@@ -398,17 +471,28 @@ public sealed class UploadQueue
         {
             try
             {
-                try
+                var clash = false;
+                if (_db.GetItem(parentId) is { Listed: true } && _db.Lookup(parentId, name) is { } sibling)
                 {
-                    return await _api.UploadNewAsync(parentId, name, local.Rewound(), local.Length, local.ModifiedAt,
-                        OnConflict.Fail, null, ct).ConfigureAwait(false);
+                    var current = sibling.IsFolder || !local.Matches(sibling) ? null : await GetOrNullAsync(sibling.Id, ct).ConfigureAwait(false);
+                    if (local.Matches(current) && current!.ParentId == parentId) return current;
+                    // Taken by other content (a stale mirror at worst costs a "(2)" name); gone on the server: try as usual.
+                    clash = sibling.IsFolder || !local.Matches(sibling) || current?.ParentId == parentId;
                 }
-                catch (SyncApiException e) when (e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict)
+                if (!clash)
                 {
-                    if (local.Matches(e.Item)) return e.Item!;
+                    try
+                    {
+                        return await _api.UploadNewAsync(parentId, name, local.Rewound(), local.Length, local.ModifiedAt,
+                            OnConflict.Fail, local.Progress, ct).ConfigureAwait(false);
+                    }
+                    catch (SyncApiException e) when (e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict)
+                    {
+                        if (local.Matches(e.Item)) return e.Item!;
+                    }
                 }
                 return await _api.UploadNewAsync(parentId, name, local.Rewound(), local.Length, local.ModifiedAt,
-                    OnConflict.Rename, null, ct).ConfigureAwait(false);
+                    OnConflict.Rename, local.Progress, ct).ConfigureAwait(false);
             }
             catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound
                                              && RootOf(itemId, parentId) is { } root && root != parentId)

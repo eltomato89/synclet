@@ -16,12 +16,18 @@ public sealed record RecordedRequest(HttpMethod Method, Uri Uri, HttpRequestHead
     public string BodyText => Encoding.UTF8.GetString(Body);
 }
 
-/// <summary>Records every request and answers with prepared responses, in order.</summary>
+/// <summary>Records every request and answers with prepared responses, in order. Thread-safe.</summary>
 public sealed class StubHttpHandler : HttpMessageHandler
 {
+    private readonly object _lock = new();
     private readonly Queue<Func<HttpRequestMessage, HttpResponseMessage>> _responses = new();
+    private readonly List<RecordedRequest> _requests = [];
 
-    public List<RecordedRequest> Requests { get; } = [];
+    /// <summary>A snapshot of the requests so far, in arrival order.</summary>
+    public IReadOnlyList<RecordedRequest> Requests
+    {
+        get { lock (_lock) return _requests.ToArray(); }
+    }
 
     private readonly SemaphoreSlim _arrived = new(0);
     private int _count;
@@ -36,11 +42,14 @@ public sealed class StubHttpHandler : HttpMessageHandler
         }
     }
 
-    public RecordedRequest Last => Requests[^1];
+    public RecordedRequest Last
+    {
+        get { lock (_lock) return _requests[^1]; }
+    }
 
     public StubHttpHandler Respond(Func<HttpRequestMessage, HttpResponseMessage> response)
     {
-        _responses.Enqueue(response);
+        lock (_lock) _responses.Enqueue(response);
         return this;
     }
 
@@ -66,11 +75,16 @@ public sealed class StubHttpHandler : HttpMessageHandler
     {
         ct.ThrowIfCancellationRequested();
         var body = request.Content == null ? [] : await request.Content.ReadAsByteArrayAsync(ct);
-        Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, request.Headers, request.Content?.Headers, body));
+        Func<HttpRequestMessage, HttpResponseMessage>? next;
+        lock (_lock)
+        {
+            _requests.Add(new RecordedRequest(request.Method, request.RequestUri!, request.Headers, request.Content?.Headers, body));
+            _responses.TryDequeue(out next);
+        }
         Interlocked.Increment(ref _count);
         _arrived.Release();
-        if (_responses.Count == 0) throw new InvalidOperationException($"No response prepared for {request.Method} {request.RequestUri}");
-        var response = _responses.Dequeue()(request);
+        if (next is null) throw new InvalidOperationException($"No response prepared for {request.Method} {request.RequestUri}");
+        var response = next(request);
         response.RequestMessage = request;
         return response;
     }

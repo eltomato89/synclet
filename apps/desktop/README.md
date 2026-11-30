@@ -15,6 +15,15 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
+## Using the core
+
+Platforms build one `SyncAccountRuntime` per account with `SyncAccountRuntime.Create(account, deviceToken, db, host,
+ui, "Linux" | "Windows")`. It uses `SyncHttp.Shared` (no overall `HttpClient.Timeout`, 30 s connect timeout, 120 s
+inactivity limit per request) and keeps the tus resume state in the account's `SyncStateDb`. Building
+`SyncApiClient`/`EventStream` by hand needs `SyncHttp.CreateClient()` and `SyncApiClient.Create(..., db, ...)` for the
+same reasons. In `ISyncHost.OnRemoteChanged`, changes with `ItemChange.Local` are the client's own writes: update
+metadata only, never dehydrate or overwrite the local file.
+
 ## Build and test
 
 You need Docker; no local .NET is required. Everything runs in `mcr.microsoft.com/dotnet/sdk:10.0` with FUSE:

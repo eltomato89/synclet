@@ -27,7 +27,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 {
     public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan AccountInterval = TimeSpan.FromMinutes(15);
-    /// <summary>Download progress changes the status at most this often.</summary>
+    /// <summary>Download and upload progress changes the status at most this often (per transfer).</summary>
     public static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly ISyncApi _api;
@@ -88,7 +88,26 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         _uploads.Changed += OnUploadsChanged;
         _uploads.Blocked += (request, e) => AddProblem(UploadKey(request), request.LocalPath, CodeOf(e), e.Message);
         _uploads.CallbackError += e => AddProblem(null, "upload_callback", e.Message);
+        _uploads.Progress += OnUploadProgress;
         _dispatcher = Task.Run(DispatchStatusAsync, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Composes a runtime the way the platforms should: <see cref="SyncApiClient"/> and <see cref="EventStream"/> on
+    /// <paramref name="http"/> (default: <see cref="SyncHttp.Shared"/>, with the timeouts large transfers need), the
+    /// tus resume state in <paramref name="db"/> (survives restarts), conflict copies named after
+    /// <see cref="Account.DeviceName"/>.
+    /// </summary>
+    /// <param name="fallbackDevice">Device name for conflict copies when the account's is empty: <c>"Linux"</c> or <c>"Windows"</c>.</param>
+    public static SyncAccountRuntime Create(Account account, string deviceToken, SyncStateDb db, ISyncHost host,
+        CultureInfo ui, string fallbackDevice, HttpClient? http = null, TimeProvider? time = null)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        http ??= SyncHttp.Shared;
+        time ??= TimeProvider.System;
+        var api = SyncApiClient.Create(http, account.Origin, deviceToken, db, time);
+        var events = new EventStream(http, account.Origin, deviceToken, time);
+        return new SyncAccountRuntime(account, api, events, db, host, time, ui, account.DeviceName, fallbackDevice);
     }
 
     public Account Account { get; }
@@ -289,26 +308,48 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     }
 
     /// <summary>
-    /// <c>PATCH /items/:id</c>: rename and/or move (null = unchanged), also to another space. The mirror holds the
-    /// answer on return; an item moved below a folder that is not listed leaves the mirror (the returned record is
-    /// then built from the server's answer).
+    /// <c>PATCH /items/:id</c> with the stored etag as <c>If-Match</c>: rename and/or move (null = unchanged), also
+    /// to another space. The mirror holds the answer on return; an item moved below a folder that is not listed
+    /// leaves the mirror (the returned record is then built from the server's answer). <c>412</c> (changed on the
+    /// server meanwhile): the server's state is applied to the mirror (reported to the host as a remote change, so
+    /// the platform restores the item), then the <see cref="SyncApiException"/> is rethrown.
     /// </summary>
     public async Task<ItemRecord> MoveAsync(string id, string? newParentId, string? newName, CancellationToken ct = default)
     {
-        var item = await GuardAsync(() => _api.PatchItemAsync(id, newName, newParentId, null, ct)).ConfigureAwait(false);
+        var etag = _db.GetItem(id)?.Etag;
+        var item = await PreconditionAsync(() => _api.PatchItemAsync(id, newName, newParentId, etag, ct)).ConfigureAwait(false);
         await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, item, null)], CancellationToken.None).ConfigureAwait(false);
         return Record(item);
     }
 
-    /// <summary><c>DELETE /items/:id</c> (to the trash); the item and its subtree leave the mirror on return.</summary>
+    /// <summary>
+    /// <c>DELETE /items/:id</c> (to the trash) with the stored etag as <c>If-Match</c>; the item and its subtree
+    /// leave the mirror on return. <c>412</c> is handled like in <see cref="MoveAsync"/>.
+    /// </summary>
     public async Task DeleteAsync(string id, CancellationToken ct = default)
     {
-        await GuardAsync(async () =>
+        var etag = _db.GetItem(id)?.Etag;
+        await PreconditionAsync(async () =>
         {
-            await _api.DeleteItemAsync(id, null, ct).ConfigureAwait(false);
+            await _api.DeleteItemAsync(id, etag, ct).ConfigureAwait(false);
             return true;
         }).ConfigureAwait(false);
         await _mirror.ApplyAsync([new SyncChange(SyncIds.Delete, null, id)], CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary><see cref="GuardAsync{T}"/>; a <c>412</c> first applies the server's current item (remote change).</summary>
+    private async Task<T> PreconditionAsync<T>(Func<Task<T>> call)
+    {
+        try
+        {
+            return await GuardAsync(call).ConfigureAwait(false);
+        }
+        catch (SyncApiException e) when (e.Status == System.Net.HttpStatusCode.PreconditionFailed && e.Item is { } current)
+        {
+            await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, current, null)], false, CancellationToken.None)
+                .ConfigureAwait(false);
+            throw;
+        }
     }
 
     /// <summary>The stored record of a server item, or one built from it when the mirror does not keep it.</summary>
@@ -526,9 +567,12 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     private async Task OnUploadCompletedAsync(UploadResult result)
     {
-        var upserts = new List<SyncChange> { new(SyncIds.Upsert, result.Item, null) };
-        if (result.ConflictCopy is { } copy) upserts.Add(new SyncChange(SyncIds.Upsert, copy, null));
-        await _mirror.ApplyAsync(upserts).ConfigureAwait(false);
+        // Local changes (the platform holds that content), except the server version after a conflict, which the
+        // platform must fetch.
+        await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, result.Item, null)], result.ServerVersionOf is null)
+            .ConfigureAwait(false);
+        if (result.ConflictCopy is { } copy)
+            await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, copy, null)]).ConfigureAwait(false);
         RemoveProblem(UploadKey(result.Request));
         try
         {
@@ -559,6 +603,41 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     }
 
     private static string UploadKey(UploadRequest request) => "upload:" + request.Key;
+
+    // Running uploads in _transfers by upload key (one attempt per key at a time), with the last status raise.
+    private readonly Dictionary<string, (long Serial, long? LastRaise)> _uploadTransfers = new(StringComparer.Ordinal);
+
+    /// <summary>Upload progress into <see cref="SyncStatus.Transfers"/>, throttled like downloads.</summary>
+    private void OnUploadProgress(UploadProgress p)
+    {
+        var key = p.Request.Key;
+        bool raise;
+        lock (_statusLock)
+        {
+            if (p.Ended)
+            {
+                if (!_uploadTransfers.Remove(key, out var ended)) return;
+                _transfers.Remove(ended.Serial);
+                raise = true;
+            }
+            else if (!_uploadTransfers.TryGetValue(key, out var running))
+            {
+                var serial = ++_transferSerial;
+                _uploadTransfers[key] = (serial, null);
+                // A new file has no id yet: the upload key stands in.
+                _transfers[serial] = new TransferInfo(p.Request.ItemId ?? key, p.Name, TransferDirection.Upload, p.BytesSent, p.BytesTotal);
+                raise = true;
+            }
+            else
+            {
+                if (_transfers.TryGetValue(running.Serial, out var t)) _transfers[running.Serial] = t with { BytesDone = p.BytesSent };
+                var now = _time.GetTimestamp();
+                raise = running.LastRaise is not { } last || _time.GetElapsedTime(last, now) >= ProgressInterval;
+                if (raise) _uploadTransfers[key] = (running.Serial, now);
+            }
+        }
+        if (raise) RaiseStatus();
+    }
 
     // ---------------- pins ----------------
 

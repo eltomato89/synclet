@@ -700,6 +700,22 @@ public sealed class MirrorSyncTests : IDisposable
     }
 
     [Fact]
+    public async Task Apply_reports_local_changes_and_drains_remote_ones()
+    {
+        await StartAsync();
+        var mine = await _server.CreateFolderAsync("root", "Meins", OnConflict.Fail, Ct);
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, mine, null)], Ct);
+        var server = _server.AddFile("root", "server.txt");
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, server, null)], local: false, Ct);
+        var theirs = _server.AddFolder("root", "Fremd");
+        await DrainAsync();
+
+        Assert.True(Assert.Single(_host.Changes, c => c.New?.Id == mine.Id).Local);
+        Assert.False(Assert.Single(_host.Changes, c => c.New?.Id == server.Id).Local);
+        Assert.False(Assert.Single(_host.Changes, c => c.New?.Id == theirs.Id).Local);
+    }
+
+    [Fact]
     public async Task Stale_drain_does_not_resurrect_a_local_delete()
     {
         var file = _server.AddFile("root", "a.txt");

@@ -429,6 +429,7 @@ public sealed class UploadQueueTests : IAsyncDisposable
     [InlineData(HttpStatusCode.NotFound, SyncErrorCodes.NotFound)]
     [InlineData(HttpStatusCode.Locked, null)]
     [InlineData(HttpStatusCode.TooManyRequests, SyncErrorCodes.RateLimited)]
+    [InlineData(HttpStatusCode.Conflict, null)] // tus offset mismatch (plain text) after its resyncs
     public async Task Retryable_client_errors_back_off(HttpStatusCode status, string? code)
     {
         var fails = 1;
@@ -650,6 +651,120 @@ public sealed class UploadQueueTests : IAsyncDisposable
         Assert.Equal("v2", second.Item.ContentEtag);
         Assert.Equal("zweite Fassung", _server.ContentText(first.Item.Id));
         Assert.Equal(["upload root/Bericht.docx fail", $"put {first.Item.Id} If-Match v1"], _server.Calls);
+    }
+
+
+    [Fact]
+    public async Task Superseded_conflict_does_not_ask_for_a_reload_and_the_newer_save_gets_its_own_copy()
+    {
+        var item = _server.AddFile("root", "Bericht.docx", "original");
+        _server.Write(item.Id, "vom Server");
+        var path = LocalFile("Bericht.docx", "erste Fassung");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async c =>
+        {
+            if (c != $"put {item.Id} If-Match v1" || entered.Task.IsCompleted) return;
+            entered.TrySetResult();
+            await release.Task;
+        };
+        Queue.Enqueue(Replace("k1", item, path, baseEtag: "v1"));
+
+        Run();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        // Saved again while the first upload runs into the conflict; the platform still knows only v1.
+        File.WriteAllText(path, "zweite Fassung");
+        Queue.Enqueue(Replace("k1", item, path, baseEtag: "v1"));
+        release.SetResult();
+        var first = await NextResultAsync();
+        var second = await NextResultAsync();
+
+        // A reload of the server version would overwrite the second save: not asked for.
+        Assert.NotNull(first.ConflictCopy);
+        Assert.Equal("erste Fassung", _server.ContentText(first.ConflictCopy.Id));
+        Assert.Null(first.ServerVersionOf);
+        // The second save conflicts with the server version itself (not rebased onto it) and keeps its content.
+        Assert.NotNull(second.ConflictCopy);
+        Assert.NotEqual(first.ConflictCopy.Id, second.ConflictCopy.Id);
+        Assert.Equal("zweite Fassung", _server.ContentText(second.ConflictCopy.Id));
+        Assert.Equal(item.Id, second.ServerVersionOf);
+        Assert.Equal("vom Server", _server.ContentText(item.Id));
+        Assert.Equal(2, Uploads($"put {item.Id} If-Match v1"));
+        await WaitEmptyAsync();
+    }
+
+    /// <summary>Stores the personal root as listed in the mirror, with <paramref name="children"/>.</summary>
+    private async Task ListRootAsync(params SyncItem[] children)
+    {
+        _db.ReplaceSpaces((await _server.GetAccountAsync(Ct)).Spaces);
+        _db.UpsertItems([_server["root"], .. children]);
+        _db.MarkListed("root", true);
+        _server.Calls.Clear();
+    }
+
+    [Fact]
+    public async Task Name_taken_in_the_mirror_by_other_content_renames_without_sending_twice()
+    {
+        var existing = _server.AddFile("root", "Bericht.docx", "fremd");
+        await ListRootAsync(existing);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht (2).docx", result.Item.Name);
+        Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+        Assert.Equal(["upload root/Bericht.docx rename"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Name_taken_in_the_mirror_by_the_same_content_reuses_the_server_item()
+    {
+        var existing = _server.AddFile("root", "Bericht.docx", "lokal");
+        await ListRootAsync(existing);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(existing.Id, result.Item.Id);
+        Assert.Equal([$"item {existing.Id}"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Same_content_in_a_stale_mirror_but_changed_on_the_server_renames()
+    {
+        var existing = _server.AddFile("root", "Bericht.docx", "lokal");
+        await ListRootAsync(existing);
+        _server.Write(existing.Id, "inzwischen anders");
+        _server.Calls.Clear();
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal("Bericht (2).docx", result.Item.Name);
+        Assert.Equal([$"item {existing.Id}", "upload root/Bericht.docx rename"], _server.Calls);
+    }
+
+    [Fact]
+    public async Task Progress_is_reported_and_ends_once()
+    {
+        var events = new List<UploadProgress>();
+        Queue.Progress += p =>
+        {
+            lock (events) events.Add(p);
+        };
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        await NextResultAsync();
+        await WaitEmptyAsync();
+
+        UploadProgress[] seen;
+        lock (events) seen = events.ToArray();
+        Assert.Equal([(0L, false), (5L, false), (5L, true)], seen.Select(p => (p.BytesSent, p.Ended)));
+        Assert.All(seen, p => Assert.Equal(("k1", "Bericht.docx", 5L), (p.Request.Key, p.Name, p.BytesTotal)));
     }
 
     [Fact]
