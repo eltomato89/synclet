@@ -117,10 +117,10 @@ public sealed class PlaceholderEngine : ISyncHost
 
     /// <summary>
     /// Synchronous <see cref="PopulateAsync"/> for a FETCH_PLACEHOLDERS callback thread. Blocks while the folder is
-    /// listed, but never while holding the engine lock. Must not be called from an engine or provider callback.
+    /// listed, but never while holding the engine lock. <paramref name="ct"/> carries the callback's cancel/timeout.
     /// </summary>
-    public IReadOnlyList<PlaceholderInfo> Populate(string folderId) =>
-        PopulateAsync(folderId).GetAwaiter().GetResult();
+    public IReadOnlyList<PlaceholderInfo> Populate(string folderId, CancellationToken ct = default) =>
+        PopulateAsync(folderId, ct).GetAwaiter().GetResult();
 
     /// <summary>Local-only paths (kept after a remote delete) that must be uploaded as new items, ordered by path.</summary>
     public IReadOnlyList<string> UnsyncedLocalPaths() => _state.UnsyncedPaths();
@@ -311,13 +311,9 @@ public sealed class PlaceholderEngine : ISyncHost
         }
 
         var empty = true;
-        // Disk names may differ in case from the stored ones: address children by their stored path when known.
-        foreach (var child in _fs.GetChildren(path))
-        {
-            var name = RelPath.Name(child.Path);
-            var known = _state.FindChild(path, name);
-            empty &= RemoveLocal(RelPath.Combine(path, known?.LocalName ?? name), batch);
-        }
+        // Known children are addressed by their stored path (the disk name may differ in case).
+        foreach (var (disk, stored) in MatchChildren(path))
+            empty &= RemoveLocal(stored?.Path ?? RelPath.Combine(path, RelPath.Name(disk.Path)), batch);
         // Entries whose local item is gone were not visited above.
         foreach (var e in _state.Children(path))
             if (_fs.GetEntry(e.Path) is null) _state.RemoveSubtree(e.Path);
@@ -377,15 +373,36 @@ public sealed class PlaceholderEngine : ISyncHost
             if (_state.Get(sibling.Path) is not null) return false;
         }
         // The folder being populated is not enumerated (on Windows that would ask for its placeholders again).
-        // Disk siblings count only when no stored entry has their name key (stored ones were checked above; their
-        // disk name may differ in case).
+        // Only untracked disk siblings count here; stored ones were checked above.
         if (parentPath == batch.Populating) return true;
-        var stored = _state.Children(parentPath).Select(e => NameKey.Of(e.LocalName)).ToHashSet(StringComparer.Ordinal);
-        return !_fs.GetChildren(parentPath).Any(f =>
+        return !MatchChildren(parentPath).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key);
+    }
+
+    /// <summary>
+    /// Pairs the disk children of a folder with their stored entries: by exact name first, then (for the rest) by
+    /// name key, since the disk name may differ in case. NTFS does not normalize, so an NFC and an NFD name are two
+    /// files; each stored entry is matched to at most one disk child. Unmatched disk children are untracked.
+    /// </summary>
+    private List<(FileEntry Disk, StateEntry? Stored)> MatchChildren(string folderPath)
+    {
+        var disk = _fs.GetChildren(folderPath);
+        var stored = _state.Children(folderPath);
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        var matched = new StateEntry?[disk.Count];
+        for (var i = 0; i < disk.Count; i++)
         {
-            var k = NameKey.Of(RelPath.Name(f.Path));
-            return k == key && !stored.Contains(k);
-        });
+            var name = RelPath.Name(disk[i].Path);
+            matched[i] = stored.FirstOrDefault(e => e.LocalName == name);
+            if (matched[i] is { } e) used.Add(e.Path);
+        }
+        for (var i = 0; i < disk.Count; i++)
+        {
+            if (matched[i] is not null) continue;
+            var key = NameKey.Of(RelPath.Name(disk[i].Path));
+            matched[i] = stored.FirstOrDefault(e => !used.Contains(e.Path) && NameKey.Of(e.LocalName) == key);
+            if (matched[i] is { } e) used.Add(e.Path);
+        }
+        return disk.Select((d, i) => (d, matched[i])).ToList();
     }
 
     // ----- helpers -----

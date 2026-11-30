@@ -299,7 +299,7 @@ public sealed class PlaceholderEngineTests : IDisposable
         Start();
 
         Assert.True(_fs.Find("Team")!.ReadOnly);
-        var infos = _engine.Populate("tr");
+        var infos = _engine.Populate("tr", TestContext.Current.CancellationToken);
         Assert.Empty(infos); // already populated by Start
         Open("tr");
         Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
@@ -323,7 +323,7 @@ public sealed class PlaceholderEngineTests : IDisposable
         Add(Folder("d2", "d1", "Sub"));
         Start();
 
-        var infos = _engine.Populate("d1");
+        var infos = _engine.Populate("d1", TestContext.Current.CancellationToken);
 
         Assert.Equal(["d2", "f1"], infos.Select(i => i.Id).Order(StringComparer.Ordinal));
         var file = infos.Single(i => i.Id == "f1");
@@ -334,7 +334,7 @@ public sealed class PlaceholderEngineTests : IDisposable
         var entry = _state.GetByItem("f1")!;
         Assert.Equal(new StateEntry($"{Top}/Docs/x｜y.txt", "f1", "x｜y.txt", "x|y.txt", false, T0.UtcTicks, 7, 1, false), entry);
         Assert.Contains("d1", _view.Listed);
-        Assert.Throws<InvalidOperationException>(() => _engine.Populate("unknown"));
+        Assert.Throws<InvalidOperationException>(() => _engine.Populate("unknown", TestContext.Current.CancellationToken));
     }
 
     [Fact]
@@ -401,6 +401,35 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Remote_delete_keeps_untracked_nfd_sibling_of_tracked_nfc_file()
+    {
+        const string nfc = "\u00e9.txt", nfd = "e\u0301.txt";
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", nfc));
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/Docs/{nfd}", "nie hochgeladen");
+
+        _engine.OnRemoteChanged([new ItemChange(folder, null)]);
+
+        Assert.Null(_fs.Find($"{Top}/Docs/{nfc}"));
+        Assert.Equal("nie hochgeladen", _fs.ReadText($"{Top}/Docs/{nfd}"));
+        Assert.Null(_fs.Find($"{Top}/Docs")!.PlaceholderId);
+        Assert.Equal([$"{Top}/Docs", $"{Top}/Docs/{nfd}"], _engine.UnsyncedLocalPaths());
+    }
+
+    [Fact]
+    public void Untracked_nfd_sibling_forces_a_suffix_for_a_new_nfc_name()
+    {
+        Start();
+        _fs.UserWrite($"{Top}/e\u0301.txt", "lokal");
+
+        _engine.OnRemoteChanged([new ItemChange(null, Add(File("id-abcdef", Root, "\u00e9.txt")))]);
+
+        Assert.Equal($"{Top}/\u00e9 (abcdef).txt", _state.GetByItem("id-abcdef")!.Path);
+    }
+
+    [Fact]
     public void Case_only_rename_ignores_disk_case_of_the_item_itself()
     {
         var file = Add(File("f1", Root, "a.txt"));
@@ -459,7 +488,7 @@ public sealed class PlaceholderEngineTests : IDisposable
         var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Create Meine Dateien/bad.txt"), _state, _view, new FixedTime(T0));
         engine.ApplyFailed += (id, _) => failures.Add(id);
         engine.RefreshSpaces();
-        foreach (var info in engine.Populate(Root)) _ph.Create(Top, info);
+        foreach (var info in engine.Populate(Root, TestContext.Current.CancellationToken)) _ph.Create(Top, info);
 
         engine.OnRemoteChanged([
             new ItemChange(null, Add(File("bad", Root, "bad.txt"))),
@@ -482,7 +511,7 @@ public sealed class PlaceholderEngineTests : IDisposable
     /// <summary>Populates a folder and creates the returned placeholders (Windows' TRANSFER_PLACEHOLDERS).</summary>
     private void Open(string folderId)
     {
-        var infos = _engine.Populate(folderId);
+        var infos = _engine.Populate(folderId, TestContext.Current.CancellationToken);
         var path = _state.GetByItem(folderId)!.Path;
         foreach (var info in infos) _ph.Create(path, info);
     }

@@ -18,9 +18,8 @@ public sealed record PlaceholderInfo(
 /// <see cref="RelPath"/> paths. The engine's own operations must not be reported back as local changes.
 /// </summary>
 /// <remarks>
-/// Contract: every call is made while the engine holds its lock. The provider, and the Cloud Files callbacks its
-/// operations cause (NOTIFY_RENAME/DELETE echoes, FETCH_PLACEHOLDERS), must never call back into the engine
-/// synchronously; they may queue work for later.
+/// Contract: every call is made while the engine holds its lock. A FETCH_PLACEHOLDERS caused by an engine operation
+/// must not call into the engine synchronously (it would wait for that lock); it may queue the work for later.
 /// </remarks>
 public interface IPlaceholderProvider
 {
