@@ -48,6 +48,12 @@ public sealed class MirrorSync
         _host = host;
     }
 
+    /// <summary>
+    /// An <see cref="ISyncHost"/> callback threw (raised on the delivering thread). The notification counts as
+    /// delivered; the mirror state is committed either way.
+    /// </summary>
+    public event Action<Exception>? HostCallbackFailed;
+
     // ----- listing -----
 
     /// <summary>
@@ -417,6 +423,45 @@ public sealed class MirrorSync
         }
     }
 
+    // ----- local writes -----
+
+    /// <summary>
+    /// Applies what a write request of this client answered (the created, moved or uploaded item, or a deletion)
+    /// at once, instead of waiting for the next drain, and reports it to the host like a remote change. Upserts
+    /// follow the drain rules (kept only below listed folders); a delete of an unknown id is ignored. The later
+    /// drain sees the same entries again and reports nothing new.
+    /// </summary>
+    public async Task ApplyAsync(IReadOnlyList<SyncChange> changes, CancellationToken ct = default)
+    {
+        try
+        {
+            using (await _gate.WriteAsync(ct).ConfigureAwait(false))
+            {
+                lock (_commitLock)
+                {
+                    var reported = new List<ItemChange>();
+                    _db.RunInTransaction(() =>
+                    {
+                        foreach (var c in changes)
+                        {
+                            if (c.Op == SyncIds.Upsert && c.Item is { } item) ApplyUpsert(item, reported);
+                            else if (c.Op == SyncIds.Delete && c.Id is { } id && _db.GetItem(id) is { } old)
+                            {
+                                _db.DeleteSubtree(id);
+                                reported.Add(new ItemChange(old, null));
+                            }
+                        }
+                    });
+                    Enqueue(reported);
+                }
+            }
+        }
+        finally
+        {
+            Deliver();
+        }
+    }
+
     // ----- spaces -----
 
     /// <summary>
@@ -477,8 +522,9 @@ public sealed class MirrorSync
 
     /// <summary>
     /// Delivers queued notifications outside every lock. One deliverer at a time: a caller that finds delivery running
-    /// (another thread, or a callback re-entering this class) leaves its entries to it. A throwing callback stops the
-    /// delivery; the remaining entries go out with the next one.
+    /// (another thread, or a callback re-entering this class) leaves its entries to it. A throwing callback is caught
+    /// per entry and reported through <see cref="HostCallbackFailed"/>; the remaining entries are still delivered and
+    /// the caller's own result or exception is kept.
     /// </summary>
     private void Deliver()
     {
@@ -487,7 +533,17 @@ public sealed class MirrorSync
             if (Interlocked.CompareExchange(ref _delivering, 1, 0) != 0) return;
             try
             {
-                while (_outbox.TryDequeue(out var notify)) notify();
+                while (_outbox.TryDequeue(out var notify))
+                {
+                    try
+                    {
+                        notify();
+                    }
+                    catch (Exception e)
+                    {
+                        try { HostCallbackFailed?.Invoke(e); } catch { /* nothing left to report to */ }
+                    }
+                }
             }
             finally
             {
