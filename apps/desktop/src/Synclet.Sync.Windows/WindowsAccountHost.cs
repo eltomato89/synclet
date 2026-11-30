@@ -51,6 +51,12 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private readonly object _backgroundLock = new();
     private readonly HostRelay _relay = new();
     private bool _closing; // under _backgroundLock: no new background work
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly ConcurrentDictionary<string, int> _applyRetries = new(StringComparer.Ordinal);
+
+    /// <summary>A remote change that failed because the file was open is applied again after this (doubling).</summary>
+    internal static readonly TimeSpan ApplyRetryDelay = TimeSpan.FromSeconds(2);
+    internal const int ApplyAttempts = 4;
     private readonly AsyncLocal<List<string>?> _capture = new();
     private readonly ConcurrentDictionary<string, List<string>> _deferred = new(StringComparer.Ordinal);
     private bool _stopped;
@@ -98,8 +104,27 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private void OnApplyFailed(string itemId, Exception error)
     {
         _log.Warn($"Applying a remote change of {itemId} failed.", error);
+        // Open in a program (the exclusive open for a dehydration failed): applied again later, with backoff, instead
+        // of waiting for the next remote change of the item.
+        var attempt = _applyRetries.AddOrUpdate(itemId, 1, (_, n) => n + 1);
+        if (IsSharingViolation(error) && attempt < ApplyAttempts)
+        {
+            var delay = ApplyRetryDelay * (1 << (attempt - 1));
+            Background(async () =>
+            {
+                await Task.Delay(delay, _shutdown.Token).ConfigureAwait(false);
+                if (Runtime.GetItem(itemId) is { } current) Engine.OnRemoteChanged([new ItemChange(current, current)]);
+                // No new failure since: done.
+                if (_applyRetries.TryGetValue(itemId, out var n) && n == attempt) _applyRetries.TryRemove(itemId, out _);
+            });
+            return;
+        }
+        _applyRetries.TryRemove(itemId, out _);
         RaiseProblem(new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed));
     }
+
+    private static bool IsSharingViolation(Exception e) =>
+        e is IOException { HResult: unchecked((int)0x80070020) } || (e.InnerException is { } inner && IsSharingViolation(inner));
 
     private void OnEventsLost()
     {
@@ -231,10 +256,11 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// can still be read by this process) and the state is still open; the provider is disconnected after it.
     /// Returns false when some work did not finish in time: then the state must not be disposed.
     /// </summary>
-    private async Task<bool> ShutdownAsync(Func<Task>? beforeDisconnect)
+    private async Task<bool> ShutdownAsync(Func<bool, Task>? beforeDisconnect)
     {
         Runtime.ContentNeeded -= OnRuntimeContentNeeded;
         lock (_backgroundLock) _closing = true;
+        _shutdown.Cancel(); // pending retries
         _watcher.Dispose();
         await Pins.DisposeAsync().ConfigureAwait(false);
         _hydrator.Complete();
@@ -247,7 +273,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             quiet &= await StopLocalWorkAsync().ConfigureAwait(false);
             try
             {
-                await beforeDisconnect().ConfigureAwait(false);
+                await beforeDisconnect(quiet).ConfigureAwait(false);
             }
             finally
             {
@@ -283,9 +309,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// <summary>
     /// Signs the account out of this device. First everything stops (watcher, runtime, local changes), then the
     /// unsynced files are listed (<see cref="UnsyncedLocalPaths"/>) and copied to <paramref name="rescueFolder"/> (same
-    /// relative structure, each copy checked by its size). The sync folder is deleted only when the listing worked and
-    /// nothing unsynced is left behind (none, or all copied and checked); otherwise its files are kept as regular files
-    /// (empty placeholders removed) and <see cref="SignOutOutcome.Reason"/> says why. In both cases the device is
+    /// relative structure, each copy checked by its size, never overwriting a file there). The sync folder is deleted
+    /// only when the stop was quiet, the listing worked, nothing unsynced is left behind (none, or all copied and
+    /// checked) and a second listing right before the folder goes finds nothing new or changed; otherwise its files are
+    /// kept as regular files (empty placeholders removed) and <see cref="SignOutOutcome.Reason"/> says why. In both cases the device is
     /// unregistered at the server (best effort: it may be revoked or offline), the sync root unregistered, and the
     /// token and the account's state deleted.
     /// </summary>
@@ -298,31 +325,45 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             _stopped = true;
             IReadOnlyList<string> unsynced = [];
             string? reason = null;
-            var quiet = await ShutdownAsync(() =>
+            var quiet = await ShutdownAsync(quietSoFar =>
             {
+                Dictionary<string, (long, long)> listed = [];
                 try
                 {
-                    unsynced = ListUnsynced();
+                    if (!quietSoFar) reason = SignOutReasons.Busy;
+                    else
+                    {
+                        unsynced = ListUnsynced();
+                        listed = Stamps(unsynced);
+                    }
                 }
                 catch (Exception ex)
                 {
                     _log.Error("Listing the unsynced files failed; the sync folder is kept.", ex);
                     reason = SignOutReasons.ListingFailed;
                 }
-                finally
+                if (reason is null && unsynced.Count > 0)
                 {
-                    if (reason is null && unsynced.Count > 0)
-                    {
-                        if (rescueFolder is null) reason = SignOutReasons.NoRescueFolder;
-                        else if (!Rescue(unsynced, rescueFolder)) reason = SignOutReasons.CopyFailed;
-                    }
-                    // Still connected: this process can read and change every placeholder.
-                    if (reason is not null) KeepAsRegularFiles();
+                    if (rescueFolder is null) reason = SignOutReasons.NoRescueFolder;
+                    else if (!Rescue(unsynced, rescueFolder)) reason = SignOutReasons.CopyFailed;
                 }
+                AfterRescue?.Invoke();
+                if (reason is null && ChangedSince(listed, out var now))
+                {
+                    reason = SignOutReasons.ChangedDuringSignOut;
+                    unsynced = [.. unsynced.Union(now, StringComparer.Ordinal).Order(StringComparer.Ordinal)];
+                }
+                // Still connected: this process can read and change every placeholder.
+                if (reason is not null) KeepAsRegularFiles();
                 return Task.CompletedTask;
             }).ConfigureAwait(false);
+            if (!quiet && reason is null)
+            {
+                reason = SignOutReasons.Busy;
+                KeepAsRegularFiles(); // best effort, disconnected now
+            }
 
-            var deleteRoot = reason is null;
+            var deleteRoot = reason is null && quiet;
             try
             {
                 await _api.UnregisterCurrentDeviceAsync().ConfigureAwait(false);
@@ -346,6 +387,42 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         }
     }
 
+    /// <summary>Runs after the rescue copies, before the second listing (tests: a write at that moment).</summary>
+    internal Action? AfterRescue { get; set; }
+
+    /// <summary>Size and mtime of each listed file.</summary>
+    private Dictionary<string, (long, long)> Stamps(IReadOnlyList<string> paths)
+    {
+        var result = new Dictionary<string, (long, long)>(StringComparer.Ordinal);
+        foreach (var path in paths)
+            result[path] = FileSystem.GetEntry(path) is { } e ? (e.Size, e.ModifiedTicksUtc) : (-1, -1);
+        return result;
+    }
+
+    /// <summary>
+    /// Lists again as late as possible before the folder is deleted (the watcher and the runtime are stopped, the
+    /// provider is disconnected right after): anything new, or changed since the first listing (e.g. saved while the
+    /// copies ran), keeps the folder. A failing listing counts as a change.
+    /// </summary>
+    private bool ChangedSince(Dictionary<string, (long, long)> listed, out IReadOnlyList<string> now)
+    {
+        now = [];
+        try
+        {
+            now = ListUnsynced();
+            var changed = Stamps(now).Where(kv => !listed.TryGetValue(kv.Key, out var before) || before != kv.Value)
+                .Select(kv => kv.Key).ToList();
+            if (changed.Count == 0) return false;
+            _log.Warn($"Changed during sign-out, the sync folder is kept: {string.Join(", ", changed)}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Error("Listing the unsynced files again failed; the sync folder is kept.", ex);
+            return true;
+        }
+    }
+
     /// <summary>The unsynced files at sign-out (tests replace it).</summary>
     internal Func<IReadOnlyList<string>>? ListUnsyncedOverride { get; set; }
 
@@ -362,7 +439,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             try
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                File.Copy(source, target, overwrite: true);
+                target = FreeName(target); // an earlier rescue may be there: never overwritten
+                File.Copy(source, target, overwrite: false);
                 var copied = new FileInfo(target).Length;
                 var original = new FileInfo(source).Length;
                 if (copied != original) throw new IOException($"The copy has {copied} bytes, the original {original}.");
@@ -375,6 +453,20 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         }
         _log.Info(ok ? $"{paths.Count} unsynced file(s) saved to {rescueFolder}." : $"Saving unsynced files to {rescueFolder} failed.");
         return ok;
+    }
+
+    /// <summary><paramref name="path"/>, or with " (2)", " (3)", … before the extension when that is taken.</summary>
+    private static string FreeName(string path)
+    {
+        if (!File.Exists(path) && !Directory.Exists(path)) return path;
+        var dir = Path.GetDirectoryName(path)!;
+        var stem = Path.GetFileNameWithoutExtension(path);
+        var ext = Path.GetExtension(path);
+        for (var n = 2; ; n++)
+        {
+            var candidate = Path.Combine(dir, $"{stem} ({n}){ext}");
+            if (!File.Exists(candidate) && !Directory.Exists(candidate)) return candidate;
+        }
     }
 
     /// <summary>
@@ -437,7 +529,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             var stored = State.Get(disk.Path);
             if (stored is null)
             {
-                if (folder.Length > 0 && !Excluded(disk)) AddFiles(disk.Path, result);
+                // Also at the account level (next to the space folders): it never syncs, so it is unsynced.
+                if (!Excluded(disk)) AddFiles(disk.Path, result);
                 continue;
             }
             if (disk.IsFolder)
@@ -761,6 +854,10 @@ public sealed record SignOutOutcome(bool RootDeleted, IReadOnlyList<string> Kept
 /// <summary>Codes of <see cref="SignOutOutcome.Reason"/>.</summary>
 public static class SignOutReasons
 {
+    /// <summary>Work was still running when the account stopped: nothing is deleted under it.</summary>
+    public const string Busy = "busy";
+    /// <summary>Files were added or changed while signing out (after the first listing).</summary>
+    public const string ChangedDuringSignOut = "changed_during_signout";
     /// <summary>The unsynced files could not be listed: the folder is kept as it is.</summary>
     public const string ListingFailed = "listing_failed";
     /// <summary>There are unsynced files and no rescue folder was given.</summary>

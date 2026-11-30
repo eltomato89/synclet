@@ -30,7 +30,8 @@ internal interface IPinTarget
 /// (<c>PinManager</c> has no exclusions), so the ancestor pin is <b>demoted</b>: the pinned ancestor (and every pin on
 /// the way down) is unpinned and each sibling along the path is pinned explicitly instead. Everything else stays
 /// pinned, the freed item is no longer pinned in the core (no re-download), and in Explorer the folders on the path go
-/// back to unspecified while the siblings stay pinned.</item>
+/// back to unspecified while the siblings stay pinned. Siblings are pinned before the ancestors are unpinned. Limit:
+/// items added later directly to a demoted folder are not kept on the device.</item>
 /// <item>Pins from the app (<see cref="PinAsync"/>, <see cref="Unpin"/>) set the pin state with <c>CfSetPinState</c>;
 /// the resulting attribute changes are no-ops here.</item>
 /// </list>
@@ -171,16 +172,18 @@ public sealed class PinStateBridge : IAsyncDisposable
             path.Add(parentId);
         var top = path.FindLastIndex(_target.IsPinned); // the highest pinned ancestor
         if (top <= 0) return;
-        for (var i = 1; i <= top; i++) _target.Unpin(path[i]);
+        // Siblings first, ancestors after: a cancel in between leaves more pinned than wanted, never less.
         for (var i = top; i >= 1; i--)
-        {
-            SetPinState(path[i], CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
             foreach (var sibling in _target.GetChildren(path[i]))
             {
-                if (sibling.Id == path[i - 1] || _target.IsPinned(sibling.Id)) continue;
-                await _target.PinAsync(sibling.Id, ct).ConfigureAwait(false);
+                if (sibling.Id == path[i - 1]) continue;
+                await _target.PinAsync(sibling.Id, ct).ConfigureAwait(false); // a direct pin, also while still inherited
                 SetPinState(sibling.Id, CF_PIN_STATE.CF_PIN_STATE_PINNED);
             }
+        for (var i = 1; i <= top; i++)
+        {
+            _target.Unpin(path[i]);
+            SetPinState(path[i], CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
         }
         _log.Info($"Pin of {path[top]} replaced by pins on the siblings of {itemId}'s path.");
     }

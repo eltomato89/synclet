@@ -411,6 +411,117 @@ public sealed class WindowsHostTests : IAsyncLifetime
         AssertKept(Local(Personal, "Docs", "lokal.txt"), "only here");
     }
 
+
+    [Fact]
+    public async Task Sign_out_rescues_files_at_the_account_level()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Root);
+        await File.WriteAllTextAsync(Local("x.txt"), "next to the spaces", Ct); // never syncs (account level)
+        Assert.Contains("x.txt", _host!.UnsyncedLocalPaths());
+        var rescue = Path.Combine(_dir, "rescue");
+        Directory.CreateDirectory(rescue);
+        await File.WriteAllTextAsync(Path.Combine(rescue, "x.txt"), "an earlier rescue", Ct);
+
+        var outcome = await _host.SignOutAsync(rescue);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        Assert.Equal("an earlier rescue", await File.ReadAllTextAsync(Path.Combine(rescue, "x.txt"), Ct)); // not overwritten
+        Assert.Equal("next to the spaces", await File.ReadAllTextAsync(Path.Combine(rescue, "x (2).txt"), Ct));
+    }
+
+    [Fact]
+    public async Task Sign_out_without_rescue_keeps_files_at_the_account_level()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Root);
+        await File.WriteAllTextAsync(Local("x.txt"), "next to the spaces", Ct);
+
+        var outcome = await _host!.SignOutAsync(rescueFolder: null);
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.NoRescueFolder, outcome.Reason);
+        Assert.Equal(["x.txt"], outcome.KeptPaths);
+        AssertKept(Local("x.txt"), "next to the spaces");
+    }
+
+    [Fact]
+    public async Task Sign_out_keeps_root_when_a_file_changes_during_it()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await File.WriteAllTextAsync(Local(Personal, "neu.txt"), "not uploaded", Ct);
+        var rescue = Path.Combine(_dir, "rescue");
+        // Saved while the copies run, after the first listing.
+        _host!.AfterRescue = () => File.WriteAllText(Local(Personal, "spät.txt"), "saved during sign-out");
+
+        var outcome = await _host.SignOutAsync(rescue);
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.ChangedDuringSignOut, outcome.Reason);
+        Assert.Contains($"{Personal}/spät.txt", outcome.KeptPaths);
+        AssertKept(Local(Personal, "spät.txt"), "saved during sign-out");
+        Assert.True(File.Exists(Local(Personal, "neu.txt")));
+        Assert.True(File.Exists(Path.Combine(rescue, Personal, "neu.txt")));
+    }
+
+    [Fact]
+    public async Task Remote_update_in_read_only_space_dehydrates_and_stays_read_only()
+    {
+        RequireWindows();
+        var team = _server.AddSpace("Team", canWrite: false);
+        var file = _server.AddFile(_server.RootOf(team), "info.txt", "version one");
+        await StartAsync();
+        Reader.List(Local("Team"));
+        var path = Local("Team", "info.txt");
+        Reader.Hash(path); // hydrated
+        Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly));
+
+        _api.Locked(() => _server.Write(file.Id, "version two, longer"));
+        _ = _events!.PushAsync(new SyncEvent.Changes(team, "999999"));
+
+        // Clearing read-only before VERIFY_IN_SYNC must not count as a local change.
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.True(IsDehydrated(path));
+        Assert.Equal(19, new FileInfo(path).Length);
+        Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly));
+        Assert.DoesNotContain(Problems(), p => p.Code == HostProblemCodes.ApplyFailed);
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("version two, longer")), Reader.Hash(path));
+    }
+
+    [Fact]
+    public async Task Remote_update_of_an_open_file_is_retried_after_it_closes()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "busy.txt", "old");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "busy.txt");
+        Reader.Hash(path);
+        using var holder = Reader.Start(
+            $"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite'); 'ready'; [Console]::Out.Flush(); Start-Sleep 60");
+        try
+        {
+            Assert.Equal("ready", (await holder.StandardOutput.ReadLineAsync(Ct))?.Trim());
+            _api.Locked(() => _server.Write(file.Id, "newer content"));
+            _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+            await Eventually(() => _log.Contains("Applying a remote change of " + file.Id));
+            Assert.False(IsDehydrated(path));
+        }
+        finally
+        {
+            holder.Kill(entireProcessTree: true);
+            await holder.WaitForExitAsync(Ct);
+        }
+
+        // Closed: the retry applies it without another remote change.
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.True(IsDehydrated(path));
+    }
+
     // ------------------------------------------------------------ dehydration is safe
 
     [Fact]
