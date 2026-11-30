@@ -71,6 +71,7 @@ internal sealed class AccountRuntimeView : IAccountRuntimeView
         lock (_lock) _host = host;
         host.Runtime.StatusChanged += _ => Raise();
         host.Problem += AddLocalProblem;
+        host.ProblemResolved += RemoveLocalProblem;
         host.Runtime.UploadCompleted += result => UploadSucceeded(result.Request.LocalPath);
         _started.TrySetResult(host);
         Raise();
@@ -116,6 +117,16 @@ internal sealed class AccountRuntimeView : IAccountRuntimeView
         lock (_lock)
             removed = _extra.RemoveAll(p => p.Code is LocalProblemCodes.UploadFailed or LocalProblemCodes.UploadForbidden
                 && string.Equals(p.Path, localPath, StringComparison.OrdinalIgnoreCase));
+        if (removed > 0) Raise();
+    }
+
+    /// <summary>A host problem no longer applies: it is no longer shown.</summary>
+    public void RemoveLocalProblem(LocalProblem problem)
+    {
+        var path = problem.Path.Length == 0 ? RootPath : FullPath(RootPath, problem.Path);
+        int removed;
+        lock (_lock)
+            removed = _extra.RemoveAll(p => p.Code == problem.Code && string.Equals(p.Path, path, StringComparison.OrdinalIgnoreCase));
         if (removed > 0) Raise();
     }
 

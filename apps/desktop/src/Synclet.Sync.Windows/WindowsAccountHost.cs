@@ -93,6 +93,17 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         };
         Engine.LocalMoveWins += path => RaiseProblem(new LocalProblem(path, LocalProblemCodes.LocalMoveWins));
         Processor.Problem += RaiseProblem;
+        Processor.ProblemResolved += problem =>
+        {
+            try
+            {
+                ProblemResolved?.Invoke(problem);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("Problem handler failed.", ex);
+            }
+        };
         Processor.Error += e => _log.Error("Evaluating local changes failed.", e);
         Processor.PinChanged += Pins.OnAttributesChanged;
         Provider.ActionDenied += (full, reason) => RaiseProblem(new LocalProblem(FileSystem.ToRelPath(full) ?? full, reason));
@@ -136,6 +147,9 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// info <see cref="LocalProblemCodes.LocalMoveWins"/>. Raised on a background thread.
     /// </summary>
     public event Action<LocalProblem>? Problem;
+
+    /// <summary>A <see cref="Problem"/> raised earlier no longer applies (e.g. a pending adoption succeeded).</summary>
+    public event Action<LocalProblem>? ProblemResolved;
 
     internal PlaceholderEngine Engine { get; }
     internal LocalChangeProcessor Processor { get; }

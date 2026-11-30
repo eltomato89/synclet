@@ -62,6 +62,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     private readonly HashSet<string> _keptSpaceFolders = new(StringComparer.Ordinal);
     /// <summary>Claimed local paths (new local items being uploaded) → ids of remote items skipped for them.</summary>
     private readonly Dictionary<string, List<string>> _claims = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Items whose adoption failed → the claimed path of their file: the item is skipped whatever its name (the
+    /// rename to the server's name may have failed, the server may have renamed it since).
+    /// </summary>
+    private readonly Dictionary<string, string> _claimedItems = new(StringComparer.Ordinal);
 
     /// <summary>Delays of the retries of a failed apply (then it is given up).</summary>
     public static IReadOnlyList<TimeSpan> DefaultRetryDelays { get; } =
@@ -107,6 +112,12 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// <see cref="LocalState.PendingMove"/>). Argument: the local path. Raised after the lock was released.
     /// </summary>
     public event Action<string>? LocalMoveWins;
+
+    /// <summary>
+    /// The server deleted these items (a remote change, not a move to another space). Argument: the item id. Raised
+    /// after the lock was released.
+    /// </summary>
+    internal event Action<string>? RemoteDeleted;
 
     /// <summary>The spaces were applied (<see cref="OnSpacesChanged"/>); raised after the lock was released.</summary>
     public event Action<IReadOnlyList<SpaceView>>? SpacesApplied;
@@ -279,7 +290,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             if (c.New is null && c.Old is { } gone)
             {
                 deleted.TryAdd(gone.Id, gone);
-                if (!upserted.Contains(gone.Id)) batch.PendingRemovals.Add(gone.Id);
+                if (!upserted.Contains(gone.Id))
+                {
+                    batch.PendingRemovals.Add(gone.Id);
+                    batch.Deleted.Add(gone.Id);
+                }
             }
         // Items that leave their place in this batch: a name they hold is free for the others (swaps).
         foreach (var c in changes)
@@ -674,9 +689,14 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     }
 
     /// <summary>A new local item at <paramref name="path"/> is being uploaded: no placeholder may take its name.</summary>
-    internal void Claim(string path)
+    /// <param name="itemId">The server item the local item already is (its adoption failed): skipped under any name.</param>
+    internal void Claim(string path, string? itemId = null)
     {
-        lock (_lock) _claims.TryAdd(path, []);
+        lock (_lock)
+        {
+            _claims.TryAdd(path, []);
+            if (itemId is not null) _claimedItems[itemId] = path;
+        }
     }
 
     /// <summary>The claimed item moved (a folder above it was renamed); remote items skipped for it stay skipped.</summary>
@@ -685,6 +705,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         lock (_lock)
         {
             if (from == to || !_claims.Remove(from, out var skipped)) return;
+            foreach (var (id, path) in _claimedItems.ToList())
+                if (path == from) _claimedItems[id] = to;
             if (_claims.TryGetValue(to, out var existing)) existing.AddRange(skipped);
             else _claims[to] = skipped;
         }
@@ -693,6 +715,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// <summary>The upload of <paramref name="path"/> gave up or the item went away: skipped remote items get their placeholders.</summary>
     internal void ReleaseClaim(string path) => Run(batch =>
     {
+        foreach (var (id, claimed) in _claimedItems.ToList())
+            if (claimed == path) _claimedItems.Remove(id);
         if (_claims.Remove(path, out var skipped)) ReapplySkipped(skipped, null, batch);
     });
 
@@ -719,16 +743,27 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         Run(batch =>
         {
             _claims.Remove(path, out var skipped);
+            _claimedItems.Remove(item.Id);
             try
             {
                 result = AdoptLocked(at, item, mtime, size, stampsKnown || item.IsFolder, keepLocalName, batch);
             }
             catch (Exception e)
             {
-                // Claimed again where the file is now: no placeholder may appear next to it while the caller retries.
+                // Claimed again where the file is now, and by its item: no placeholder may appear next to it (under
+                // any name) while the caller retries.
                 error = e;
                 _claims[at.Value!] = skipped ?? [];
+                _claimedItems[item.Id] = at.Value!;
                 return;
+            }
+            // Adopted as uploaded; the server may have more by now (a newer version, another name or place): applied
+            // like any remote change, so a clean file is reloaded and a changed one stays dirty on the uploaded base.
+            if (result is not null && _runtime.GetItem(item.Id) is { } now
+                && (now.Version != item.Version || now.ParentId != item.ParentId || now.Name != item.Name || now.SpaceId != item.SpaceId))
+            {
+                Guard(item.Id, batch, () => ApplyUpsert(item, now, ReadOnlySpaces(), batch), item);
+                result = _state.GetByItem(item.Id)?.Path;
             }
             ReapplySkipped(skipped, item.Id, batch);
         });
@@ -851,6 +886,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     private bool SkipClaimed(string parentPath, ItemRecord item)
     {
         if (_claims.Count == 0) return false;
+        if (_claimedItems.TryGetValue(item.Id, out var claimedPath) && _claims.TryGetValue(claimedPath, out var byItem))
+        {
+            byItem.Add(item.Id);
+            return true;
+        }
         var key = NameKey.Of(WindowsNames.ToLocal(item.Name));
         foreach (var (path, skipped) in _claims)
         {
@@ -1066,6 +1106,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var problem in batch.Problems) Problem?.Invoke(problem);
         foreach (var path in batch.ContentNeeded.Distinct(StringComparer.Ordinal)) ContentNeeded?.Invoke(path);
         foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
+        foreach (var id in batch.Deleted) RemoteDeleted?.Invoke(id);
     }
 
     private sealed class Batch
@@ -1086,6 +1127,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public List<(string ItemId, Exception Error, TimeSpan Delay)> Deferred { get; } = [];
         public List<(string ItemId, Exception Error)> GivenUp { get; } = [];
         public List<LocalProblem> Problems { get; } = [];
+        public List<string> Deleted { get; } = [];
     }
 }
 

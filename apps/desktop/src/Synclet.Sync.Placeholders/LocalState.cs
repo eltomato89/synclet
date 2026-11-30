@@ -29,11 +29,16 @@ public sealed record QueuedUpload(long Seq, UploadRequest Request, long Mtime, l
 
 /// <summary>
 /// A finished upload of a new local item whose adoption failed (<see cref="Path"/>: where the item is now, claimed):
-/// the processor adopts it as <see cref="ItemId"/> again later. <see cref="Mtime"/>/<see cref="Size"/>: the uploaded
-/// state (<see cref="StampsKnown"/> false: unknown). <see cref="KeepLocalName"/>: the item follows the local name and
-/// place (a pending local move).
+/// the processor adopts it as <see cref="ItemId"/> again later, as it was uploaded (<see cref="SpaceId"/>,
+/// <see cref="ParentId"/>, <see cref="Name"/>, <see cref="Version"/>, <see cref="Etag"/>, <see cref="ContentEtag"/>;
+/// a newer server state is applied after that like a remote change). <see cref="Mtime"/>/<see cref="Size"/>: the
+/// uploaded state of the file (<see cref="StampsKnown"/> false: unknown). <see cref="KeepLocalName"/>: the item follows
+/// the local name and place (a pending local move). <see cref="DeletedOnServer"/>: the server deleted the item; the
+/// file stays local and is uploaded again only when it changes (<see cref="Mtime"/>/<see cref="Size"/> are then its
+/// state at the delete).
 /// </summary>
-public sealed record PendingAdoption(string Path, string ItemId, long Mtime, long Size, bool StampsKnown, bool KeepLocalName);
+public sealed record PendingAdoption(string Path, string ItemId, string SpaceId, string? ParentId, string Name, long? Version,
+    string Etag, string? ContentEtag, long Mtime, long Size, bool StampsKnown, bool KeepLocalName, bool DeletedOnServer = false);
 
 /// <summary>
 /// The placeholder engine's own SQLite state: which local path belongs to which server item. Paths are
@@ -98,9 +103,10 @@ public sealed class LocalState : IDisposable
               size INTEGER NOT NULL, current_path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pending_moves(item_id TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS apply_retries(item_id TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS pending_adopts(
-              path TEXT PRIMARY KEY, item_id TEXT NOT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
-              stamps_known INTEGER NOT NULL, keep_local_name INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_adoptions(
+              path TEXT PRIMARY KEY, item_id TEXT NOT NULL, space_id TEXT NOT NULL, parent_id TEXT NULL, name TEXT NOT NULL,
+              version INTEGER NULL, etag TEXT NOT NULL, content_etag TEXT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
+              stamps_known INTEGER NOT NULL, keep_local_name INTEGER NOT NULL, deleted INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS spaces_state(space_id TEXT PRIMARY KEY, read_only INTEGER NOT NULL);
             """);
     }
@@ -318,28 +324,33 @@ public sealed class LocalState : IDisposable
 
     // ----- failed adoptions -----
 
-    public void SetPendingAdoption(PendingAdoption a) =>
-        Exec("""
-            INSERT INTO pending_adopts(path, item_id, mtime, size, stamps_known, keep_local_name) VALUES($p, $i, $m, $s, $k, $l)
-            ON CONFLICT(path) DO UPDATE SET item_id=excluded.item_id, mtime=excluded.mtime, size=excluded.size,
-              stamps_known=excluded.stamps_known, keep_local_name=excluded.keep_local_name
-            """,
-            ("$p", a.Path), ("$i", a.ItemId), ("$m", a.Mtime), ("$s", a.Size), ("$k", a.StampsKnown ? 1 : 0),
-            ("$l", a.KeepLocalName ? 1 : 0));
+    private const string AdoptionColumns =
+        "path, item_id, space_id, parent_id, name, version, etag, content_etag, mtime, size, stamps_known, keep_local_name, deleted";
 
-    public void RemovePendingAdoption(string path) => Exec("DELETE FROM pending_adopts WHERE path=$p", ("$p", path));
+    public void SetPendingAdoption(PendingAdoption a) =>
+        Exec($"""
+            INSERT OR REPLACE INTO pending_adoptions({AdoptionColumns})
+            VALUES($p, $i, $sp, $pa, $n, $v, $e, $ce, $m, $s, $k, $l, $d)
+            """,
+            ("$p", a.Path), ("$i", a.ItemId), ("$sp", a.SpaceId), ("$pa", a.ParentId), ("$n", a.Name), ("$v", a.Version),
+            ("$e", a.Etag), ("$ce", a.ContentEtag), ("$m", a.Mtime), ("$s", a.Size), ("$k", a.StampsKnown ? 1 : 0),
+            ("$l", a.KeepLocalName ? 1 : 0), ("$d", a.DeletedOnServer ? 1 : 0));
+
+    public void RemovePendingAdoption(string path) => Exec("DELETE FROM pending_adoptions WHERE path=$p", ("$p", path));
 
     /// <summary>All pending adoptions, ordered by path.</summary>
     public IReadOnlyList<PendingAdoption> PendingAdoptions()
     {
         lock (_gate)
         {
-            using var cmd = Cmd("SELECT path, item_id, mtime, size, stamps_known, keep_local_name FROM pending_adopts ORDER BY path", []);
+            using var cmd = Cmd($"SELECT {AdoptionColumns} FROM pending_adoptions ORDER BY path", []);
             using var r = cmd.ExecuteReader();
             var list = new List<PendingAdoption>();
+            string? S(int i) => r.IsDBNull(i) ? null : r.GetString(i);
             while (r.Read())
-                list.Add(new PendingAdoption(r.GetString(0), r.GetString(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4) != 0,
-                    r.GetInt64(5) != 0));
+                list.Add(new PendingAdoption(r.GetString(0), r.GetString(1), r.GetString(2), S(3), r.GetString(4),
+                    r.IsDBNull(5) ? null : r.GetInt64(5), r.GetString(6), S(7), r.GetInt64(8), r.GetInt64(9), r.GetInt64(10) != 0,
+                    r.GetInt64(11) != 0, r.GetInt64(12) != 0));
             return list;
         }
     }

@@ -112,8 +112,14 @@ public sealed class LocalChangeProcessor : IDisposable
     /// adopted again on later rounds; meanwhile the file is never uploaded as a new item.
     /// </summary>
     private readonly Dictionary<string, PendingAdoption> _adoptions = new(StringComparer.Ordinal);
-    /// <summary>Item id of a pending adoption → failed attempts and when the next one is due.</summary>
-    private readonly Dictionary<string, (int Attempts, DateTimeOffset Due)> _adoptDue = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Item id of a pending adoption → failed attempts, when the next one is due, and the path
+    /// <see cref="LocalProblemCodes.AdoptFailed"/> was reported for (null: not reported).
+    /// </summary>
+    private readonly Dictionary<string, (int Attempts, DateTimeOffset Due, string? Reported)> _adoptDue = new(StringComparer.Ordinal);
+
+    /// <summary>Failed attempts after which a pending adoption is reported (<see cref="LocalProblemCodes.AdoptFailed"/>).</summary>
+    internal const int AdoptReportAfter = 5;
     /// <summary>The newest sequence number in <see cref="_uploads"/> so far (written on the chain, read by <see cref="OnUploadFailed"/>).</summary>
     private long _lastSeq = long.MinValue;
 
@@ -155,12 +161,14 @@ public sealed class LocalChangeProcessor : IDisposable
         foreach (var a in state.PendingAdoptions())
         {
             _adoptions[a.Path] = a;
-            _adoptDue[a.ItemId] = (0, _time.GetUtcNow());
-            _engine.Claim(a.Path);
             _touched.Add(a.Path);
+            if (a.DeletedOnServer) continue; // kept local, nothing to adopt
+            _adoptDue[a.ItemId] = (0, _time.GetUtcNow(), null);
+            _engine.Claim(a.Path, a.ItemId);
         }
         _engine.SpacesApplied += Policy.SetSpaces;
         _engine.LocalMoveWins += OnLocalMoveWins;
+        _engine.RemoteDeleted += OnRemoteDeleted;
         _actions.UploadCompleted += OnUploadCompleted;
         _actions.UploadFailed += OnUploadFailed;
         if (_touched.Count > 0) _debouncer.Touch(Key);
@@ -170,6 +178,9 @@ public sealed class LocalChangeProcessor : IDisposable
 
     /// <summary>A local change stays local or was undone (on the round's thread).</summary>
     public event Action<LocalProblem>? Problem;
+
+    /// <summary>A problem raised earlier no longer applies (e.g. a pending adoption succeeded); on the round's thread.</summary>
+    public event Action<LocalProblem>? ProblemResolved;
 
     /// <summary>The pin state of a path changed (not debounced; the pin bridge handles it).</summary>
     public event Action<string>? PinChanged;
@@ -247,6 +258,7 @@ public sealed class LocalChangeProcessor : IDisposable
         _actions.UploadFailed -= OnUploadFailed;
         _engine.SpacesApplied -= Policy.SetSpaces;
         _engine.LocalMoveWins -= OnLocalMoveWins;
+        _engine.RemoteDeleted -= OnRemoteDeleted;
         _debouncer.Dispose();
         _wake.Dispose();
     }
@@ -568,7 +580,7 @@ public sealed class LocalChangeProcessor : IDisposable
                      && _fs.GetEntry(u.CurrentPath) is null).ToList())
         {
             Forget(u);
-            if (u.Request.ItemId is null && _uploads.All(o => o.CurrentPath != u.CurrentPath)) _engine.ReleaseClaim(u.CurrentPath);
+            if (u.Request.ItemId is null && _uploads.All(o => o.CurrentPath != u.CurrentPath)) ReleaseClaim(u.CurrentPath);
         }
         // Failed adoptions whose file went away: the claim is released, the server item gets its placeholder.
         foreach (var a in _adoptions.Values.Where(a => !IsHeld(a.Path, round)
@@ -704,7 +716,7 @@ public sealed class LocalChangeProcessor : IDisposable
                 Forget(u);
                 if (u.Request.ItemId is null) _orphaned[u.Request.Key] = path;
             }
-            _engine.ReleaseClaim(path);
+            ReleaseClaim(path);
             Report(path, decision.Reason!);
             return;
         }
@@ -748,7 +760,7 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         catch (Exception e)
         {
-            _engine.ReleaseClaim(path);
+            ReleaseClaim(path);
             if (IsPermanent(e))
             {
                 Report(path, LocalProblemCodes.CreateFailed);
@@ -857,7 +869,7 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         catch
         {
-            if (itemId is null && latest is null) _engine.ReleaseClaim(path);
+            if (itemId is null && latest is null) ReleaseClaim(path);
             throw;
         }
         Remember(_state.AddUpload(request, local.ModifiedTicksUtc, local.Size, path));
@@ -919,34 +931,45 @@ public sealed class LocalChangeProcessor : IDisposable
     // ----- adoptions -----
 
     /// <summary>
-    /// Adopts an uploaded new item (<see cref="PlaceholderEngine.Adopt"/>). A failure is logged (<see cref="Error"/>)
+    /// Adopts an uploaded new item (<see cref="PlaceholderEngine.Adopt"/>) as <paramref name="uploaded"/> (the record of
+    /// the upload; a newer server state is applied by the engine afterwards). A failure is logged (<see cref="Error"/>)
     /// and remembered: the file stays claimed and is adopted again later (<see cref="AdoptionsAgain"/>), never uploaded
-    /// as a second item. Returns the final path, or null.
+    /// as a second item; after <see cref="AdoptReportAfter"/> failures it is reported once. Returns the final path, or null.
     /// </summary>
-    private string? Adopt(string path, ItemRecord item, long mtime, long size, bool known, bool keepLocalName, Round? round)
+    private string? Adopt(string path, ItemRecord uploaded, long mtime, long size, bool known, bool keepLocalName, Round? round)
     {
-        var outcome = _engine.Adopt(path, item, mtime, size, known, keepLocalName);
+        var outcome = _engine.Adopt(path, uploaded, mtime, size, known, keepLocalName);
         DropAdoption(path);
+        _adoptDue.TryGetValue(uploaded.Id, out var due);
         if (outcome.Error is null)
         {
-            _adoptDue.Remove(item.Id);
+            _adoptDue.Remove(uploaded.Id);
+            if (due.Reported is { } reported) Resolve(new LocalProblem(reported, LocalProblemCodes.AdoptFailed));
             return outcome.Path;
         }
         RaiseError(outcome.Error);
-        var attempts = _adoptDue.TryGetValue(item.Id, out var due) ? due.Attempts + 1 : 1;
+        var attempts = due.Attempts + 1;
         var delays = PlaceholderEngine.DefaultRetryDelays;
         var next = _time.GetUtcNow() + delays[Math.Min(attempts, delays.Count) - 1];
-        _adoptDue[item.Id] = (attempts, next);
-        SetAdoption(new PendingAdoption(outcome.ClaimPath, item.Id, mtime, size, known, keepLocalName));
+        var reportedAt = due.Reported;
+        if (reportedAt is null && attempts >= AdoptReportAfter)
+        {
+            reportedAt = outcome.ClaimPath;
+            Report(reportedAt, LocalProblemCodes.AdoptFailed);
+        }
+        _adoptDue[uploaded.Id] = (attempts, next, reportedAt);
+        SetAdoption(new PendingAdoption(outcome.ClaimPath, uploaded.Id, uploaded.SpaceId, uploaded.ParentId, uploaded.Name,
+            uploaded.Version, uploaded.Etag, uploaded.ContentEtag, mtime, size, known, keepLocalName));
         if (round is not null) round.Wake(next);
         else _wake.Change(Max(next - _time.GetUtcNow(), TimeSpan.Zero), Timeout.InfiniteTimeSpan);
         return null;
     }
 
     /// <summary>
-    /// Failed adoptions that are due are tried again (with the item's current record); a changed file is evaluated
-    /// in this round (uploaded as a new version of the adopted item). One whose server item is gone is dropped: the
-    /// file is a new item again.
+    /// Failed adoptions that are due are tried again, as uploaded; a changed file is evaluated in this round (uploaded
+    /// as a new version of the adopted item, on the uploaded base). An item missing from the mirror is waited for (only
+    /// a server delete, <see cref="OnRemoteDeleted"/>, ends the adoption). A file kept after a server delete is a new
+    /// item again once it changes.
     /// </summary>
     private void AdoptionsAgain(Round round)
     {
@@ -957,25 +980,38 @@ public sealed class LocalChangeProcessor : IDisposable
             if (local is null)
             {
                 DropAdoption(a.Path);
-                _engine.ReleaseClaim(a.Path);
-                continue;
-            }
-            if (_view.GetItem(a.ItemId) is not { } item)
-            {
-                DropAdoption(a.Path);
                 _adoptDue.Remove(a.ItemId);
-                _engine.ReleaseClaim(a.Path);
-                round.Touched.Add(a.Path);
+                if (!a.DeletedOnServer) ReleaseClaim(a.Path);
                 continue;
             }
-            if (_adoptDue.TryGetValue(a.ItemId, out var due) && due.Due > round.Now)
+            if (a.DeletedOnServer)
+            {
+                if (local.ModifiedTicksUtc == a.Mtime && local.Size == a.Size) continue; // stays local, not uploaded
+                DropAdoption(a.Path);
+                round.Touched.Add(a.Path); // changed by the user: a new item
+                continue;
+            }
+            _adoptDue.TryGetValue(a.ItemId, out var due);
+            if (due.Due > round.Now)
             {
                 round.Wake(due.Due);
                 continue;
             }
+            if (_view.GetItem(a.ItemId) is not { } current)
+            {
+                // Not in the mirror right now (e.g. its folder is being listed): tried again later.
+                _adoptDue[a.ItemId] = due with { Due = round.Now + RetryDelay };
+                round.Wake(round.Now + RetryDelay);
+                continue;
+            }
+            var uploaded = current with
+            {
+                SpaceId = a.SpaceId, ParentId = a.ParentId, Name = a.Name, Version = a.Version, Etag = a.Etag,
+                ContentEtag = a.ContentEtag,
+            };
             // Listed before the conversion: enumerating a placeholder folder could ask for its placeholders.
             var children = local.IsFolder ? _engine.Locked(() => _fs.GetChildren(a.Path)) : [];
-            var final = Adopt(a.Path, item, a.Mtime, a.Size, a.StampsKnown, a.KeepLocalName, round);
+            var final = Adopt(a.Path, uploaded, a.Mtime, a.Size, a.StampsKnown, a.KeepLocalName, round);
             if (final is null)
             {
                 if (!_adoptions.ContainsKey(a.Path) && _adoptions.Values.All(o => o.ItemId != a.ItemId)) round.Touched.Add(a.Path);
@@ -983,6 +1019,48 @@ public sealed class LocalChangeProcessor : IDisposable
             }
             round.Touched.Add(final);
             foreach (var child in children) round.Creates.Enqueue(RelPath.Rebase(child.Path, a.Path, final));
+        }
+    }
+
+    /// <summary>
+    /// The server deleted an item: a pending adoption of it ends. Its file stays local (not uploaded again unless it
+    /// changes) and is reported once (<see cref="LocalProblemCodes.DeletedOnServerKeptLocal"/>).
+    /// </summary>
+    private void OnRemoteDeleted(string itemId) => Enqueue(() =>
+    {
+        foreach (var a in _adoptions.Values.Where(a => a.ItemId == itemId && !a.DeletedOnServer).ToList())
+        {
+            var local = _engine.Locked(() => _fs.GetEntry(a.Path));
+            _adoptDue.Remove(itemId, out var due);
+            if (due.Reported is { } reported) Resolve(new LocalProblem(reported, LocalProblemCodes.AdoptFailed));
+            if (local is null)
+            {
+                DropAdoption(a.Path);
+                _engine.ReleaseClaim(a.Path);
+                continue;
+            }
+            SetAdoption(a with { DeletedOnServer = true, Mtime = local.ModifiedTicksUtc, Size = local.Size });
+            _engine.ReleaseClaim(a.Path); // no server item to keep from a second copy any more
+            Report(a.Path, LocalProblemCodes.DeletedOnServerKeptLocal);
+        }
+        return Task.CompletedTask;
+    });
+
+    /// <summary>Releases the claim of <paramref name="path"/>, unless a pending adoption holds it.</summary>
+    private void ReleaseClaim(string path)
+    {
+        if (!_adoptions.ContainsKey(path)) _engine.ReleaseClaim(path);
+    }
+
+    private void Resolve(LocalProblem problem)
+    {
+        try
+        {
+            ProblemResolved?.Invoke(problem);
+        }
+        catch (Exception e)
+        {
+            RaiseError(e);
         }
     }
 
@@ -1045,8 +1123,11 @@ public sealed class LocalChangeProcessor : IDisposable
         var failed = _uploads.Where(u => u.Request.Key == key && u.Seq <= match.Seq).ToList();
         foreach (var u in failed) Forget(u);
         foreach (var path in failed.Where(u => u.Request.ItemId is null).Select(u => u.CurrentPath).Distinct(StringComparer.Ordinal))
-            if (_uploads.All(o => o.CurrentPath != path)) _engine.ReleaseClaim(path);
+            if (_uploads.All(o => o.CurrentPath != path)) ReleaseClaim(path);
         if (_uploads.Any(u => u.Request.Key == key)) return;
+        // An earlier request of the file was uploaded (its adoption is pending): the file is on the server; its newer
+        // content follows as a new version once it is adopted.
+        if (_adoptions.ContainsKey(match.CurrentPath)) return;
         Report(match.CurrentPath, error.Status == HttpStatusCode.Forbidden
             ? LocalProblemCodes.UploadForbidden : LocalProblemCodes.UploadFailed);
     }
@@ -1100,7 +1181,13 @@ public sealed class LocalChangeProcessor : IDisposable
             var stale = match is not null && local is not null
                 && (parentId is null || match.Request.ParentId != parentId || match.Request.Name != name);
             // Stale: Adopt stores the pending move in the same lock, so no remote change moves the file back first.
-            var final = Adopt(path, item, mtime, size, known, keepLocalName: stale, round: null);
+            // Adopted as uploaded (the server may have a newer state by now: the engine applies it afterwards).
+            var uploaded = item with
+            {
+                ParentId = result.Item.ParentId, Name = result.Item.Name, Version = result.Item.Version,
+                Etag = result.Item.Etag, ContentEtag = result.Item.ContentEtag, Size = result.Item.Size,
+            };
+            var final = Adopt(path, uploaded, mtime, size, known, keepLocalName: stale, round: null);
             if (stale && final is not null) Add(new LocalChange(LocalChangeKind.Changed, final)); // a round soon moves it
         }
         else _engine.CompleteReplace(path, item, mtime, size, known);

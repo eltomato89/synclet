@@ -191,6 +191,200 @@ public sealed class LocalChangeProcessorTests : IDisposable
         TakeFailure("access denied");
     }
 
+    private const int PendingAdoptionReport = 5; // LocalChangeProcessor.AdoptReportAfter
+
+    /// <summary>Uploads a new file, completes it as u1 and lets its adoption fail once (on <paramref name="failOn"/>).</summary>
+    private async Task<UploadRequest> PendingAdoptionAsync(string serverName = "neu.txt", string? failOn = null)
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        FailOnce(failOn ?? $"Convert {Top}/{serverName}");
+        _actions.Complete(request, File("u1", Root, serverName, size: 5));
+        await _processor.WhenIdleAsync();
+        Assert.Null(_state.GetByItem("u1"));
+        return request;
+    }
+
+    [Fact]
+    public async Task Pending_adoption_of_a_clean_file_is_reloaded_when_the_server_has_a_newer_version()
+    {
+        await PendingAdoptionAsync();
+        RemoteEdit("u1"); // another device saved v2 meanwhile
+
+        await Settle(5);
+
+        var entry = _state.GetByItem("u1")!;
+        Assert.Equal(2, entry.SyncedVersion);
+        Assert.False(_fs.Find($"{Top}/neu.txt")!.Hydrated); // the uploaded v1 gave way to v2 (it is on the server)
+        Assert.Equal("u1 v2", _fs.ReadText($"{Top}/neu.txt"));
+        Assert.Single(_actions.Calls); // nothing uploaded over v2
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Pending_adoption_of_a_changed_file_uploads_on_the_uploaded_base_when_the_server_has_a_newer_version()
+    {
+        await PendingAdoptionAsync();
+        RemoteEdit("u1");
+        Write($"{Top}/neu.txt", "meine Änderung", LocalChangeKind.Changed);
+
+        await Settle(5);
+
+        Assert.Equal(1, _state.GetByItem("u1")!.SyncedVersion);
+        Assert.Equal([$"Upload {Top}/neu.txt", $"Upload {Top}/neu.txt u1 v1"], _actions.Calls); // a conflict on the server, not an overwrite
+        Assert.Equal("meine Änderung", _fs.ReadText($"{Top}/neu.txt"));
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Pending_adoption_follows_a_remote_move()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        await PendingAdoptionAsync();
+        Open("d1");
+        var old = _view.Items["u1"];
+        var moved = old with { ParentId = "d1" };
+        _view.Items["u1"] = moved;
+        _engine.OnRemoteChanged([new ItemChange(old, moved)]);
+
+        await Settle(5);
+
+        Assert.Equal($"{Top}/Docs/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal("hallo", _fs.ReadText($"{Top}/Docs/neu.txt"));
+        Assert.Equal([$"{Top}/Docs", $"{Top}/Docs/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top).Order(StringComparer.Ordinal));
+        Assert.Single(_actions.Calls);
+        Assert.Empty(_state.PendingAdoptions());
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Pending_adoption_of_an_item_deleted_on_the_server_keeps_the_file_local()
+    {
+        await PendingAdoptionAsync();
+        var old = _view.Items["u1"];
+        _view.Items.Remove("u1");
+        _engine.OnRemoteChanged([new ItemChange(old, null)]);
+
+        await Settle(30);
+
+        Assert.Equal("hallo", _fs.ReadText($"{Top}/neu.txt"));
+        Assert.Null(_fs.Find($"{Top}/neu.txt")!.PlaceholderId);
+        Assert.Single(_actions.Calls); // not uploaded again by itself
+        Assert.Equal([new LocalProblem($"{Top}/neu.txt", LocalProblemCodes.DeletedOnServerKeptLocal)], _problems);
+
+        Restart();
+        await _processor.ScanAsync();
+        await Settle(5);
+        Assert.Single(_actions.Calls); // not after a restart either
+
+        Write($"{Top}/neu.txt", "wieder da", LocalChangeKind.Changed);
+        await Settle(3);
+        Assert.Equal([$"Upload {Top}/neu.txt", $"Upload {Top}/neu.txt"], _actions.Calls); // changed: a new item
+        Assert.Single(_problems);
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Pending_adoption_holds_its_claim_when_a_later_request_of_the_file_fails()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        Write($"{Top}/neu.txt", "hallo, mehr", LocalChangeKind.Changed);
+        await Settle(2);
+        Assert.Equal(2, _actions.Uploads.Count);
+        FailOnce($"Move {Top}/neu.txt -> {Top}/neu 2.txt");
+
+        _actions.Complete(_actions.Uploads[0], File("u1", Root, "neu 2.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        _actions.FailUpload(_actions.Uploads[1], new SyncApiException(0, null, "offline", null, null));
+        await _processor.WhenIdleAsync();
+        RemoteEdit("u1");
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top)); // no second copy
+        Assert.DoesNotContain(_problems, p => p.Code == LocalProblemCodes.UploadFailed); // it is on the server
+        await Settle(5);
+        var entry = _state.GetByItem("u1")!;
+        Assert.Equal($"{Top}/neu 2.txt", entry.Path);
+        Assert.Equal("hallo, mehr", _fs.ReadText(entry.Path));
+        Assert.Equal($"Upload {Top}/neu 2.txt u1 v1", _actions.Calls[^1]); // the newer content follows as a new version
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Pending_adoption_whose_rename_failed_is_claimed_under_the_server_name_too()
+    {
+        await PendingAdoptionAsync("neu 2.txt", failOn: $"Move {Top}/neu.txt -> {Top}/neu 2.txt");
+        RemoteEdit("u1");
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top)); // no "neu 2.txt" placeholder
+        await Settle(5);
+        Assert.Equal($"{Top}/neu 2.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal([$"{Top}/neu 2.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        TakeFailure("access denied");
+    }
+
+    [Fact]
+    public async Task Adoption_failing_again_and_again_is_reported_once_and_cleared_on_success()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        var failing = true;
+        var attempts = 0;
+        _ph.FailCall = c =>
+        {
+            if (c != $"Convert {Top}/neu.txt") return null;
+            attempts++;
+            return failing ? new IOException("access denied") : null;
+        };
+        var resolved = new List<LocalProblem>();
+        _processor.ProblemResolved += resolved.Add;
+
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        await Settle(2 + 4 + 8 + 30 + 15); // 5 attempts (each a round after its delay)
+        Assert.Equal(PendingAdoptionReport, attempts);
+        Assert.Equal([new LocalProblem($"{Top}/neu.txt", LocalProblemCodes.AdoptFailed)], _problems);
+        await Settle(200); // retried every minute, reported once
+        Assert.True(attempts >= PendingAdoptionReport + 3);
+        Assert.Single(_problems);
+        Assert.Null(_state.GetByItem("u1"));
+
+        failing = false;
+        await Settle(61);
+
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal([new LocalProblem($"{Top}/neu.txt", LocalProblemCodes.AdoptFailed)], resolved);
+        Assert.Single(_actions.Calls);
+        _failures.RemoveAll(f => f.Contains("access denied", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Pending_adoption_waits_while_its_item_is_missing_from_the_mirror()
+    {
+        await PendingAdoptionAsync();
+        var item = _view.Items["u1"];
+        _view.Items.Remove("u1"); // not in the mirror for a while (no delete reported)
+
+        await Settle(40);
+        Assert.Single(_state.PendingAdoptions());
+        Assert.Single(_actions.Calls);
+
+        _view.Items["u1"] = item;
+        await Settle(40);
+
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Empty(_state.PendingAdoptions());
+        Assert.Single(_actions.Calls);
+        TakeFailure("access denied");
+    }
+
     /// <summary>The next provider call with this text throws once (access denied).</summary>
     private void FailOnce(string call)
     {

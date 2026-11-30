@@ -17,6 +17,8 @@
   <data name="LocalProblem_space_removed_local_files" xml:space="preserve"><value>The space is no longer available. This item was changed or created on this device and stays here, but it is no longer synced.</value></data>
   <data name="LocalProblem_upload_forbidden" xml:space="preserve"><value>The server refused the upload (no permission) – the file stays on this device only. Saving it again tries again.</value></data>
   <data name="LocalProblem_upload_failed" xml:space="preserve"><value>The upload failed – the file stays on this device only. Saving it again tries again.</value></data>
+  <data name="LocalProblem_deleted_on_server_kept_local" xml:space="preserve"><value>The item was deleted on the server right after it was uploaded from here. The file stays on this device; it is uploaded again only when you change it.</value></data>
+  <data name="LocalProblem_adopt_failed" xml:space="preserve"><value>The file is on the server, but could not be linked to it here (file open or access denied) – it is tried again every minute.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>The change was not synced ({0}).</value></data>
   <data name="Start_Failed" xml:space="preserve"><value>The account could not be started. Details are in the log.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>The account is still starting.</value></data>
