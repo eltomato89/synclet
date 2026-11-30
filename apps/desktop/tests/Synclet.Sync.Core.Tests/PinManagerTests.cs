@@ -1,6 +1,7 @@
 using System.Globalization;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Hosting;
 using Synclet.Sync.Core.State;
 using Synclet.Sync.Core.Tests.Fakes;
 
@@ -276,6 +277,68 @@ public sealed class PinManagerTests : IDisposable
 
         Assert.Empty(found);
         Assert.Empty(_server.Calls);
+    }
+
+    [Fact]
+    public async Task Local_changes_need_no_content()
+    {
+        var a = _server.AddFolder("root", "A");
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        _host.Clear();
+        var uploaded = _server.AddFile(a.Id, "eigen.txt", "lokal");
+
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, uploaded, null)], Ct);
+
+        var change = Assert.Single(_host.Changes);
+        Assert.True(change.Local);
+        Assert.Empty(_pins.FilesNeedingContent(_host.Changes));
+        // The same change as a remote one (the server version after an upload conflict) needs content.
+        Assert.Equal([uploaded.Id], _pins.FilesNeedingContent([change with { Local = false }]));
+    }
+
+    [Fact]
+    public async Task Local_move_of_a_file_into_a_pin_needs_content()
+    {
+        var a = _server.AddFolder("root", "A");
+        var f = _server.AddFile("root", "f.txt", "x"); // not pinned: may be dehydrated locally
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        _host.Clear();
+        var moved = await _server.PatchItemAsync(f.Id, null, a.Id, null, Ct);
+
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, moved, null)], Ct);
+
+        var change = Assert.Single(_host.Changes);
+        Assert.True(change.Local);
+        Assert.Equal([f.Id], _pins.FilesNeedingContent(_host.Changes));
+    }
+
+    [Fact]
+    public async Task Expand_skips_a_folder_that_left_the_mirror_meanwhile()
+    {
+        var a = _server.AddFolder("root", "A");
+        var elsewhere = _server.AddFolder("root", "Woanders"); // stored, never listed
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        var c1 = _server.AddFolder(a.Id, "C1");
+        var c2 = _server.AddFolder(c1.Id, "C2");
+        var c3 = _server.AddFolder(c1.Id, "C3");
+        var f = _server.AddFile(c2.Id, "f.txt");
+        _host.Clear();
+        await DrainAsync();
+        _server.BeforeCall = call =>
+        {
+            if (call != $"children {c2.Id}") return;
+            // Meanwhile C3 moved below a folder that is not listed (as a concurrent drain would apply it).
+            _server.Move(c3.Id, elsewhere.Id);
+            _db.DeleteSubtree(c3.Id);
+        };
+
+        var found = await _pins.ExpandPinsAsync(_host.Changes, Ct);
+
+        Assert.Equal([f.Id], found);
+        Assert.Null(_db.GetItem(c3.Id));
     }
 
     [Fact]

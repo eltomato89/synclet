@@ -94,7 +94,10 @@ public sealed class PinManager
     /// <summary>
     /// Ids of the files in <paramref name="changes"/> whose content the platform must fetch: new files, files with a
     /// new <c>version</c> and files moved into a pin from outside, each below a pin. Renames and moves within a pin
-    /// need nothing. Files of newly listed folders are not part of the changes, see <see cref="ExpandPinsAsync"/>.
+    /// need nothing. New content from a local change (<see cref="ItemChange.Local"/>: this client's own write, e.g. an
+    /// uploaded file) needs nothing either: the platform holds it already; a local move of a file into a pin from
+    /// outside does (the file may be dehydrated). Files of newly listed folders are not part of the changes, see
+    /// <see cref="ExpandPinsAsync"/>.
     /// </summary>
     public IReadOnlyList<string> FilesNeedingContent(IReadOnlyList<ItemChange> changes)
     {
@@ -103,7 +106,10 @@ public sealed class PinManager
         foreach (var c in changes)
         {
             if (c.New is not { IsFolder: false } file || !IsPinned(file.Id, pins)) continue;
-            if (c.Old is null || ContentChanged(c.Old, file) || !WasPinned(c.Old, pins)) result.Add(file.Id);
+            var newContent = c.Old is null || ContentChanged(c.Old, file);
+            // A local write's new content is on disk already; a local move into the pin may still be dehydrated.
+            if (c.Local && newContent) continue;
+            if (newContent || !WasPinned(c.Old!, pins)) result.Add(file.Id);
         }
         return result;
     }
@@ -162,7 +168,7 @@ public sealed class PinManager
     }
 
     /// <summary>
-    /// Lists the folder and every subfolder. Files are collected (into <paramref name="found"/> when given) when
+    /// Lists the folder and every subfolder (a folder that left the mirror meanwhile is skipped). Files are collected (into <paramref name="found"/> when given) when
     /// <paramref name="collectAll"/> or when their folder was not listed before this walk.
     /// </summary>
     private async Task WalkAsync(string folderId, bool collectAll, List<string>? found, CancellationToken ct)
@@ -173,9 +179,18 @@ public sealed class PinManager
             var wasListed = _db.GetItem(entry.Id) is { Listed: true };
             var collect = entry.CollectAll || !wasListed;
             // Listed folders are enumerated locally; only unlisted ones (or an unstored space root) hit the server.
-            var children = wasListed
-                ? _db.GetChildren(entry.Id)
-                : await _sync.ListChildrenAsync(entry.Id, ct).ConfigureAwait(false);
+            IReadOnlyList<ItemRecord> children;
+            try
+            {
+                children = wasListed
+                    ? _db.GetChildren(entry.Id)
+                    : await _sync.ListChildrenAsync(entry.Id, ct).ConfigureAwait(false);
+            }
+            catch (InvalidOperationException) when (_db.GetItem(entry.Id) is null)
+            {
+                // Left the mirror meanwhile (deleted, or moved below a folder that is not listed): nothing to complete.
+                continue;
+            }
             foreach (var child in children)
             {
                 if (child.IsFolder) queue.Enqueue((child.Id, collect));

@@ -10,6 +10,12 @@ public sealed class HoldingApi(FakeSyncServer inner) : ISyncApi
 {
     public Func<string, ChangesPage, Task>? AfterChanges { get; set; }
 
+    /// <summary>Awaited before an upload is passed on, with the caller's progress (to report and hold).</summary>
+    public Func<IProgress<long>?, Task>? BeforeUpload { get; set; }
+
+    /// <summary>The <c>If-Match</c> of every <c>PATCH</c> and <c>DELETE</c>, e.g. <c>patch d_0002 t…</c>.</summary>
+    public List<string> IfMatches { get; } = [];
+
     public async Task<ChangesPage> GetChangesAsync(string spaceId, string cursor, CancellationToken ct = default)
     {
         var page = await inner.GetChangesAsync(spaceId, cursor, ct);
@@ -28,13 +34,24 @@ public sealed class HoldingApi(FakeSyncServer inner) : ISyncApi
     public Task<SyncItem> ReplaceContentAsync(string id, string ifMatch, Stream content, long length,
         DateTimeOffset? modifiedAt, IProgress<long>? progress, CancellationToken ct = default) =>
         inner.ReplaceContentAsync(id, ifMatch, content, length, modifiedAt, progress, ct);
-    public Task<SyncItem> UploadNewAsync(string parentId, string name, Stream content, long length,
-        DateTimeOffset? modifiedAt, string onConflict, IProgress<long>? progress, CancellationToken ct = default) =>
-        inner.UploadNewAsync(parentId, name, content, length, modifiedAt, onConflict, progress, ct);
+    public async Task<SyncItem> UploadNewAsync(string parentId, string name, Stream content, long length,
+        DateTimeOffset? modifiedAt, string onConflict, IProgress<long>? progress, CancellationToken ct = default)
+    {
+        if (BeforeUpload is { } hook) await hook(progress);
+        return await inner.UploadNewAsync(parentId, name, content, length, modifiedAt, onConflict, progress, ct);
+    }
     public Task<SyncItem> CreateFolderAsync(string parentId, string name, string onConflict, CancellationToken ct = default) =>
         inner.CreateFolderAsync(parentId, name, onConflict, ct);
-    public Task<SyncItem> PatchItemAsync(string id, string? name, string? parentId, string? ifMatch, CancellationToken ct = default) =>
-        inner.PatchItemAsync(id, name, parentId, ifMatch, ct);
-    public Task DeleteItemAsync(string id, string? ifMatch, CancellationToken ct = default) => inner.DeleteItemAsync(id, ifMatch, ct);
+    public Task<SyncItem> PatchItemAsync(string id, string? name, string? parentId, string? ifMatch, CancellationToken ct = default)
+    {
+        lock (IfMatches) IfMatches.Add($"patch {id} {ifMatch ?? "-"}");
+        return inner.PatchItemAsync(id, name, parentId, ifMatch, ct);
+    }
+
+    public Task DeleteItemAsync(string id, string? ifMatch, CancellationToken ct = default)
+    {
+        lock (IfMatches) IfMatches.Add($"delete {id} {ifMatch ?? "-"}");
+        return inner.DeleteItemAsync(id, ifMatch, ct);
+    }
     public Task UnregisterCurrentDeviceAsync(CancellationToken ct = default) => inner.UnregisterCurrentDeviceAsync(ct);
 }

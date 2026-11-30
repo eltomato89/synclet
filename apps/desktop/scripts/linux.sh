@@ -26,6 +26,11 @@ if [ -n "$platform" ]; then
   env=(-e "SYNCLET_ARTIFACTS=/src/apps/desktop/out/artifacts-${platform//\//-}")
 fi
 
+# Live server tests: pass the variables through when set (see README).
+for v in SYNCLET_LIVE_URL SYNCLET_LIVE_TOKEN; do
+  if [ -n "${!v:-}" ]; then env+=(-e "$v"); fi
+done
+
 docker build -q ${plat[@]+"${plat[@]}"} -t "$image" -f "$dockerfile" "$here" >/dev/null
 
 exec docker run --rm -i ${plat[@]+"${plat[@]}"} ${env[@]+"${env[@]}"} \

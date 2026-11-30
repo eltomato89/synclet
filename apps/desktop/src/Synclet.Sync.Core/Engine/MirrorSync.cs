@@ -618,12 +618,20 @@ public sealed class MirrorSync
 
     /// <summary>
     /// Applies what a write request of this client answered (the created, moved or uploaded item, or a deletion)
-    /// at once, instead of waiting for the next drain, and reports it to the host like a remote change. Upserts
-    /// follow the drain rules (kept only below listed folders); a delete of an unknown id is ignored. The later
-    /// drain sees the same entries again and reports nothing new. A drain that fetched before this write does not
-    /// overwrite it (it skips the written ids; the next drain applies their journal entries).
+    /// at once, instead of waiting for the next drain, and reports it to the host with
+    /// <see cref="ItemChange.Local"/> set. Upserts follow the drain rules (kept only below listed folders); a delete
+    /// of an unknown id is ignored. The later drain sees the same entries again and reports nothing new. A drain
+    /// that fetched before this write does not overwrite it (it skips the written ids; the next drain applies their
+    /// journal entries).
     /// </summary>
-    public async Task ApplyAsync(IReadOnlyList<SyncChange> changes, CancellationToken ct = default)
+    public Task ApplyAsync(IReadOnlyList<SyncChange> changes, CancellationToken ct = default) => ApplyAsync(changes, true, ct);
+
+    /// <summary>
+    /// Like <see cref="ApplyAsync(IReadOnlyList{SyncChange}, CancellationToken)"/>; <paramref name="local"/> false
+    /// reports the changes as remote ones (<see cref="ItemChange.Local"/> false): the server state of an upload
+    /// conflict, whose content the platform must fetch.
+    /// </summary>
+    public async Task ApplyAsync(IReadOnlyList<SyncChange> changes, bool local, CancellationToken ct = default)
     {
         try
         {
@@ -646,7 +654,7 @@ public sealed class MirrorSync
                             }
                         }
                     });
-                    Enqueue(reported);
+                    Enqueue(local ? reported.Select(c => c with { Local = true }).ToList() : reported);
                 }
             }
         }
