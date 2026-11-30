@@ -88,6 +88,7 @@ public sealed class LocalState : IDisposable
               seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, item_id TEXT NULL, parent_id TEXT NULL,
               name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL, mtime INTEGER NOT NULL,
               size INTEGER NOT NULL, current_path TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_moves(item_id TEXT PRIMARY KEY, path TEXT NOT NULL);
             """);
     }
 
@@ -172,6 +173,8 @@ public sealed class LocalState : IDisposable
         var moved = Subtree(from);
         RemoveSubtree(from);
         foreach (var e in moved) Upsert(e with { Path = RelPath.Rebase(e.Path, from, to) });
+        foreach (var (id, path) in PendingMoves())
+            if (RelPath.IsSameOrDescendant(path, from)) SetPendingMove(id, RelPath.Rebase(path, from, to));
     });
 
     /// <summary>
@@ -234,6 +237,42 @@ public sealed class LocalState : IDisposable
 
     public void SetPopulated(string path, bool populated) =>
         Exec("UPDATE entries SET populated=$v WHERE path=$p", ("$v", populated ? 1 : 0), ("$p", path));
+
+    // ----- pending local moves -----
+
+    /// <summary>
+    /// Remembers that the server item <paramref name="itemId"/> is to be moved to the local item at
+    /// <paramref name="path"/> (its file was renamed or moved while it was uploaded). The target follows
+    /// <see cref="Rebase"/> (a folder above it moved); the engine does not move or rename the item meanwhile.
+    /// </summary>
+    public void SetPendingMove(string itemId, string path) =>
+        Exec("INSERT INTO pending_moves(item_id, path) VALUES($i, $p) ON CONFLICT(item_id) DO UPDATE SET path=excluded.path",
+            ("$i", itemId), ("$p", path));
+
+    /// <summary>The target of the pending local move of <paramref name="itemId"/>, or null.</summary>
+    public string? PendingMove(string itemId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT path FROM pending_moves WHERE item_id=$i", [("$i", itemId)]);
+            return cmd.ExecuteScalar() as string;
+        }
+    }
+
+    /// <summary>All pending local moves, ordered by item id.</summary>
+    public IReadOnlyList<(string ItemId, string Path)> PendingMoves()
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT item_id, path FROM pending_moves ORDER BY item_id", []);
+            using var r = cmd.ExecuteReader();
+            var list = new List<(string, string)>();
+            while (r.Read()) list.Add((r.GetString(0), r.GetString(1)));
+            return list;
+        }
+    }
+
+    public void RemovePendingMove(string itemId) => Exec("DELETE FROM pending_moves WHERE item_id=$i", ("$i", itemId));
 
     // ----- infrastructure -----
 

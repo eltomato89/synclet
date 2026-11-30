@@ -21,6 +21,11 @@ public interface IAccountActions
     /// <summary>Moves an item (with its subtree) to the trash of its space.</summary>
     Task DeleteAsync(string id, CancellationToken ct = default);
 
-    /// <summary>An upload finished (on any thread).</summary>
+    /// <summary>
+    /// An upload finished (on any thread). Contract: raised synchronously inside the upload queue's <c>completed</c>
+    /// callback, before the queue row is removed, and after the runtime applied the result to its mirror (and reported
+    /// it as a remote change). <see cref="LocalChangeProcessor"/> relies on this to tell a finished request from one the
+    /// queue dropped.
+    /// </summary>
     event Action<UploadResult>? UploadCompleted;
 }

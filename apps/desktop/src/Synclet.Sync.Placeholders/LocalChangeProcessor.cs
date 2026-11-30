@@ -30,6 +30,16 @@ namespace Synclet.Sync.Placeholders;
 /// (its content became a conflict copy, which arrives as a remote change) reloads the server version into the file.
 /// </summary>
 /// <remarks>
+/// <b>Contract with the runtime:</b> <see cref="IAccountActions.UploadCompleted"/> is raised synchronously inside the
+/// upload queue's <c>completed</c> callback, before the queue row is removed (so a key without a row and without a
+/// completion one round later was dropped), and after the runtime applied the uploaded item to its mirror (so
+/// <see cref="IAccountView.GetItem"/> already returns it).
+/// <para>
+/// A file renamed or moved while its new-file upload ran keeps the user's name and place: its item is adopted there and
+/// a <b>pending local move</b> to that place is stored (<see cref="LocalState.PendingMove"/>, persisted). The engine
+/// does not move or rename the item meanwhile; the processor sends the move to the stored target (following later
+/// local renames), creating a missing parent folder first, and then removes it.
+/// </para>
 /// <see cref="Add"/> may be called from any thread. All evaluation runs one round at a time (rounds and upload
 /// completions are chained); disk and state are read and changed under the engine lock, server calls run outside
 /// it. Transient server failures are retried after <see cref="RetryDelay"/>; a rename that cannot be sent yet is
@@ -47,8 +57,12 @@ public sealed class LocalChangeProcessor : IDisposable
     /// is a real rename; one it refuses is reported (the file is not deleted on the server).
     /// </summary>
     public static readonly TimeSpan PendingReplaceLimit = TimeSpan.FromSeconds(60);
-    /// <summary>How often a moved file whose request is still queued is checked (its completion moves the item).</summary>
+    /// <summary>
+    /// How soon a moved file whose request is still queued is checked again (its completion moves the item). The
+    /// interval doubles while the request stays queued (blocked or backed off), up to <see cref="QueuedPollMax"/>.
+    /// </summary>
     public static readonly TimeSpan QueuedPoll = TimeSpan.FromSeconds(5);
+    public static readonly TimeSpan QueuedPollMax = TimeSpan.FromSeconds(60);
 
     private const int Key = 0; // one debounce key: a round evaluates every pending path together
 
@@ -82,10 +96,12 @@ public sealed class LocalChangeProcessor : IDisposable
     private readonly HashSet<string> _reportedHolds = new(StringComparer.Ordinal);
     /// <summary>Keys of new-file requests no longer in the queue whose completion may still be on its way (one round).</summary>
     private readonly HashSet<string> _suspect = new(StringComparer.Ordinal);
-    /// <summary>Adopted items whose file was renamed or moved while uploading: moved on the server to the file.</summary>
-    private readonly HashSet<string> _pendingMoves = new(StringComparer.Ordinal);
     /// <summary>Keys of requests forgotten because their file moved where it may not sync → where it went.</summary>
     private readonly Dictionary<string, string> _orphaned = new(StringComparer.Ordinal);
+    /// <summary>Orphaned keys no longer in the queue whose completion may still be on its way (one round).</summary>
+    private readonly HashSet<string> _orphanSuspect = new(StringComparer.Ordinal);
+    /// <summary>Keys polled with <see cref="_isQueued"/> → current interval and when the next check is due.</summary>
+    private readonly Dictionary<string, (TimeSpan Delay, DateTimeOffset Due)> _polls = new(StringComparer.Ordinal);
     /// <summary>Queued uploads waiting for their completion (persisted in <see cref="LocalState"/>), oldest first.</summary>
     private readonly List<QueuedUpload> _uploads;
 
@@ -96,7 +112,10 @@ public sealed class LocalChangeProcessor : IDisposable
     /// (their completion was lost) are forgotten and the files evaluated again; queuing them again is safe, the queue
     /// resolves an upload to identical content on the server. While running it tells a request that is still queued
     /// from one that finished (its completion follows) or was dropped. The runtime must raise
-    /// <see cref="IAccountActions.UploadCompleted"/> before it removes the queue row.
+    /// <see cref="IAccountActions.UploadCompleted"/> synchronously inside the upload queue's <c>completed</c> callback,
+    /// before the row is removed, and must have applied the result to its mirror before raising it (see
+    /// <see cref="IAccountActions.UploadCompleted"/>). A key that is gone from the queue without a completion one round
+    /// later counts as dropped.
     /// </param>
     public LocalChangeProcessor(ILocalFileSystem fs, PlaceholderEngine engine, LocalState state, IAccountView view,
         IAccountActions actions, Func<string, string> fullPath, Func<string, bool> isQueued, TimeProvider? time = null)
@@ -280,7 +299,8 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         await MissingAsync(round).ConfigureAwait(false);
         await CreatesAsync(round).ConfigureAwait(false);
-        foreach (var id in _pendingMoves.ToList())
+        SweepOrphans(round);
+        foreach (var (id, _) in _engine.Locked(() => _state.PendingMoves()))
             await Guarded(id, round, () => PendingMoveAsync(id, round)).ConfigureAwait(false);
         foreach (var path in round.Touched.Order(StringComparer.Ordinal).ToList())
             await Guarded(path, round, () => ModifiedAsync(path, round)).ConfigureAwait(false);
@@ -354,6 +374,20 @@ public sealed class LocalChangeProcessor : IDisposable
         if (!decision.Allowed)
         {
             Undo(to, from, decision.Reason!, round);
+            return;
+        }
+
+        if (_engine.Locked(() => _state.PendingMove(entry.ItemId!)) is not null)
+        {
+            // Its move to the file is not sent yet: the target follows the file (Rebase), one move goes out below.
+            _engine.Locked(() =>
+            {
+                _state.Rebase(from, to);
+                _state.Upsert(_state.Get(to)! with { LocalName = RelPath.Name(to) });
+                return 0;
+            });
+            Resolved(from);
+            Requeue(from, to, round);
             return;
         }
 
@@ -755,10 +789,10 @@ public sealed class LocalChangeProcessor : IDisposable
                 // earlier one may have finished already, its completion not yet here). Its completion moves the
                 // item to the file instead (CompleteAsync); a new request is queued only once the earlier one is
                 // known to be dropped: gone from the queue and still no completion one round later.
-                if (_isQueued(key))
+                if (StillQueued(key, round))
                 {
                     _suspect.Remove(key);
-                    Recheck(path, round, QueuedPoll);
+                    _recheck.Add(path);
                     return;
                 }
                 if (_suspect.Add(key))
@@ -785,6 +819,53 @@ public sealed class LocalChangeProcessor : IDisposable
         _uploads.Add(_state.AddUpload(request, local.ModifiedTicksUtc, local.Size, path));
     }
 
+    /// <summary>
+    /// Whether the queue still holds <paramref name="key"/>, asked at most every poll interval (doubling while it
+    /// stays queued, see <see cref="QueuedPollMax"/>; before the next check is due it counts as still queued). The
+    /// round wakes for the next check.
+    /// </summary>
+    private bool StillQueued(string key, Round round)
+    {
+        var known = _polls.TryGetValue(key, out var poll);
+        if (known && round.Now < poll.Due)
+        {
+            round.Wake(poll.Due);
+            return true;
+        }
+        if (!_isQueued(key))
+        {
+            _polls.Remove(key);
+            return false;
+        }
+        var delay = known ? Min(poll.Delay * 2, QueuedPollMax) : QueuedPoll;
+        _polls[key] = (delay, round.Now + delay);
+        round.Wake(round.Now + delay);
+        return true;
+    }
+
+    /// <summary>
+    /// Orphaned keys (<see cref="_orphaned"/>) whose request the queue dropped (gone, and no completion one round
+    /// later) are forgotten, so a later completion of the same key is not reported.
+    /// </summary>
+    private void SweepOrphans(Round round)
+    {
+        foreach (var key in _orphaned.Keys.ToList())
+        {
+            if (StillQueued(key, round))
+            {
+                _orphanSuspect.Remove(key);
+                continue;
+            }
+            if (_orphanSuspect.Add(key))
+            {
+                round.Wake(round.Now + Quiet);
+                continue;
+            }
+            _orphanSuspect.Remove(key);
+            _orphaned.Remove(key);
+        }
+    }
+
     private void Recheck(string path, Round round, TimeSpan after)
     {
         _recheck.Add(path);
@@ -803,6 +884,7 @@ public sealed class LocalChangeProcessor : IDisposable
     {
         var key = result.Request.Key;
         _suspect.Remove(key);
+        _polls.Remove(key);
         var mine = _uploads.Where(u => u.Request.Key == key).ToList();
         // The completed request: same key and file path, same item (a new file's request may have been pointed at
         // the uploaded item by the queue), the uploaded size. Older ones of the key are done or were replaced.
@@ -817,6 +899,7 @@ public sealed class LocalChangeProcessor : IDisposable
             // already has its placeholder from the remote change: nothing to adopt.
             if (_orphaned.Remove(key, out var movedTo))
             {
+                _orphanSuspect.Remove(key);
                 Report(movedTo, LocalProblemCodes.UploadedBeforeMove);
                 return;
             }
@@ -838,12 +921,9 @@ public sealed class LocalChangeProcessor : IDisposable
             var name = WindowsNames.ToServer(RelPath.Name(path));
             var stale = match is not null && local is not null
                 && (parentId is null || match.Request.ParentId != parentId || match.Request.Name != name);
+            // Stale: Adopt stores the pending move in the same lock, so no remote change moves the file back first.
             var final = _engine.Adopt(path, item, mtime, size, known, keepLocalName: stale);
-            if (stale && final is not null)
-            {
-                _pendingMoves.Add(item.Id);
-                Add(new LocalChange(LocalChangeKind.Changed, final)); // a round soon moves it
-            }
+            if (stale && final is not null) Add(new LocalChange(LocalChangeKind.Changed, final)); // a round soon moves it
         }
         else _engine.CompleteReplace(path, item, mtime, size, known);
 
@@ -853,60 +933,77 @@ public sealed class LocalChangeProcessor : IDisposable
     }
 
     /// <summary>
-    /// Moves an adopted item to where its file is now (renamed or moved while uploading); a new parent folder is
-    /// created first. Kept for the next round while that fails for now.
+    /// Moves an adopted item to the stored target of its pending local move (where its file was renamed or moved
+    /// while uploading; never the path the engine may have changed since). A new parent folder is created first. Kept
+    /// for the next round while that fails for now.
     /// </summary>
     private async Task PendingMoveAsync(string id, Round round)
     {
-        var (entry, local) = _engine.Locked(() => _state.GetByItem(id) is { } e ? (e, _fs.GetEntry(e.Path)) : (null, null));
-        if (entry is null || local is null || _view.GetItem(id) is not { } item)
+        var (target, entry, local) = _engine.Locked(() =>
         {
-            _pendingMoves.Remove(id); // gone: the delete (or remote change) takes over
+            var t = _state.PendingMove(id);
+            return (t, _state.GetByItem(id), t is null ? null : _fs.GetEntry(t));
+        });
+        if (target is null) return;
+        if (entry is null || _view.GetItem(id) is not { } item)
+        {
+            DropPendingMove(id); // gone: the delete (or remote change) takes over
             return;
         }
-        var path = entry.Path;
-        var decision = Policy.CanWrite(path);
+        if (local is null)
+        {
+            if (!IsHeld(target, round)) DropPendingMove(id); // a held rename above it explains its absence
+            return;
+        }
+        var decision = Policy.CanWrite(target);
         if (!decision.Allowed)
         {
-            _pendingMoves.Remove(id);
-            Report(path, decision.Reason!);
+            DropPendingMove(id);
+            Report(target, decision.Reason!);
             return;
         }
-        var (parentId, retry) = await EnsureFolderAsync(RelPath.Parent(path), round).ConfigureAwait(false);
+        var (parentId, retry) = await EnsureFolderAsync(RelPath.Parent(target), round).ConfigureAwait(false);
         if (parentId is null)
         {
             if (retry) return; // EnsureFolderAsync scheduled the retry
-            _pendingMoves.Remove(id);
-            Report(path, LocalProblemCodes.MoveFailed);
+            DropPendingMove(id);
+            Report(target, LocalProblemCodes.MoveFailed);
             return;
         }
-        var name = WindowsNames.ToServer(RelPath.Name(path));
+        var name = WindowsNames.ToServer(RelPath.Name(target));
         if (item.ParentId == parentId && item.Name == name)
         {
-            _pendingMoves.Remove(id);
+            DropPendingMove(id, item.Name);
             return;
         }
+        ItemRecord moved;
         try
         {
-            var moved = await _actions.MoveAsync(id, item.ParentId != parentId ? parentId : null,
+            moved = await _actions.MoveAsync(id, item.ParentId != parentId ? parentId : null,
                 item.Name != name ? name : null).ConfigureAwait(false);
-            _pendingMoves.Remove(id);
-            _engine.Locked(() =>
-            {
-                if (_state.GetByItem(id) is { } e && e.ServerName != moved.Name) _state.Upsert(e with { ServerName = moved.Name });
-                return 0;
-            });
         }
         catch (Exception e) when (IsPermanent(e))
         {
-            _pendingMoves.Remove(id);
-            Report(path, e is SyncApiException { Status: HttpStatusCode.Conflict } ? LocalProblemCodes.NameConflict : LocalProblemCodes.MoveFailed);
+            DropPendingMove(id);
+            Report(target, e is SyncApiException { Status: HttpStatusCode.Conflict } ? LocalProblemCodes.NameConflict : LocalProblemCodes.MoveFailed);
+            return;
         }
         catch (Exception)
         {
             round.Wake(round.Now + RetryDelay); // offline: the next round tries again
+            return;
         }
+        DropPendingMove(id, moved.Name);
     }
+
+    /// <summary>The pending move of <paramref name="id"/> is done or given up; <paramref name="serverName"/>: its name now.</summary>
+    private void DropPendingMove(string id, string? serverName = null) => _engine.Locked(() =>
+    {
+        _state.RemovePendingMove(id);
+        if (serverName is not null && _state.GetByItem(id) is { } e && e.ServerName != serverName)
+            _state.Upsert(e with { ServerName = serverName });
+        return 0;
+    });
 
     private static ItemRecord ToRecord(SyncItem i) =>
         new(i.Id, i.SpaceId ?? SyncIds.PersonalSpace, i.ParentId, i.Name, i.IsFolder, i.Size, i.Version, i.Etag,
@@ -951,6 +1048,8 @@ public sealed class LocalChangeProcessor : IDisposable
     private static int Depth(string path) => path.Count(c => c == '/');
 
     private static TimeSpan Max(TimeSpan a, TimeSpan b) => a > b ? a : b;
+
+    private static TimeSpan Min(TimeSpan a, TimeSpan b) => a < b ? a : b;
 
     /// <summary>The server refused for good (a 4xx other than auth, timeout, lock and rate limit).</summary>
     private static bool IsPermanent(Exception e) =>

@@ -33,7 +33,8 @@ namespace Synclet.Sync.Placeholders;
 /// registered in <see cref="Echoes"/>, so the events Windows reports for it are not taken for user changes. A local
 /// file being uploaded as a new item is <i>claimed</i>: a remote item that would get its name is not given a
 /// placeholder until the upload adopted the local file (or gave up), so the upload's own echo does not create a
-/// second copy next to the file.
+/// second copy next to the file. An item with a pending local move (<see cref="LocalState.PendingMove"/>: its file was
+/// renamed or moved while it was uploaded) is not moved or renamed by remote changes until the processor sent the move.
 /// </para>
 /// </remarks>
 public sealed class PlaceholderEngine : ISyncHost
@@ -246,14 +247,10 @@ public sealed class PlaceholderEngine : ISyncHost
         if (item.ParentId is null) return; // space roots follow the space list
         var entry = _state.GetByItem(item.Id);
         var parent = _state.GetByItem(item.ParentId);
-        if (parent is not { IsFolder: true, Populated: true })
-        {
-            if (entry is not null) RemoveLocal(entry.Path, batch);
-            return;
-        }
+        var parentShown = parent is { IsFolder: true, Populated: true };
         if (entry is null)
         {
-            if (SkipClaimed(parent.Path, item)) return;
+            if (!parentShown || SkipClaimed(parent!.Path, item)) return;
             var (info, created) = Plan(parent, item, readOnlySpaces, batch);
             _ph.Create(parent.Path, info);
             var stamp = Stamp(created.Path, info);
@@ -263,8 +260,18 @@ public sealed class PlaceholderEngine : ISyncHost
             return;
         }
 
-        if (RelPath.Parent(entry.Path) != parent.Path || entry.ServerName != item.Name)
-            entry = Rename(entry, parent.Path, item.Name, item.Id, batch);
+        // The user moved or renamed the item while it was uploaded and the processor has not sent that yet: the local
+        // place wins, only content and version follow the server.
+        if (_state.PendingMove(item.Id) is null)
+        {
+            if (!parentShown)
+            {
+                RemoveLocal(entry.Path, batch);
+                return;
+            }
+            if (RelPath.Parent(entry.Path) != parent!.Path || entry.ServerName != item.Name)
+                entry = Rename(entry, parent.Path, item.Name, item.Id, batch);
+        }
 
         var readOnly = readOnlySpaces.Contains(item.SpaceId);
         if (old is not null && old.SpaceId != item.SpaceId && readOnlySpaces.Contains(old.SpaceId) != readOnly)
@@ -487,8 +494,10 @@ public sealed class PlaceholderEngine : ISyncHost
     /// that is not on the server; its next upload converts it. A placeholder the engine made for the item meanwhile is
     /// removed. Returns the final path, or null when the local item is gone.
     /// </summary>
-    /// <param name="keepLocalName">The file moved or was renamed after its request was queued: it keeps its name (the
-    /// caller moves the server item to it) instead of taking the server's name.</param>
+    /// <param name="keepLocalName">The file moved or was renamed after its request was queued: it keeps its name and
+    /// place instead of taking the server's name, and a pending local move to it is stored in the same lock
+    /// (<see cref="LocalState.SetPendingMove"/>): until the caller moved the server item and removed it, remote changes
+    /// of the item do not move or rename the file.</param>
     internal string? Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName = false)
     {
         string? result = null;
@@ -533,6 +542,7 @@ public sealed class PlaceholderEngine : ISyncHost
         _state.Upsert(new StateEntry(path, item.Id, name, item.Name, item.IsFolder, item.IsFolder ? 0 : mtime,
             item.IsFolder ? 0 : size, item.IsFolder ? null : item.Version, item.IsFolder));
         _state.Confirm(item.Id);
+        if (keepLocalName) _state.SetPendingMove(item.Id, path);
         return path;
     }
 

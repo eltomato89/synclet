@@ -347,9 +347,9 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Single(_actions.Uploads);
 
         // Not started before the move: the queue dropped it (file gone) without a completion. Then it is queued
-        // again from the file's new place.
+        // again from the file's new place (at the next poll, which backs off while the request stays queued).
         _actions.Queued.Clear();
-        await Settle(10);
+        await Settle(LocalChangeProcessor.QueuedPollMax.TotalSeconds);
         Assert.Equal(new UploadRequest($"{Top}/B/neu.txt", null, "b", "neu.txt", $"C:/sync/{Top}/B/neu.txt", null), _actions.Uploads[1]);
         _actions.Complete(_actions.Uploads[1], File("u1", "b", "neu.txt", size: 5));
         await Settle(20);
@@ -435,6 +435,140 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Contains("Move u1 n1 -", _actions.Calls);
         Assert.Equal("n1", _view.Items["u1"].ParentId);
         Assert.Single(_view.Items.Values, i => !i.IsFolder);
+    }
+
+    [Fact]
+    public async Task Remote_edit_before_pending_move_keeps_the_users_name()
+    {
+        Add(Folder("b", Root, "B"));
+        Start();
+        Open("b");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Rename($"{Top}/neu.txt", $"{Top}/B/anders.txt");
+        await Settle(3);
+
+        // Adopted at the user's place; before the round that moves it, another device changes the content.
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        RemoteEdit("u1");
+        Assert.NotNull(_fs.Find($"{Top}/B/anders.txt")); // not moved back to the server's place
+        await Settle(5);
+
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 b anders.txt"], _actions.Calls);
+        Assert.Equal(("b", "anders.txt"), (_view.Items["u1"].ParentId, _view.Items["u1"].Name));
+        Assert.NotNull(_fs.Find($"{Top}/B/anders.txt"));
+        Assert.Null(_fs.Find($"{Top}/neu.txt"));
+        Assert.Null(_fs.Find($"{Top}/B/neu.txt"));
+        var entry = _state.GetByItem("u1")!;
+        Assert.Equal(($"{Top}/B/anders.txt", "anders.txt", 2L), (entry.Path, entry.ServerName, entry.SyncedVersion));
+        Assert.Empty(_state.PendingMoves());
+    }
+
+    [Fact]
+    public async Task Remote_edit_while_move_waits_for_its_folder_keeps_the_place()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        var offline = true;
+        _actions.Fail = call => offline && call.StartsWith("CreateFolder", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+        _fs.UserCreateFolder($"{Top}/Neu");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Neu"));
+        Rename($"{Top}/neu.txt", $"{Top}/Neu/neu.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(3);
+
+        RemoteEdit("u1");
+        await Settle(10);
+        Assert.NotNull(_fs.Find($"{Top}/Neu/neu.txt")); // not moved back to the server's place
+        Assert.Null(_fs.Find($"{Top}/neu.txt"));
+
+        offline = false;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 5);
+        Assert.Contains("Move u1 n1 -", _actions.Calls);
+        Assert.Equal(("n1", "neu.txt", 2L), (_view.Items["u1"].ParentId, _view.Items["u1"].Name, _view.Items["u1"].Version));
+        Assert.Equal($"{Top}/Neu/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Single(_view.Items.Values, i => !i.IsFolder);
+        Assert.Empty(_state.PendingMoves());
+    }
+
+    [Fact]
+    public async Task Rename_while_move_pending_moves_once_to_the_final_name()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        var offline = true;
+        _actions.Fail = call => offline && call.StartsWith("CreateFolder", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+        _fs.UserCreateFolder($"{Top}/Neu");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Neu"));
+        Rename($"{Top}/neu.txt", $"{Top}/Neu/neu.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(3);
+
+        Rename($"{Top}/Neu/neu.txt", $"{Top}/Neu/final.txt");
+        await Settle(5);
+        offline = false;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 5);
+
+        Assert.Equal(["Move u1 n1 final.txt"], _actions.Calls.Where(c => c.StartsWith("Move", StringComparison.Ordinal)));
+        Assert.Equal(("n1", "final.txt"), (_view.Items["u1"].ParentId, _view.Items["u1"].Name));
+        Assert.Equal($"{Top}/Neu/final.txt", _state.GetByItem("u1")!.Path);
+        Assert.Empty(_state.PendingMoves());
+    }
+
+    [Fact]
+    public async Task Dropped_request_moved_to_read_only_space_is_not_reported_later()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, Team, canWrite: false));
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        Rename($"{Top}/neu.txt", $"{Team}/neu.txt");
+        await Settle(3);
+        Assert.Equal([new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.ReadOnly)], _problems);
+
+        // It had not started: the queue dropped it without a completion.
+        _actions.Queued.Clear();
+        await Settle(20);
+
+        // A new file under the old name; the queue read it after one more edit (another size than recorded).
+        Write($"{Top}/neu.txt", "neu!");
+        await Settle(2);
+        var second = _actions.Uploads[^1];
+        Assert.Equal($"{Top}/neu.txt", second.Key);
+        _actions.Complete(second, File("u2", Root, "neu.txt", size: 7));
+        await Settle(5);
+
+        Assert.DoesNotContain(_problems, p => p.Code == LocalProblemCodes.UploadedBeforeMove);
+        Assert.Equal($"{Top}/neu.txt", _state.GetByItem("u2")!.Path);
+    }
+
+    [Fact]
+    public async Task Queued_request_of_moved_file_is_polled_with_backoff()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Rename($"{Top}/neu.txt", $"{Top}/anders.txt");
+        var before = _actions.IsQueuedCalls;
+
+        await Settle(150); // blocked or backed off in the queue
+        Assert.InRange(_actions.IsQueuedCalls - before, 1, 6); // 5, 10, 20, 40, 60 s apart (not every 5 s)
+        Assert.Single(_actions.Uploads);
+
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(5);
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 - anders.txt"], _actions.Calls);
     }
 
     [Fact]
@@ -982,6 +1116,15 @@ public sealed class LocalChangeProcessorTests : IDisposable
     {
         _fs.UserDelete(path);
         _processor.Add(new LocalChange(LocalChangeKind.Deleted, path));
+    }
+
+    /// <summary>Another device uploads a new version of <paramref name="id"/> (name and place unchanged).</summary>
+    private void RemoteEdit(string id)
+    {
+        var old = _view.Items[id];
+        var edited = old with { Version = old.Version + 1, Size = 9, ContentEtag = $"v{old.Version + 1}" };
+        _view.Items[id] = edited;
+        _engine.OnRemoteChanged([new ItemChange(old, edited)]);
     }
 
     private ItemRecord Add(ItemRecord item)

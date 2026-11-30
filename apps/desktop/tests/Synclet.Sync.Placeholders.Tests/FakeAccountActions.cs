@@ -18,7 +18,14 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
     /// <summary>Keys the (persistent) queue holds.</summary>
     public HashSet<string> Queued { get; } = new(StringComparer.Ordinal);
 
-    public bool IsQueued(string key) => Queued.Contains(key);
+    /// <summary>How often <see cref="IsQueued"/> was asked.</summary>
+    public int IsQueuedCalls { get; private set; }
+
+    public bool IsQueued(string key)
+    {
+        IsQueuedCalls++;
+        return Queued.Contains(key);
+    }
     public ISyncHost? Host { get; set; }
     /// <summary>Returns an exception to throw for a call (by its text), or null.</summary>
     public Func<string, Exception?>? Fail { get; set; }
