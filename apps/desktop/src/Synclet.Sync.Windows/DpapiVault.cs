@@ -7,7 +7,8 @@ namespace Synclet.Sync.Windows;
 /// <summary>
 /// Device tokens encrypted with DPAPI for the current Windows user (<see cref="DataProtectionScope.CurrentUser"/>), one
 /// file per account: <c>&lt;directory&gt;\&lt;Key16&gt;.bin</c> (<c>%LOCALAPPDATA%\Synclet\tokens</c>). Only this user
-/// on this machine can decrypt them; a file that cannot be decrypted (copied from elsewhere, damaged) reads as no token.
+/// on this machine can decrypt them; a file that cannot be read or decrypted (copied from elsewhere, damaged, locked) reads as
+/// no token.
 /// Writes are atomic (temp file + move).
 /// </summary>
 public sealed class DpapiVault : ITokenVault
@@ -33,8 +34,9 @@ public sealed class DpapiVault : ITokenVault
         {
             data = await File.ReadAllBytesAsync(file).ConfigureAwait(false);
         }
-        catch (FileNotFoundException)
+        catch (IOException)
         {
+            // Gone meanwhile, or locked/unreadable: no usable token (the app asks to sign in again).
             return null;
         }
         try

@@ -44,31 +44,73 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
         if (result[0].Failed) throw new IOException($"Placeholder {RelPath.Combine(parentPath, info.Name)} could not be created: {result[0]}");
     }
 
+    /// <remarks>
+    /// With <paramref name="dehydrate"/> the file is opened exclusively and updated with VERIFY_IN_SYNC: if another
+    /// program has it open, or wrote it since it was last in sync (a write clears the in-sync state), the call fails and
+    /// the file stays as it is (the engine reports ApplyFailed), so content that is not on the server is never dropped.
+    /// </remarks>
     public void Update(string path, PlaceholderInfo info, bool dehydrate)
     {
         var full = _fs.ToFullPath(path);
         dehydrate &= !info.IsFolder;
-        using var handle = NativeMethods.OpenForPlaceholderUpdate(full);
+        using var handle = dehydrate ? NativeMethods.OpenExclusive(full) : NativeMethods.OpenForPlaceholderUpdate(full);
         var h = NativeMethods.ToHFile(handle);
-        // A pinned file cannot be dehydrated: unpin it for the update, pin it again afterwards (the engine then
-        // announces it as ContentNeeded and it is hydrated again).
+        var flags = CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC;
+        if (dehydrate) flags |= CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_VERIFY_IN_SYNC;
+        WithoutPin(h, full, path, dehydrate, () =>
+        {
+            if (!info.IsFolder) SetReadOnlyAttribute(full, false); // the metadata sets the wanted state
+            UpdateMetadata(h, info, flags, path);
+        });
+    }
+
+    /// <summary>
+    /// After an upload conflict: the file becomes the server's version (<paramref name="info"/>), dehydrated, but only
+    /// if it still has the stamps the upload saw (<paramref name="mtime"/>, <paramref name="size"/>), checked under an
+    /// exclusive handle, so no write can slip in between check and dehydration. Returns false (nothing changed) when the
+    /// file changed meanwhile; throws when it is open elsewhere.
+    /// </summary>
+    public bool ReloadServerVersion(string path, PlaceholderInfo info, long mtime, long size)
+    {
+        var full = _fs.ToFullPath(path);
+        using var handle = NativeMethods.OpenExclusive(full);
+        var h = NativeMethods.ToHFile(handle);
+        var now = new FileInfo(full);
+        if (now.LastWriteTimeUtc.Ticks != mtime || now.Length != size) return false;
+        WithoutPin(h, full, path, true, () =>
+        {
+            SetReadOnlyAttribute(full, false);
+            if (IsPlaceholder(h))
+            {
+                // Not VERIFY_IN_SYNC here: an edited placeholder is not in sync, and the stamps were checked above.
+                UpdateMetadata(h, info, CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE, path);
+            }
+            else
+            {
+                var identity = Encoding.UTF8.GetBytes(info.Id);
+                unsafe
+                {
+                    fixed (byte* id = identity)
+                    {
+                        Check(CfConvertToPlaceholder(h, (IntPtr)id, (uint)identity.Length,
+                            CF_CONVERT_FLAGS.CF_CONVERT_FLAG_MARK_IN_SYNC | CF_CONVERT_FLAGS.CF_CONVERT_FLAG_DEHYDRATE, out _, IntPtr.Zero),
+                            "CfConvertToPlaceholder", path);
+                    }
+                }
+                UpdateMetadata(h, info, CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC, path);
+            }
+        });
+        return true;
+    }
+
+    /// <summary>A pinned file cannot be dehydrated: it is unpinned for <paramref name="work"/> and pinned again afterwards.</summary>
+    private void WithoutPin(HFILE h, string full, string path, bool dehydrate, Action work)
+    {
         var repin = dehydrate && IsPinned(full);
         if (repin) Check(CfSetPinState(h, CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED, CF_SET_PIN_FLAGS.CF_SET_PIN_FLAG_NONE, IntPtr.Zero), "CfSetPinState", path);
         try
         {
-            if (!info.IsFolder) SetReadOnlyAttribute(full, false); // metadata below sets the wanted state
-            var identity = Encoding.UTF8.GetBytes(info.Id);
-            var meta = Metadata(info);
-            var flags = CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC;
-            if (dehydrate) flags |= CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE;
-            unsafe
-            {
-                fixed (byte* id = identity)
-                {
-                    Check(CfUpdatePlaceholder(h, &meta, (IntPtr)id, (uint)identity.Length, null!, 0, flags, null, null),
-                        "CfUpdatePlaceholder", path);
-                }
-            }
+            work();
         }
         finally
         {
@@ -76,6 +118,20 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
             {
                 var hr = CfSetPinState(h, CF_PIN_STATE.CF_PIN_STATE_PINNED, CF_SET_PIN_FLAGS.CF_SET_PIN_FLAG_NONE, IntPtr.Zero);
                 if (hr.Failed) _log.Warn($"Pinning {path} again failed: {hr}");
+            }
+        }
+    }
+
+    private static void UpdateMetadata(HFILE h, PlaceholderInfo info, CF_UPDATE_FLAGS flags, string path)
+    {
+        var identity = Encoding.UTF8.GetBytes(info.Id);
+        var meta = Metadata(info);
+        unsafe
+        {
+            fixed (byte* id = identity)
+            {
+                Check(CfUpdatePlaceholder(h, &meta, (IntPtr)id, (uint)identity.Length, null!, 0, flags, null, null),
+                    "CfUpdatePlaceholder", path);
             }
         }
     }
@@ -231,12 +287,24 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
             "CfHydratePlaceholder", path);
     }
 
-    /// <summary>Drops the local content (the file must be in sync).</summary>
-    public void Dehydrate(string path)
+    /// <summary>
+    /// Drops the local content ("Free up space") if the file still has the given stamps and is in sync, checked under an
+    /// exclusive handle (VERIFY_IN_SYNC). Returns false when it changed; throws when it is open elsewhere.
+    /// </summary>
+    public bool Dehydrate(string path, long mtime, long size)
     {
-        using var handle = NativeMethods.OpenForPlaceholderUpdate(_fs.ToFullPath(path));
-        Check(CfDehydratePlaceholder(NativeMethods.ToHFile(handle), 0, -1, CF_DEHYDRATE_FLAGS.CF_DEHYDRATE_FLAG_NONE, IntPtr.Zero),
-            "CfDehydratePlaceholder", path);
+        var full = _fs.ToFullPath(path);
+        using var handle = NativeMethods.OpenExclusive(full);
+        var h = NativeMethods.ToHFile(handle);
+        var now = new FileInfo(full);
+        if (now.LastWriteTimeUtc.Ticks != mtime || now.Length != size) return false;
+        unsafe
+        {
+            Check(CfUpdatePlaceholder(h, (CF_FS_METADATA*)null, IntPtr.Zero, 0, null!, 0,
+                CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_VERIFY_IN_SYNC, null, null),
+                "CfUpdatePlaceholder(dehydrate)", path);
+        }
+        return true;
     }
 
     /// <summary>Sets the pin state ("Always keep on this device" = pinned, "Free up space" = unpinned).</summary>

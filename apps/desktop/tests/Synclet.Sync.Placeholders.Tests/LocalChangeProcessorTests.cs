@@ -974,6 +974,29 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Single(_actions.Calls);
     }
 
+    [Fact]
+    public async Task Conflict_reload_keeps_a_save_made_at_that_moment()
+    {
+        Add(File("f1", Root, "notiz.txt"));
+        Start();
+        Write($"{Top}/notiz.txt", "meine Fassung", LocalChangeKind.Changed);
+        await Settle(2);
+        var request = Assert.Single(_actions.Uploads);
+        // The user saves again between the engine's stamp check and the dehydration.
+        _ph.DuringReload = path => _fs.UserWrite(path, "noch neuer");
+
+        var server = File("f1", Root, "notiz.txt", size: 20) with { Version = 2, ModifiedAt = T0.AddHours(1) };
+        var copy = File("c1", Root, "notiz (Konflikt PC 2026-11-01 13-00).txt", size: 13);
+        _actions.Complete(request, server, copy);
+        await _processor.WhenIdleAsync();
+
+        Assert.Contains($"Reload {Top}/notiz.txt refused", _ph.Calls);
+        var node = _fs.Find($"{Top}/notiz.txt")!;
+        Assert.True(node.Hydrated);
+        Assert.Equal("noch neuer", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion); // dirty against v2: uploaded on top
+    }
+
     // ----- startup scan -----
 
     [Fact]

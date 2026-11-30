@@ -624,8 +624,12 @@ public sealed class PlaceholderEngine : ISyncHost
                 return;
             }
             var info = ToInfo(item, entry.LocalName, ReadOnlySpaces().Contains(item.SpaceId));
-            _ph.ConvertToPlaceholder(entry.Path, info);
-            _ph.Update(entry.Path, info, dehydrate: true);
+            // The provider re-checks the stamps atomically with the dehydration: a save right now keeps its content.
+            if (!_ph.ReloadServerVersion(entry.Path, info, mtime, size))
+            {
+                _state.Upsert(entry with { SyncedVersion = item.Version });
+                return;
+            }
             var (m, s) = Stamp(entry.Path, info);
             _state.Upsert(entry with { LocalMtime = m, LocalSize = s, SyncedVersion = item.Version });
             if (_runtime.IsPinned(item.Id)) batch.ContentNeeded.Add(entry.Path);
