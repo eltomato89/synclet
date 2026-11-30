@@ -36,7 +36,8 @@ if ($Task -eq 'integration') {
     @"
 Set-Location '$desktop'
 & dotnet test --project $project --no-build $quoted *> '$log'
-Set-Content -Path '$done' -Value `$LASTEXITCODE
+# No exit code at all (dotnet did not run) counts as failure.
+Set-Content -Path '$done' -Value `$(if (`$null -eq `$LASTEXITCODE) { 1 } else { `$LASTEXITCODE })
 "@ | Set-Content -Path $runner -Encoding utf8
 
     $pwsh = (Get-Process -Id $PID).Path
@@ -60,7 +61,8 @@ Set-Content -Path '$done' -Value `$LASTEXITCODE
             Start-Sleep -Seconds 2
         }
         Get-Content $log
-        $exit = [int](Get-Content $done | Select-Object -First 1)
+        $code = Get-Content $done | Select-Object -First 1
+        $exit = if ($code -match '^-?\d+$') { [int]$code } else { 1 }
     }
     finally {
         schtasks.exe /delete /tn $run /f 2>&1 | Out-Null

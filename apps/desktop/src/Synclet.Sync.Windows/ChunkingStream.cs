@@ -10,19 +10,27 @@ internal sealed class ChunkingStream : Stream
 
     private readonly byte[] _buffer;
     private readonly Action<ReadOnlyMemory<byte>, long> _sink;
+    private readonly Action<long>? _received;
+    private readonly long _limit;
     private int _filled;
     private long _offset;
     private long _written;
 
     /// <param name="startOffset">File offset of the first byte.</param>
     /// <param name="chunkSize">Block size, a multiple of 4096.</param>
+    /// <param name="limit">Most bytes the stream accepts; writing more throws <see cref="IOException"/>.</param>
     /// <param name="sink">Receives (data, file offset).</param>
-    public ChunkingStream(long startOffset, int chunkSize, Action<ReadOnlyMemory<byte>, long> sink)
+    /// <param name="received">Called after every write with the bytes received so far (including the unsent block).</param>
+    public ChunkingStream(long startOffset, int chunkSize, long limit, Action<ReadOnlyMemory<byte>, long> sink,
+        Action<long>? received = null)
     {
         if (chunkSize <= 0 || chunkSize % Block != 0) throw new ArgumentOutOfRangeException(nameof(chunkSize));
+        ArgumentOutOfRangeException.ThrowIfNegative(limit);
         _buffer = new byte[chunkSize];
         _offset = startOffset;
+        _limit = limit;
         _sink = sink;
+        _received = received;
     }
 
     /// <summary>
@@ -44,6 +52,8 @@ internal sealed class ChunkingStream : Stream
 
     public override void Write(ReadOnlySpan<byte> data)
     {
+        if (Position + data.Length > _limit)
+            throw new IOException($"The source sent more than the requested {_limit} bytes.");
         while (data.Length > 0)
         {
             var n = Math.Min(data.Length, _buffer.Length - _filled);
@@ -52,6 +62,7 @@ internal sealed class ChunkingStream : Stream
             data = data[n..];
             if (_filled == _buffer.Length) Emit();
         }
+        _received?.Invoke(Position);
     }
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken ct = default)

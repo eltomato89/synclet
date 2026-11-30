@@ -17,6 +17,9 @@ namespace Synclet.Sync.Windows;
 /// <item>CANCEL_FETCH_DATA: cancel the running read. Windows has dropped the request by then, so it is not
 /// answered; reads cancelled by <see cref="Disconnect"/> are answered with STATUS_CLOUD_FILE_REQUEST_CANCELED.</item>
 /// </list>
+/// Callbacks never throw into native code: a failure is logged and the request answered with
+/// STATUS_CLOUD_FILE_UNSUCCESSFUL. All background work is tracked; <see cref="Disconnect"/> cancels and drains it
+/// before it disconnects, and nothing calls CfExecute after that.
 /// Placeholder identity is the server ID (UTF-8). The sync root itself has the ID <see cref="RootId"/>.
 /// File system access from the connected process itself never triggers these callbacks (Windows exempts the
 /// provider), so this process must create and update placeholders through the Cloud Files API only.
@@ -42,17 +45,22 @@ public sealed class CloudFilesProvider : IDisposable
     private const uint FileAttributeNormal = 0x80;
 
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(1);
 
     private readonly string _rootPath;
     private readonly IContentSource _source;
     private readonly ISyncLog _log;
     private readonly ConcurrentDictionary<long, Fetch> _fetches = new();
+    private readonly ConcurrentDictionary<Task, byte> _work = new();
     private long _nextFetch;
+    private int _lateExecutes;
 
     // The delegates must stay referenced for the lifetime of the connection (GC).
     private CF_CALLBACK_REGISTRATION[]? _table;
     private CF_CONNECTION_KEY _key;
-    private bool _connected;
+    private CancellationTokenSource _shutdown = new();
+    private volatile bool _connected;
 
     public CloudFilesProvider(string rootPath, IContentSource source, ISyncLog log)
     {
@@ -66,8 +74,17 @@ public sealed class CloudFilesProvider : IDisposable
     /// <summary>A block was handed to TRANSFER_DATA: (file offset, length).</summary>
     internal event Action<long, long>? DataTransferred;
 
-    /// <summary>A FETCH_DATA request was answered: (server ID, final NTSTATUS).</summary>
+    /// <summary>A FETCH_DATA request finished: (server ID, final NTSTATUS).</summary>
     internal event Action<string, int>? FetchDataCompleted;
+
+    /// <summary>A CfExecute call went to Cloud Files: (operation, completion status, result).</summary>
+    internal event Action<CF_OPERATION_TYPE, int, HRESULT>? Executed;
+
+    /// <summary>CANCEL_FETCH_DATA arrived: (file path, flags).</summary>
+    internal event Action<string, CF_CALLBACK_CANCEL_FLAGS>? CancelReceived;
+
+    /// <summary>CfExecute calls that were dropped because the provider was no longer connected.</summary>
+    internal int LateExecutes => _lateExecutes;
 
     public void Connect()
     {
@@ -79,20 +96,65 @@ public sealed class CloudFilesProvider : IDisposable
             new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Callback = OnCancelFetchData },
             CF_CALLBACK_REGISTRATION.CF_CALLBACK_REGISTRATION_END,
         ];
+        _shutdown = new CancellationTokenSource();
+        _connected = true;
         var hr = CfConnectSyncRoot(_rootPath, _table, IntPtr.Zero,
             CF_CONNECT_FLAGS.CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, out _key);
-        if (hr.Failed) throw new InvalidOperationException($"CfConnectSyncRoot failed: {hr}");
-        _connected = true;
+        if (hr.Failed)
+        {
+            _connected = false;
+            throw new InvalidOperationException($"CfConnectSyncRoot failed: {hr}");
+        }
         _log.Info($"Sync root connected: {_rootPath}");
     }
 
+    /// <summary>
+    /// Cancels all running listings and reads (their requests are answered with
+    /// STATUS_CLOUD_FILE_REQUEST_CANCELED), waits up to 10 s for them, then disconnects.
+    /// </summary>
     public void Disconnect()
     {
         if (!_connected) return;
-        foreach (var fetch in _fetches.Values) TryCancel(fetch);
-        CfDisconnectSyncRoot(_key);
+        _shutdown.Cancel();
+        var running = _work.Keys.ToArray();
+        try
+        {
+            if (!Task.WhenAll(running).Wait(DrainTimeout))
+                _log.Warn($"{running.Count(t => !t.IsCompleted)} Cloud Files request(s) still running at disconnect.");
+        }
+        catch (AggregateException)
+        {
+            // The tasks log their own failures.
+        }
         _connected = false;
+        var hr = CfDisconnectSyncRoot(_key);
+        if (hr.Failed) _log.Warn($"CfDisconnectSyncRoot failed: {hr}");
+        _shutdown.Dispose();
         _log.Info($"Sync root disconnected: {_rootPath}");
+    }
+
+    /// <summary>Runs callback work in the background and keeps track of it for <see cref="Disconnect"/>.</summary>
+    private void Track(Func<Task> work)
+    {
+        // Registered before it starts, so a fast task cannot finish before it is tracked.
+        var start = new Task<Task>(work);
+        var task = start.Unwrap();
+        _work.TryAdd(task, 0);
+        task.ContinueWith(t => _work.TryRemove(t, out _), TaskScheduler.Default);
+        start.Start(TaskScheduler.Default);
+    }
+
+    /// <summary>All CfExecute calls go through here: never after disconnect, and observable by the tests.</summary>
+    private HRESULT Execute(CF_OPERATION_INFO op, ref CF_OPERATION_PARAMETERS parameters, int status)
+    {
+        if (!_connected)
+        {
+            Interlocked.Increment(ref _lateExecutes);
+            return new HRESULT(unchecked((int)0x80004004)); // E_ABORT
+        }
+        var hr = CfExecute(op, ref parameters);
+        Executed?.Invoke(op.Type, status, hr);
+        return hr;
     }
 
     public void Dispose() => Disconnect();
@@ -101,35 +163,54 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
-        // CF_CALLBACK_INFO is only valid during the callback: copy what is needed, answer asynchronously.
-        var op = OperationInfo(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
-        var folderId = info.FileId == info.SyncRootFileId ? RootId : ReadIdentity(info);
-        var path = ToFullPath(info, info.NormalizedPath);
-        _ = Task.Run(async () =>
+        // Nothing may escape into native code. CF_CALLBACK_INFO is only valid during the callback: copy what is
+        // needed and answer asynchronously.
+        CF_OPERATION_INFO? answer = null;
+        var path = "";
+        try
         {
-            try
+            var op = OperationInfo(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_PLACEHOLDERS);
+            answer = op;
+            path = ToFullPath(info, info.NormalizedPath);
+            var folderId = info.FileId == info.SyncRootFileId ? RootId : ReadIdentity(info);
+            var shutdown = _shutdown.Token;
+            Track(async () =>
             {
-                if (folderId == null) throw new InvalidOperationException("Placeholder folder without server ID.");
-                using var cts = new CancellationTokenSource(FetchTimeout);
-                var children = await _source.ChildrenAsync(folderId, cts.Token).ConfigureAwait(false);
-                TransferPlaceholders(op, children, StatusSuccess);
-            }
-            catch (Exception ex)
-            {
-                _log.Warn($"Listing failed: {path}", ex);
                 try
                 {
-                    TransferPlaceholders(op, [], StatusCloudFileUnsuccessful);
+                    if (folderId == null) throw new InvalidOperationException("Placeholder folder without server ID.");
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+                    cts.CancelAfter(FetchTimeout);
+                    var children = await _source.ChildrenAsync(folderId, cts.Token).ConfigureAwait(false);
+                    TransferPlaceholders(op, children, StatusSuccess);
                 }
-                catch (Exception inner)
+                catch (Exception ex)
                 {
-                    _log.Warn("Reporting the listing error to Cloud Files failed.", inner);
+                    _log.Warn($"Listing failed: {path}", ex);
+                    FailPlaceholders(op, StatusCloudFileUnsuccessful);
                 }
-            }
-        });
+            });
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"FETCH_PLACEHOLDERS callback failed: {path}", ex);
+            if (answer is { } op) FailPlaceholders(op, StatusCloudFileUnsuccessful);
+        }
     }
 
-    private static void TransferPlaceholders(CF_OPERATION_INFO op, IReadOnlyList<PlaceholderInfo> children, int status)
+    private void FailPlaceholders(CF_OPERATION_INFO op, int status)
+    {
+        try
+        {
+            TransferPlaceholders(op, [], status);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Reporting the listing error to Cloud Files failed.", ex);
+        }
+    }
+
+    private void TransferPlaceholders(CF_OPERATION_INFO op, IReadOnlyList<PlaceholderInfo> children, int status)
     {
         var size = Marshal.SizeOf<CF_PLACEHOLDER_CREATE_INFO>();
         var pins = new List<GCHandle>(children.Count);
@@ -166,7 +247,7 @@ public sealed class CloudFilesProvider : IDisposable
                 PlaceholderCount = (uint)children.Count,
             };
             var opParams = CF_OPERATION_PARAMETERS.Create(transfer);
-            var hr = CfExecute(op, ref opParams);
+            var hr = Execute(op, ref opParams, status);
             if (hr.Failed) throw new IOException($"CfExecute(TRANSFER_PLACEHOLDERS) failed: {hr}");
             for (var i = 0; i < written; i++)
             {
@@ -189,79 +270,118 @@ public sealed class CloudFilesProvider : IDisposable
         var connectionKey = info.ConnectionKey;
         var transferKey = info.TransferKey;
         var requestKey = info.RequestKey;
-        var fileId = info.FileId;
-        var serverId = ReadIdentity(info);
-        var fetchData = parameters.FetchData;
-        var (offset, length) = ChunkingStream.AlignRange(fetchData.RequiredFileOffset, fetchData.RequiredLength, info.FileSize);
-        var path = ToFullPath(info, info.NormalizedPath);
-
-        var fetch = new Fetch(fileId, offset, length, new CancellationTokenSource(FetchTimeout));
-        var handle = Interlocked.Increment(ref _nextFetch);
-        _fetches[handle] = fetch;
-        _ = Task.Run(async () =>
+        long offset = 0, length = 0;
+        var path = "";
+        try
         {
-            var status = StatusSuccess;
-            try
-            {
-                if (serverId == null) throw new InvalidOperationException("Placeholder without server ID.");
-                long completed = 0;
-                var stream = new ChunkingStream(offset, TransferChunkSize, (data, at) =>
+            path = ToFullPath(info, info.NormalizedPath);
+            var fileId = info.FileId;
+            var serverId = ReadIdentity(info);
+            var fetchData = parameters.FetchData;
+            (offset, length) = ChunkingStream.AlignRange(fetchData.RequiredFileOffset, fetchData.RequiredLength, info.FileSize);
+            var fetch = new Fetch(fileId, offset, length, CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token));
+            fetch.Cancel.CancelAfter(FetchTimeout);
+            var handle = Interlocked.Increment(ref _nextFetch);
+            _fetches[handle] = fetch;
+            var (start, size) = (offset, length);
+            Track(() => FetchDataAsync(connectionKey, transferKey, requestKey, serverId, path, start, size, fetch, handle));
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"FETCH_DATA callback failed: {path}", ex);
+            TryFail(connectionKey, transferKey, requestKey, offset, length, StatusCloudFileUnsuccessful);
+        }
+    }
+
+    private async Task FetchDataAsync(CF_CONNECTION_KEY connectionKey, CF_TRANSFER_KEY transferKey, CF_REQUEST_KEY requestKey,
+        string? serverId, string path, long offset, long length, Fetch fetch, long handle)
+    {
+        var status = StatusSuccess;
+        try
+        {
+            if (serverId == null) throw new InvalidOperationException("Placeholder without server ID.");
+            // Progress resets Windows' 60 s request timeout, so it is reported while a block fills, about once a
+            // second, not only when a whole block is transferred.
+            var lastProgress = DateTime.MinValue;
+            var stream = new ChunkingStream(offset, TransferChunkSize, length,
+                (data, at) =>
                 {
                     Transfer(connectionKey, transferKey, requestKey, data, at, StatusSuccess);
                     DataTransferred?.Invoke(at, data.Length);
-                    completed += data.Length;
-                    CfReportProviderProgress(connectionKey, transferKey, length, completed);
+                },
+                received =>
+                {
+                    var now = DateTime.UtcNow;
+                    if (now - lastProgress < ProgressInterval && received < length) return;
+                    lastProgress = now;
+                    CfReportProviderProgress(connectionKey, transferKey, length, received);
                 });
-                await _source.ReadAsync(serverId, stream, offset, length, fetch.Cancel.Token).ConfigureAwait(false);
-                stream.Complete();
-                if (stream.Transferred < length)
-                    throw new IOException($"Incomplete data ({stream.Transferred}/{length}).");
-            }
-            catch (Exception ex)
+            var read = await _source.ReadAsync(serverId, stream, offset, length, fetch.Cancel.Token).ConfigureAwait(false);
+            stream.Complete();
+            if (read != length || stream.Transferred != length)
+                throw new IOException($"Wrong amount of data: source reported {read}, transferred {stream.Transferred}, requested {length}.");
+        }
+        catch (Exception ex)
+        {
+            status = ex is OperationCanceledException ? StatusCloudFileRequestCanceled
+                : ex is HttpRequestException ? StatusCloudFileNetworkUnavailable
+                : StatusCloudFileUnsuccessful;
+            if (status == StatusCloudFileRequestCanceled && fetch.CancelledByWindows)
             {
-                status = ex switch
-                {
-                    OperationCanceledException => StatusCloudFileRequestCanceled,
-                    HttpRequestException => StatusCloudFileNetworkUnavailable,
-                    _ => StatusCloudFileUnsuccessful,
-                };
-                if (status == StatusCloudFileRequestCanceled && fetch.CancelledByWindows)
-                {
-                    // Windows already dropped the request (CANCEL_FETCH_DATA); answering it would fail with
-                    // ERROR_CLOUD_FILE_REQUEST_CANCELED.
-                    _log.Info($"Fetching data cancelled by Windows: {path}");
-                    return;
-                }
-                _log.Warn($"Fetching data failed: {path}", ex);
-                try
-                {
-                    Transfer(connectionKey, transferKey, requestKey, ReadOnlyMemory<byte>.Empty, offset, status, length);
-                }
-                catch (Exception inner)
-                {
-                    _log.Warn("Reporting the fetch error to Cloud Files failed.", inner);
-                }
+                // Windows already dropped the request (CANCEL_FETCH_DATA); answering it would fail with
+                // ERROR_CLOUD_FILE_REQUEST_CANCELED.
+                _log.Info($"Fetching data cancelled by Windows: {path}");
             }
-            finally
+            else
             {
-                _fetches.TryRemove(handle, out _);
-                fetch.Cancel.Dispose();
-                FetchDataCompleted?.Invoke(serverId ?? "", status);
+                if (status == StatusCloudFileRequestCanceled) _log.Info($"Fetching data cancelled: {path}");
+                else _log.Warn($"Fetching data failed: {path}", ex);
+                TryFail(connectionKey, transferKey, requestKey, offset, length, status);
             }
-        });
+        }
+        finally
+        {
+            _fetches.TryRemove(handle, out _);
+            fetch.Cancel.Dispose();
+            FetchDataCompleted?.Invoke(serverId ?? "", status);
+        }
+    }
+
+    private void TryFail(CF_CONNECTION_KEY connectionKey, CF_TRANSFER_KEY transferKey, CF_REQUEST_KEY requestKey,
+        long offset, long length, int status)
+    {
+        try
+        {
+            Transfer(connectionKey, transferKey, requestKey, ReadOnlyMemory<byte>.Empty, offset, status, length);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Reporting the fetch error to Cloud Files failed.", ex);
+        }
     }
 
     private void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
-        var fileId = info.FileId;
-        var cancel = parameters.Cancel.FetchData;
-        _log.Info($"Fetch cancelled ({parameters.Cancel.Flags}): {ToFullPath(info, info.NormalizedPath)}");
-        long start = cancel.FileOffset, end = cancel.FileOffset + cancel.Length;
-        foreach (var fetch in _fetches.Values)
+        try
         {
-            if (fetch.FileId != fileId || fetch.Offset >= end || fetch.Offset + fetch.Length <= start) continue;
-            fetch.CancelledByWindows = true;
-            TryCancel(fetch);
+            var fileId = info.FileId;
+            var cancel = parameters.Cancel;
+            long start = cancel.FetchData.FileOffset, end = cancel.FetchData.FileOffset + cancel.FetchData.Length;
+            var matched = 0;
+            foreach (var fetch in _fetches.Values)
+            {
+                if (fetch.FileId != fileId || fetch.Offset >= end || fetch.Offset + fetch.Length <= start) continue;
+                fetch.CancelledByWindows = true;
+                TryCancel(fetch);
+                matched++;
+            }
+            var path = ToFullPath(info, info.NormalizedPath);
+            _log.Info($"Fetch cancelled by Windows ({cancel.Flags}, {matched} read(s)): {path}");
+            CancelReceived?.Invoke(path, cancel.Flags);
+        }
+        catch (Exception ex)
+        {
+            _log.Error("CANCEL_FETCH_DATA callback failed.", ex);
         }
     }
 
@@ -277,7 +397,7 @@ public sealed class CloudFilesProvider : IDisposable
         }
     }
 
-    private static unsafe void Transfer(CF_CONNECTION_KEY connectionKey, CF_TRANSFER_KEY transferKey, CF_REQUEST_KEY requestKey,
+    private unsafe void Transfer(CF_CONNECTION_KEY connectionKey, CF_TRANSFER_KEY transferKey, CF_REQUEST_KEY requestKey,
         ReadOnlyMemory<byte> data, long offset, int status, long? failedLength = null)
     {
         fixed (byte* buffer = data.Span)
@@ -299,7 +419,7 @@ public sealed class CloudFilesProvider : IDisposable
                 Length = failedLength ?? data.Length,
             };
             var opParams = CF_OPERATION_PARAMETERS.Create(transfer);
-            var hr = CfExecute(op, ref opParams);
+            var hr = Execute(op, ref opParams, status);
             if (hr.Failed) throw new IOException($"CfExecute(TRANSFER_DATA) failed: {hr}");
         }
     }

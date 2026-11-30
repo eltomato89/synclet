@@ -1,4 +1,6 @@
 using System.Security.Principal;
+using System.Text.RegularExpressions;
+using Microsoft.Win32;
 using Windows.Security.Cryptography;
 using Windows.Storage;
 using Windows.Storage.Provider;
@@ -19,25 +21,43 @@ public sealed record SyncRootSettings(string Id, string RootPath, string Display
 /// status column and the "Always keep on this device" / "Free up space" menu.
 /// Folders are populated on demand (FETCH_PLACEHOLDERS), files are hydrated in full on first access.
 /// </summary>
-public static class SyncRootRegistrar
+public static partial class SyncRootRegistrar
 {
     public const string ProviderName = "Synclet";
 
-    /// <summary>Sync root ID by Microsoft convention: <c>Provider!SID!Account</c>.</summary>
-    public static string SyncRootId(string accountKey, string provider = ProviderName) =>
-        $"{provider}!{WindowsIdentity.GetCurrent().User?.Value ?? "user"}!{accountKey}";
+    /// <summary>Sync root ID by Microsoft convention: <c>Provider!SID!Account</c>; the account key is 16 lowercase hex digits.</summary>
+    public static string SyncRootId(string accountKey, string provider = ProviderName)
+    {
+        if (!AccountKeyPattern().IsMatch(accountKey))
+            throw new ArgumentException($"Account key must be 16 lowercase hex digits: '{accountKey}'", nameof(accountKey));
+        return $"{provider}!{CurrentSid()}!{accountKey}";
+    }
+
+    [GeneratedRegex("^[0-9a-f]{16}$")]
+    private static partial Regex AccountKeyPattern();
+
+    private static string CurrentSid() => WindowsIdentity.GetCurrent().User?.Value ?? "user";
 
     private const string SyncRootManagerKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\SyncRootManager";
 
     /// <summary>
-    /// Whether the shell knows the sync root. Reads the registration store directly:
+    /// Whether the shell knows the sync root (and, with <paramref name="rootPath"/>, registered it for that folder
+    /// for the current user). Reads the registration store directly:
     /// <c>StorageProviderSyncRootManager.GetCurrentSyncRoots()</c> returns nothing for an unpackaged process.
     /// </summary>
-    public static bool IsRegistered(string id)
+    public static bool IsRegistered(string id, string? rootPath = null)
     {
-        using var key = Microsoft.Win32.Registry.LocalMachine.OpenSubKey($@"{SyncRootManagerKey}\{id}");
-        return key != null;
+        using var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+        using var key = hklm.OpenSubKey($@"{SyncRootManagerKey}\{id}");
+        if (key == null) return false;
+        if (rootPath == null) return true;
+        using var users = key.OpenSubKey("UserSyncRoots");
+        return users?.GetValue(CurrentSid()) is string registered && SamePath(registered, rootPath);
     }
+
+    private static bool SamePath(string a, string b) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(a)),
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(b)), StringComparison.OrdinalIgnoreCase);
 
     public static async Task RegisterAsync(SyncRootSettings settings)
     {
@@ -68,16 +88,17 @@ public static class SyncRootRegistrar
     /// Unregisters the sync root and optionally deletes its folder (no placeholder leftovers). Disconnect the
     /// provider first; unsaved local files must have been rescued by the caller.
     /// </summary>
-    public static void Unregister(string id, string rootPath, bool deleteFolder)
+    public static void Unregister(string id, string rootPath, bool deleteFolder, ISyncLog? log = null)
     {
         try
         {
             StorageProviderSyncRootManager.Unregister(id);
         }
-        catch (Exception)
+        catch (Exception ex)
         {
             // The shell registration may already be gone; drop the filter-level sync root directly.
-            CfUnregisterSyncRoot(rootPath);
+            var hr = CfUnregisterSyncRoot(rootPath);
+            if (hr.Failed) log?.Warn($"Unregistering sync root {id} failed; CfUnregisterSyncRoot({rootPath}) returned {hr}", ex);
         }
         if (deleteFolder && Directory.Exists(rootPath))
         {

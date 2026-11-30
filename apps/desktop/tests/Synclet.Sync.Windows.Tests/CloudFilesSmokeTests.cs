@@ -44,7 +44,7 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
         {
             try
             {
-                if (_id != "" && SyncRootRegistrar.IsRegistered(_id)) SyncRootRegistrar.Unregister(_id, _root, deleteFolder: true);
+                if (_id != "" && SyncRootRegistrar.IsRegistered(_id)) SyncRootRegistrar.Unregister(_id, _root, deleteFolder: true, _log);
             }
             finally
             {
@@ -73,6 +73,9 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
     {
         RequireWindows();
         Assert.True(SyncRootRegistrar.IsRegistered(_id));
+        Assert.True(SyncRootRegistrar.IsRegistered(_id, _root + Path.DirectorySeparatorChar));
+        Assert.False(SyncRootRegistrar.IsRegistered(_id, _root + "-other"));
+        Assert.Throws<ArgumentException>(() => SyncRootRegistrar.SyncRootId("NOT-A-KEY"));
         Assert.True(_provider!.IsConnected);
         Assert.True(Directory.Exists(_root));
         // The folder is a sync root at filter level, too, with on-demand folders and full hydration.
@@ -150,23 +153,61 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
     public async Task Cancelled_read_reports_cancel_status()
     {
         RequireWindows();
+        var executed = new ConcurrentQueue<(CF_OPERATION_TYPE Type, int Status, bool Ok)>();
+        _provider!.Executed += (type, status, hr) => executed.Enqueue((type, status, hr.Succeeded));
         var completed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _provider!.FetchDataCompleted += (id, status) => { if (id == "f-slow") completed.TrySetResult(status); };
+        _provider.FetchDataCompleted += (id, status) => { if (id == "f-slow") completed.TrySetResult(status); };
+        var ct = TestContext.Current.CancellationToken;
+
+        // Disconnecting while a read waits for data cancels the read and answers the request before the
+        // connection goes away.
+        using var reader = Reader.Start($"[IO.File]::ReadAllBytes('{Path.Combine(_root, "slow.bin")}') | Out-Null");
+        try
+        {
+            await _source.SlowReadStarted.WaitAsync(Wait, ct);
+            var disconnect = Stopwatch.StartNew();
+            _provider.Disconnect();
+            disconnect.Stop();
+
+            Assert.True(disconnect.Elapsed < TimeSpan.FromSeconds(10), $"Disconnect took {disconnect.Elapsed}");
+            Assert.True(_source.SlowReadCancelled);
+            Assert.Equal(CloudFilesProvider.StatusCloudFileRequestCanceled, await completed.Task.WaitAsync(Wait, ct));
+            Assert.Contains((CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA, CloudFilesProvider.StatusCloudFileRequestCanceled, true), executed);
+            Assert.Equal(0, _provider.LateExecutes);
+        }
+        finally
+        {
+            reader.Kill(entireProcessTree: true);
+        }
+    }
+
+    [Fact]
+    public async Task Read_timed_out_by_windows_cancels_the_source_read()
+    {
+        RequireWindows();
+        var executed = new ConcurrentQueue<CF_OPERATION_TYPE>();
+        _provider!.Executed += (type, _, _) => executed.Enqueue(type);
+        var cancels = new TaskCompletionSource<CF_CALLBACK_CANCEL_FLAGS>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _provider.CancelReceived += (file, flags) => { if (file.EndsWith("slow.bin", StringComparison.Ordinal)) cancels.TrySetResult(flags); };
+        var completed = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _provider.FetchDataCompleted += (id, status) => { if (id == "f-slow") completed.TrySetResult(status); };
         var path = Path.Combine(_root, "slow.bin");
         var ct = TestContext.Current.CancellationToken;
 
         // The reader goes away while its read waits for data. Windows keeps the hydration request alive (full
-        // hydration policy) and cancels it with CANCEL_FETCH_DATA (IO_TIMEOUT) once the provider has not
-        // transferred anything for 60 s; the provider must then answer with the cancel status.
+        // hydration policy) and sends CANCEL_FETCH_DATA (IO_TIMEOUT) once the provider has reported nothing for
+        // 60 s. The request is gone by then, so the provider cancels the source read and does not answer it.
         using var reader = Reader.Start($"[IO.File]::ReadAllBytes('{path}') | Out-Null");
         await _source.SlowReadStarted.WaitAsync(Wait, ct);
         reader.Kill(entireProcessTree: true);
-
         var killed = Stopwatch.StartNew();
-        var status = await completed.Task.WaitAsync(TimeSpan.FromSeconds(120), ct);
-        _log.Line($"cancel answered {killed.Elapsed} after the reader was killed");
-        Assert.Equal(CloudFilesProvider.StatusCloudFileRequestCanceled, status);
+
+        var flags = await cancels.Task.WaitAsync(TimeSpan.FromSeconds(120), ct);
+        _log.Line($"CANCEL_FETCH_DATA ({flags}) {killed.Elapsed} after the reader was killed");
+        Assert.True(flags.HasFlag(CF_CALLBACK_CANCEL_FLAGS.CF_CALLBACK_CANCEL_FLAG_IO_TIMEOUT));
+        Assert.Equal(CloudFilesProvider.StatusCloudFileRequestCanceled, await completed.Task.WaitAsync(Wait, ct));
         Assert.True(_source.SlowReadCancelled);
+        Assert.DoesNotContain(CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA, executed);
         Assert.True(IsDehydrated(path));
     }
 
