@@ -36,6 +36,11 @@ public static class LocalProblemCodes
     public const string MoveFailed = "move_failed";
     /// <summary>The server refused a delete; the item was restored.</summary>
     public const string DeleteFailed = "delete_failed";
+    /// <summary>
+    /// The file was uploaded at its old place before it was moved where it cannot sync (e.g. a read-only space): the
+    /// server copy stays at the old place, the moved file stays local.
+    /// </summary>
+    public const string UploadedBeforeMove = "uploaded_before_move";
     /// <summary>A tracked file was renamed to a name the server never accepts (e.g. <c>Thumbs.db</c>); it stays local.</summary>
     public const string IgnoredName = "ignored_name";
     /// <summary>The server refused to create a folder; it stays local.</summary>

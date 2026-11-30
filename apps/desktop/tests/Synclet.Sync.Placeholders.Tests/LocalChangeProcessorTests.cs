@@ -319,15 +319,13 @@ public sealed class LocalChangeProcessorTests : IDisposable
         var first = Assert.Single(_actions.Uploads);
 
         Rename($"{Top}/neu.txt", $"{Top}/anders.txt");
-        await Settle(2);
+        await Settle(10);
+        Assert.Single(_actions.Uploads); // still queued: no second request (it could become a second item)
 
-        var second = _actions.Uploads[1];
-        Assert.Equal(new UploadRequest($"{Top}/neu.txt", null, Root, "anders.txt", $"C:/sync/{Top}/anders.txt", null), second);
-
-        // The first request was already running and created the item under the old name: the item follows the file.
+        // The request was running and created the item under the old name: the item follows the file.
         _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
-        await _processor.WhenIdleAsync();
-        Assert.Equal("Move u1 - anders.txt", _actions.Calls[^1]);
+        await Settle(3);
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 - anders.txt"], _actions.Calls);
         Assert.Equal("anders.txt", _view.Items["u1"].Name);
         Assert.Equal("u1", _fs.Find($"{Top}/anders.txt")!.PlaceholderId);
         Assert.Null(_fs.Find($"{Top}/neu.txt"));
@@ -345,10 +343,14 @@ public sealed class LocalChangeProcessorTests : IDisposable
         await Settle(2);
 
         Rename($"{Top}/neu.txt", $"{Top}/B/neu.txt");
-        await Settle(2);
+        await Settle(10);
+        Assert.Single(_actions.Uploads);
 
-        Assert.Equal(new UploadRequest($"{Top}/neu.txt", null, "b", "neu.txt", $"C:/sync/{Top}/B/neu.txt", null), _actions.Uploads[1]);
-        // Not started before the move: the new request replaced it in the queue.
+        // Not started before the move: the queue dropped it (file gone) without a completion. Then it is queued
+        // again from the file's new place.
+        _actions.Queued.Clear();
+        await Settle(10);
+        Assert.Equal(new UploadRequest($"{Top}/B/neu.txt", null, "b", "neu.txt", $"C:/sync/{Top}/B/neu.txt", null), _actions.Uploads[1]);
         _actions.Complete(_actions.Uploads[1], File("u1", "b", "neu.txt", size: 5));
         await Settle(20);
         Assert.Equal(2, _actions.Calls.Count);
@@ -364,6 +366,7 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Write($"{Top}/neu.txt", "hallo");
         await Settle(2);
 
+        var first = _actions.Uploads.Single();
         Rename($"{Top}/neu.txt", $"{Team}/neu.txt");
         await Settle(20);
 
@@ -371,6 +374,83 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal([new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.ReadOnly)], _problems);
         Assert.Empty(_state.Uploads());
         Assert.NotNull(_fs.Find($"{Team}/neu.txt"));
+
+        // It was already running: the server copy appears at the old place, and the user is told why.
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(5);
+        Assert.Equal("u1", _fs.Find($"{Top}/neu.txt")!.PlaceholderId);
+        Assert.Equal(new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.UploadedBeforeMove), _problems[^1]);
+        Assert.Single(_actions.Uploads);
+    }
+
+    [Fact]
+    public async Task Rename_after_upload_finished_in_queue_gives_one_item()
+    {
+        Add(Folder("b", Root, "B"));
+        Start();
+        Open("b");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+
+        // The queue finished the upload, its completion is still behind the round that sees the move.
+        Rename($"{Top}/neu.txt", $"{Top}/B/anders.txt");
+        _actions.Queued.Remove(first.Key);
+        await Settle(2);
+        Assert.Single(_actions.Uploads);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(20);
+
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 b anders.txt"], _actions.Calls);
+        var item = Assert.Single(_view.Items.Values, i => !i.IsFolder);
+        Assert.Equal(("b", "anders.txt"), (item.ParentId, item.Name));
+        Assert.Equal("u1", _fs.Find($"{Top}/B/anders.txt")!.PlaceholderId);
+        Assert.Null(_fs.Find($"{Top}/neu.txt"));
+    }
+
+    [Fact]
+    public async Task Move_into_folder_whose_creation_failed_waits_and_keeps_the_name()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        var offline = true;
+        _actions.Fail = call => offline && call.StartsWith("CreateFolder", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+
+        _fs.UserCreateFolder($"{Top}/Neu");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/Neu"));
+        Rename($"{Top}/neu.txt", $"{Top}/Neu/neu.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(3);
+
+        Assert.NotNull(_fs.Find($"{Top}/Neu/neu.txt")); // not renamed or moved back
+        Assert.Equal("u1", _state.Get($"{Top}/Neu/neu.txt")!.ItemId);
+        Assert.DoesNotContain(_actions.Calls, c => c.StartsWith("Move", StringComparison.Ordinal));
+
+        offline = false;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 5);
+        Assert.Contains("Move u1 n1 -", _actions.Calls);
+        Assert.Equal("n1", _view.Items["u1"].ParentId);
+        Assert.Single(_view.Items.Values, i => !i.IsFolder);
+    }
+
+    [Fact]
+    public async Task Move_into_ignored_folder_stays_held_after_60s()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _fs.UserCreateFolder($"{Top}/$RECYCLE.BIN");
+
+        Rename($"{Top}/a.txt", $"{Top}/$RECYCLE.BIN/a.txt");
+        await Settle(70);
+
+        Assert.Empty(_actions.Calls);
+        Assert.NotNull(_fs.Find($"{Top}/$RECYCLE.BIN/a.txt")); // not undone
+        Assert.Equal([new LocalProblem($"{Top}/$RECYCLE.BIN/a.txt", LocalProblemCodes.IgnoredName)], _problems);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f1")!.Path);
     }
 
     [Fact]
@@ -845,7 +925,7 @@ public sealed class LocalChangeProcessorTests : IDisposable
         var engine = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
         _actions.Host = engine;
         engine.ApplyFailed += (id, ex) => _failures.Add($"apply {id}: {ex}");
-        var processor = new LocalChangeProcessor(_fs, engine, _state, _view, _actions, p => "C:/sync/" + p, _time, _actions.IsQueued);
+        var processor = new LocalChangeProcessor(_fs, engine, _state, _view, _actions, p => "C:/sync/" + p, _actions.IsQueued, _time);
         processor.Problem += _problems.Add;
         processor.Error += ex => _failures.Add($"processor: {ex}");
         return (engine, processor);
