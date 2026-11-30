@@ -8,6 +8,7 @@
 #       the user must be logged on at the server
 #   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
 #   apps/desktop/scripts/windows-remote.sh setup     (installer; arrives in Task 8)
+# SYNCLET_LIVE_URL and SYNCLET_LIVE_TOKEN are forwarded to `test` when set (live server tests).
 # SKIP_TESTS=1 skips the test run before publish.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
 # worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
@@ -42,7 +43,12 @@ case "$cmd" in
     args=""
     for a in "$@"; do args+=" '${a//\'/\'\'}'"; done
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
-    ssh "$host" "Set-Location '$dest\\apps\\desktop'; dotnet test$args; exit \$LASTEXITCODE"
+    # SYNCLET_LIVE_URL / SYNCLET_LIVE_TOKEN (live server tests) are forwarded when set.
+    envs=""
+    for v in SYNCLET_LIVE_URL SYNCLET_LIVE_TOKEN; do
+      if [ -n "${!v:-}" ]; then envs+="\$env:$v = '${!v//\'/\'\'}'; "; fi
+    done
+    ssh "$host" "${envs}Set-Location '$dest\\apps\\desktop'; dotnet test$args; exit \$LASTEXITCODE"
     ;;
   integration)
     ship
