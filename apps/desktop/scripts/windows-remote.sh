@@ -9,6 +9,8 @@
 #   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
 #   apps/desktop/scripts/windows-remote.sh setup     (publish + Inno Setup installer, copied to apps/desktop/out/windows/Synclet-Setup-<version>.exe)
 # SYNCLET_LIVE_URL and SYNCLET_LIVE_TOKEN are forwarded to `test` when set (live server tests).
+# Every dotnet call runs without MSBuild node reuse and is retried once on MSB4166 (build.ps1); SYNCLET_FAKE_MSB4166=1
+# is forwarded to simulate that crash on the first attempt.
 # SKIP_TESTS=1 skips the test run before publish and setup.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
 # worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
@@ -19,6 +21,8 @@ set -euo pipefail
 export COPYFILE_DISABLE=1
 
 host="${WIN_HOST:-jens@172.20.90.23}"
+fake=""
+if [ -n "${SYNCLET_FAKE_MSB4166:-}" ]; then fake="\$env:SYNCLET_FAKE_MSB4166 = '${SYNCLET_FAKE_MSB4166//\'/\'\'}'; "; fi
 cmd="${1:-}"
 if [ $# -gt 0 ]; then shift; fi
 
@@ -40,15 +44,19 @@ ship() {
 case "$cmd" in
   test)
     ship
-    args=""
-    for a in "$@"; do args+=" '${a//\'/\'\'}'"; done
+    # The dotnet test arguments travel base64-encoded (newline-joined), see integration.
+    b64=""
+    if [ $# -gt 0 ]; then
+      joined="$(printf '%s\n' "$@")"
+      b64=" -TestArgs64 $(printf '%s' "$joined" | base64 | tr -d '\n')"
+    fi
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
     # SYNCLET_LIVE_URL / SYNCLET_LIVE_TOKEN (live server tests) are forwarded when set.
     envs=""
     for v in SYNCLET_LIVE_URL SYNCLET_LIVE_TOKEN; do
       if [ -n "${!v:-}" ]; then envs+="\$env:$v = '${!v//\'/\'\'}'; "; fi
     done
-    ssh "$host" "${envs}Set-Location '$dest\\apps\\desktop'; dotnet test$args; exit \$LASTEXITCODE"
+    ssh "$host" "${envs}${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task test$b64; exit \$LASTEXITCODE"
     ;;
   integration)
     ship
@@ -58,13 +66,13 @@ case "$cmd" in
       joined="$(printf '%s\n' "$@")"
       b64=" -TestArgs64 $(printf '%s' "$joined" | base64 | tr -d '\n')"
     fi
-    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task integration$b64; exit \$LASTEXITCODE"
+    ssh "$host" "${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task integration$b64; exit \$LASTEXITCODE"
     ;;
   publish)
     ship
     skip=""
     if [ "${SKIP_TESTS:-0}" = 1 ]; then skip=" -SkipTests"; fi
-    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task publish$skip; exit \$LASTEXITCODE"
+    ssh "$host" "${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task publish$skip; exit \$LASTEXITCODE"
     out="$root/apps/desktop/out/windows"
     # Extract aside and swap in only when complete: a failed copy keeps the previous output.
     mkdir -p "$root/apps/desktop/out"
@@ -79,7 +87,7 @@ case "$cmd" in
     ship
     skip=""
     if [ "${SKIP_TESTS:-0}" = 1 ]; then skip=" -SkipTests"; fi
-    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task setup$skip; exit \$LASTEXITCODE"
+    ssh "$host" "${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task setup$skip; exit \$LASTEXITCODE"
     mkdir -p "$root/apps/desktop/out/windows"
     tmp="$(mktemp -d "$root/apps/desktop/out/.setup.XXXXXX")"
     trap 'rm -rf "$tmp"' EXIT

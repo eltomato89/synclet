@@ -1,5 +1,7 @@
 # Build tasks for the Windows client (run on Windows, from anywhere):
-#   pwsh build.ps1 -Task test          dotnet test of the whole solution
+#   pwsh build.ps1 -Task test [-TestArgs ...]   dotnet test of the whole solution
+# All dotnet calls run without MSBuild node reuse and with -p:UseSharedCompilation=false and are retried once on MSB4166
+# (MSBuild child node crash); SYNCLET_FAKE_MSB4166=1 simulates that crash on the first attempt.
 #   pwsh build.ps1 -Task publish       tests (unless -SkipTests), then self-contained win-x64 publish to out\windows
 #   pwsh build.ps1 -Task setup         publish, then Inno Setup 6 builds out\setup\Synclet-Setup-<version>.exe
 #                                      (the version comes from Directory.Build.props; ISCC is looked up in the usual places)
@@ -12,7 +14,7 @@
 param(
     [ValidateSet('test', 'publish', 'setup', 'integration')][string]$Task = 'test',
     [switch]$SkipTests,
-    # Extra dotnet test arguments for -Task integration; -TestArgs64 is the same as base64 of the
+    # Extra dotnet test arguments (-Task test and integration); -TestArgs64 is the same as base64 of the
     # newline-joined UTF-8 list (used by windows-remote.sh, so no quoting survives two shells).
     [string[]]$TestArgs = @(),
     [string]$TestArgs64 = ''
@@ -21,11 +23,41 @@ $ErrorActionPreference = 'Stop'
 $desktop = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 Set-Location $desktop
 
+# MSBuild child nodes occasionally die with MSB4166 on the build server. No node reuse and no shared compiler
+# server keep stray processes out of the picture; if it still happens, the whole command runs exactly once more
+# and the exit code of the second run counts. SYNCLET_FAKE_MSB4166=1 simulates the crash on the first attempt
+# (no dotnet run, fake MSB4166 line, exit 1) to test the retry path.
+# `dotnet test` (Microsoft.Testing.Platform) passes an unknown -nodeReuse:false on to the test app (exit 5, handshake
+# failure), so node reuse is switched off through the environment for every command, and the switch itself is
+# only added for build and publish.
+$env:MSBUILDDISABLENODEREUSE = '1'
+function Get-MsbuildFlags([string[]]$DotnetArgs) {
+    if ($DotnetArgs[0] -eq 'test') { return @('-p:UseSharedCompilation=false') }
+    return @('-nodeReuse:false', '-p:UseSharedCompilation=false')
+}
+function Test-NodeCrash([string]$Text) { return $Text -match 'MSB4166' }
+function Invoke-Dotnet([string[]]$DotnetArgs) {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if ($attempt -eq 1 -and $env:SYNCLET_FAKE_MSB4166 -eq '1') {
+            $lines = @('MSBUILD : error MSB4166: Child node "2" exited prematurely. (simulated by SYNCLET_FAKE_MSB4166)')
+            $lines | ForEach-Object { Write-Host $_ }
+            $code = 1
+        }
+        else {
+            $lines = New-Object System.Collections.Generic.List[string]
+            & dotnet @DotnetArgs @(Get-MsbuildFlags $DotnetArgs) 2>&1 | ForEach-Object { $l = "$_"; Write-Host $l; $lines.Add($l) }
+            $code = $LASTEXITCODE
+        }
+        if ($code -eq 0 -or $attempt -eq 2 -or -not (Test-NodeCrash ($lines -join "`n"))) { return $code }
+        Write-Host "build.ps1: MSBuild node crash (MSB4166) in 'dotnet $($DotnetArgs -join ' ')', retrying once"
+    }
+}
+
 if ($Task -eq 'integration') {
     $project = 'tests/Synclet.Sync.Windows.Tests'
     if ($TestArgs64) { $TestArgs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TestArgs64)) -split "`n" }
-    dotnet build $project
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $code = Invoke-Dotnet @('build', $project)
+    if ($code -ne 0) { exit $code }
 
     $run = "synclet-integration-$([guid]::NewGuid().ToString('N').Substring(0, 12))"
     $work = Join-Path $env:TEMP $run
@@ -74,16 +106,17 @@ Set-Content -Path '$done' -Value `$(if (`$null -eq `$LASTEXITCODE) { 1 } else { 
 }
 
 if ($Task -eq 'test' -or ($Task -in 'publish', 'setup' -and -not $SkipTests)) {
-    dotnet test
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($TestArgs64) { $TestArgs = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($TestArgs64)) -split "`n" }
+    $code = Invoke-Dotnet (@('test') + $TestArgs)
+    if ($code -ne 0) { exit $code }
 }
 if ($Task -in 'publish', 'setup') {
     # Publish next to the target and swap it in only when it succeeded: a failed publish keeps the previous output.
     $out = Join-Path $desktop 'out\windows'
     $staging = "$out.new"
     if (Test-Path $staging) { Remove-Item -Recurse -Force $staging }
-    dotnet publish src/Synclet.Windows.App -c Release -r win-x64 --self-contained true -o $staging
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $code = Invoke-Dotnet @('publish', 'src/Synclet.Windows.App', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-o', $staging)
+    if ($code -ne 0) { exit $code }
     if (-not (Test-Path (Join-Path $staging 'Synclet.exe'))) { throw "the publish produced no Synclet.exe in $staging" }
     if (Test-Path $out) { Remove-Item -Recurse -Force $out }
     Move-Item $staging $out
