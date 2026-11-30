@@ -636,6 +636,69 @@ public sealed class MirrorSyncTests : IDisposable
         Assert.Empty(await _sync.ListChildrenAsync("root", Ct));
     }
 
+    [Fact]
+    public async Task Throwing_host_callback_is_reported_and_the_rest_is_delivered()
+    {
+        var team = _server.AddSpace("Familie");
+        await StartAsync(_server.RootOf(team));
+        var failures = new List<Exception>();
+        _sync.HostCallbackFailed += failures.Add;
+        _host.OnChanges = _ => throw new InvalidOperationException("platform broke");
+        _server.AddFile("root", "a.txt");
+        _server.RemoveSpace(team);
+
+        await DrainAsync(SyncIds.PersonalSpace, team); // the callback's exception does not surface here
+
+        Assert.Equal("platform broke", Assert.Single(failures).Message);
+        Assert.Single(_host.ChangeEvents);
+        Assert.Single(_host.SpaceEvents); // queued after the throwing one, still delivered
+        Assert.Contains("a.txt", ChildNames("root"));
+    }
+
+    [Fact]
+    public async Task Throwing_host_callback_does_not_mask_the_drain_failure()
+    {
+        var team = _server.AddSpace("Familie");
+        await StartAsync(_server.RootOf(team));
+        var failures = new List<Exception>();
+        _sync.HostCallbackFailed += failures.Add;
+        _host.OnChanges = _ => throw new InvalidOperationException("platform broke");
+        _server.AddFile("root", "a.txt");
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith($"changes {team}", StringComparison.Ordinal))
+                throw new SyncApiException(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden, "no", null, null);
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync(SyncIds.PersonalSpace, team));
+
+        Assert.Equal(SyncErrorCodes.Forbidden, e.Code);
+        Assert.Single(failures);
+    }
+
+    [Fact]
+    public async Task Apply_stores_written_items_and_reports_them()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var folder = await _server.CreateFolderAsync("root", "Neu", OnConflict.Fail, Ct);
+        var hidden = _server.AddFolder(folder.Id, "Tief");
+
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, folder, null), new SyncChange(SyncIds.Upsert, hidden, null)], Ct);
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Delete, null, file.Id), new SyncChange(SyncIds.Delete, null, "f_9999")], Ct);
+
+        Assert.NotNull(_db.GetItem(folder.Id));
+        Assert.Null(_db.GetItem(hidden.Id)); // its parent is not listed
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Equal(2, _host.Changes.Count);
+        Assert.Contains(_host.Changes, c => c.Old is null && c.New?.Id == folder.Id);
+        Assert.Contains(_host.Changes, c => c.Old?.Id == file.Id && c.New is null);
+
+        _host.Clear();
+        await DrainAsync(); // the journal repeats these entries: nothing new
+        Assert.Empty(_host.Changes);
+    }
+
     /// <summary>Passes everything through but drops change entries the filter rejects.</summary>
     private sealed class FilteringApi(FakeSyncServer inner, Func<SyncChange, bool> keep) : ISyncApi
     {
