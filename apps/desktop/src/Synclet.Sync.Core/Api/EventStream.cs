@@ -125,7 +125,7 @@ public sealed class SseParser
 /// not <c>text/event-stream</c> and an over-long line back off to the maximum. A connection that delivers
 /// nothing (no event, no ping) for 60 s is dropped. All waiting goes through the <see cref="TimeProvider"/>.
 /// </summary>
-public sealed class EventStream
+public sealed class EventStream : Hosting.IEventSource
 {
     public static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(60);
 

@@ -340,6 +340,22 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
                 NullableString(r, 10)),
             ("$now", Ms(now)), ("$max", max));
 
+    /// <summary>The queued upload of <paramref name="key"/>, or null (uses the unique index on <c>key</c>).</summary>
+    public UploadRow? GetUploadByKey(string key) =>
+        Query("""
+            SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error
+            FROM uploads WHERE key=$key
+            """,
+            r => new UploadRow(r.GetInt64(0), r.GetString(1), r.GetString(2), NullableString(r, 3), NullableString(r, 4),
+                NullableString(r, 5), r.GetString(6), NullableString(r, 7), r.GetInt32(8), FromMs(r.GetInt64(9)),
+                NullableString(r, 10)),
+            ("$key", key)).FirstOrDefault();
+
+    /// <summary>Postpones an upload without counting an attempt (the target is unavailable, not the upload broken).</summary>
+    public void DeferUpload(long id, string error, DateTimeOffset nextAttemptAt) =>
+        Exec("UPDATE uploads SET last_error=$e, next_attempt_at=$t WHERE id=$id",
+            ("$e", error), ("$t", Ms(nextAttemptAt)), ("$id", id));
+
     public void CompleteUpload(long id) => Exec("DELETE FROM uploads WHERE id=$id", ("$id", id));
 
     /// <summary>Records a failed attempt: attempts+1, the error, and the time of the next try.</summary>

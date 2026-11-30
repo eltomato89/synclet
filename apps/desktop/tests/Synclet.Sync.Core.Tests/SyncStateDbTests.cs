@@ -215,6 +215,28 @@ public sealed class SyncStateDbTests : IDisposable
     }
 
     [Fact]
+    public void Uploads_get_by_key_and_defer_without_attempt()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.FromUnixTimeSeconds(1_800_000_000));
+        using var db = SyncStateDb.InMemory(time);
+        var now = time.GetUtcNow();
+        Assert.Null(db.GetUploadByKey("k"));
+        var id = db.EnqueueUpload("k", "update", "item", "p", "n", "/a", "e1");
+        db.FailUpload(id, "boom", now);
+
+        db.DeferUpload(id, "space_unavailable", now.AddMinutes(5));
+
+        var row = db.GetUploadByKey("k")!;
+        Assert.Equal(id, row.Id);
+        Assert.Equal(1, row.Attempts);
+        Assert.Equal("space_unavailable", row.LastError);
+        Assert.Equal(now.AddMinutes(5), row.NextAttemptAt);
+        Assert.Equal(("item", "p", "n", "/a", "e1"), (row.ItemId, row.ParentId, row.Name, row.LocalPath, row.BaseEtag));
+        db.CompleteUpload(id);
+        Assert.Null(db.GetUploadByKey("k"));
+    }
+
+    [Fact]
     public void Transaction_commits_together_and_rolls_back_on_exception()
     {
         using var db = SyncStateDb.InMemory();
