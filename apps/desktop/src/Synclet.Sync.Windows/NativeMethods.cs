@@ -7,6 +7,7 @@ namespace Synclet.Sync.Windows;
 /// <summary>Win32 declarations Vanara does not cover conveniently.</summary>
 internal static class NativeMethods
 {
+    private const uint FileReadData = 0x0001;
     private const uint FileReadAttributes = 0x0080;
     private const uint FileWriteAttributes = 0x0100;
     private const uint WriteDac = 0x00040000;
@@ -39,6 +40,28 @@ internal static class NativeMethods
         }
         return handle;
     }
+
+    /// <summary>
+    /// Opens a file with data access and no sharing: fails (sharing violation) while any other program has it open, and
+    /// keeps every other program from opening it for data until the handle is closed. Used to drop local content
+    /// only when nobody can write it at the same moment. Never hydrates it (the provider process gets no callbacks).
+    /// </summary>
+    public static SafeFileHandle OpenExclusive(string fullPath)
+    {
+        var handle = CreateFile(@"\\?\" + fullPath, FileReadData | FileReadAttributes | FileWriteAttributes | WriteDac, 0,
+            IntPtr.Zero, OpenExisting, FileFlagBackupSemantics, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException(error == SharingViolation
+                ? $"{fullPath} is open in another program."
+                : $"Opening {fullPath} exclusively failed (Win32 error {error}).", HResultFromWin32(error));
+        }
+        return handle;
+    }
+
+    private const int SharingViolation = 32;
 
     public static HFILE ToHFile(SafeFileHandle handle) => new(handle.DangerousGetHandle());
 

@@ -46,8 +46,11 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private readonly HydrationQueue _hydrator;
     private readonly LocalWatcher _watcher;
     private readonly SemaphoreSlim _stopGate = new(1, 1);
-    private readonly SemaphoreSlim _populateGate = new(1, 1);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _folderGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Task, byte> _background = new();
+    private readonly object _backgroundLock = new();
+    private readonly HostRelay _relay = new();
+    private bool _closing; // under _backgroundLock: no new background work
     private readonly AsyncLocal<List<string>?> _capture = new();
     private readonly ConcurrentDictionary<string, List<string>> _deferred = new(StringComparer.Ordinal);
     private bool _stopped;
@@ -66,26 +69,42 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         FileSystem = new WindowsFileSystem(rootPath);
         Placeholders = new CloudFilesPlaceholders(FileSystem, log);
 
-        var relay = new HostRelay();
-        (Runtime, _api) = factory(db, relay, token);
+        (Runtime, _api) = factory(db, _relay, token);
         _adapter = new RuntimeAdapter(Runtime);
         Engine = new PlaceholderEngine(FileSystem, Placeholders, state, _adapter);
-        relay.Target = Engine;
+        _relay.Target = Engine;
         Processor = new LocalChangeProcessor(FileSystem, Engine, state, _adapter, _adapter, FileSystem.ToFullPath,
             key => db.GetUploadByKey(key) is not null);
         _hydrator = new HydrationQueue(FileSystem, Placeholders, log);
         Pins = new PinStateBridge(_adapter, state, Placeholders, _hydrator, log);
         Provider = new CloudFilesProvider(rootPath, new ContentSource(this), log, new Guard(FileSystem, Processor.Policy));
-        _watcher = new LocalWatcher(FileSystem, Processor.Add, Pins.OnAttributesChanged, () => Background(Processor.ScanAsync), log);
+        _watcher = new LocalWatcher(FileSystem, Processor.Add, Pins.OnAttributesChanged, OnEventsLost, log);
 
         Engine.ContentNeeded += OnEngineContentNeeded;
-        Engine.ApplyFailed += (id, e) => _log.Warn($"Applying a remote change of {id} failed.", e);
+        Engine.ApplyFailed += OnApplyFailed;
+        _hydrator.Failed += (path, e) =>
+        {
+            _log.Warn($"Download of {path} given up.", e);
+            RaiseProblem(new LocalProblem(path, HostProblemCodes.DownloadFailed));
+        };
         Engine.LocalMoveWins += path => RaiseProblem(new LocalProblem(path, LocalProblemCodes.LocalMoveWins));
         Processor.Problem += RaiseProblem;
         Processor.Error += e => _log.Error("Evaluating local changes failed.", e);
         Processor.PinChanged += Pins.OnAttributesChanged;
         Provider.ActionDenied += (full, reason) => RaiseProblem(new LocalProblem(FileSystem.ToRelPath(full) ?? full, reason));
         Runtime.ContentNeeded += OnRuntimeContentNeeded;
+    }
+
+    private void OnApplyFailed(string itemId, Exception error)
+    {
+        _log.Warn($"Applying a remote change of {itemId} failed.", error);
+        RaiseProblem(new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed));
+    }
+
+    private void OnEventsLost()
+    {
+        Background(Processor.ScanAsync);
+        Pins.RescanAll(); // pin attribute changes were lost too
     }
 
     /// <summary>Builds the runtime and its API on the given state database and host (tests: a fake server).</summary>
@@ -129,6 +148,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         CancellationToken ct = default) =>
         StartAsync(account, vault, paths, (db, host, token) =>
         {
+            // Composed like SyncAccountRuntime.Create (shared client, tus state in db), but by hand: sign-out needs the
+            // API for UnregisterCurrentDeviceAsync, which the runtime does not expose.
             var http = SyncHttp.Shared;
             var api = SyncApiClient.Create(http, account.Origin, token, db);
             var events = new EventStream(http, account.Origin, token);
@@ -191,18 +212,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         {
             if (_stopped) return;
             _stopped = true;
-            _watcher.Dispose();
-            _hydrator.Complete();
-            await Pins.DisposeAsync().ConfigureAwait(false);
-            Provider.Disconnect(); // fails running listings and downloads, so hydrations return
-            await _hydrator.DisposeAsync().ConfigureAwait(false);
-            Processor.Dispose();
-            await WaitAsync(Processor.WhenIdleAsync(), "local changes").ConfigureAwait(false);
-            await WaitAsync(Task.WhenAll(_background.Keys), "background work").ConfigureAwait(false);
-            await Runtime.DisposeAsync().ConfigureAwait(false);
-            State.Dispose();
-            _db.Dispose();
-            _log.Info($"Account stopped: {Account.Slug}@{Account.Origin.Host}");
+            var quiet = await ShutdownAsync(beforeDisconnect: null).ConfigureAwait(false);
+            DisposeState(quiet);
         }
         finally
         {
@@ -213,57 +224,202 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     public ValueTask DisposeAsync() => new(StopAsync());
 
     /// <summary>
-    /// Signs the account out of this device: copies <see cref="UnsyncedLocalPaths"/> to <paramref name="rescueFolder"/>
-    /// (when given; same relative structure), stops, unregisters the device at the server (best effort: it may be
-    /// revoked or offline), unregisters the sync root and deletes the folder, the token and the account's state.
+    /// Stops everything in an order where nothing touches what is already gone:
+    /// runtime events off → watcher → pins → no new downloads → (provider) → runtime → downloads drained → local changes
+    /// → background work → runtime disposed. <paramref name="beforeDisconnect"/> (sign-out) runs once the runtime and
+    /// the local change processor stopped, while the provider is still connected (the folders that were never opened
+    /// can still be read by this process) and the state is still open; the provider is disconnected after it.
+    /// Returns false when some work did not finish in time: then the state must not be disposed.
     /// </summary>
-    public async Task SignOutAsync(string? rescueFolder)
+    private async Task<bool> ShutdownAsync(Func<Task>? beforeDisconnect)
     {
-        var unsynced = Snapshot(UnsyncedLocalPaths, []);
-        await StopAsync().ConfigureAwait(false);
-        if (rescueFolder is not null && unsynced.Count > 0) Rescue(unsynced, rescueFolder);
-        try
+        Runtime.ContentNeeded -= OnRuntimeContentNeeded;
+        lock (_backgroundLock) _closing = true;
+        _watcher.Dispose();
+        await Pins.DisposeAsync().ConfigureAwait(false);
+        _hydrator.Complete();
+        if (beforeDisconnect is null) Provider.Disconnect(); // fails running listings and downloads
+        await Runtime.StopAsync().ConfigureAwait(false); // its last host callbacks are done after this
+        _relay.Target = null;
+        var quiet = true;
+        if (beforeDisconnect is not null)
         {
-            await _api.UnregisterCurrentDeviceAsync().ConfigureAwait(false);
+            quiet &= await StopLocalWorkAsync().ConfigureAwait(false);
+            try
+            {
+                await beforeDisconnect().ConfigureAwait(false);
+            }
+            finally
+            {
+                Provider.Disconnect();
+            }
         }
-        catch (Exception ex)
-        {
-            _log.Warn("Unregistering the device at the server failed; signing out locally.", ex);
-        }
-        SyncRootRegistrar.Unregister(SyncRootId, RootPath, deleteFolder: true, _log);
-        await _vault.DeleteAsync(Account.Key).ConfigureAwait(false);
-        new AccountStore(_paths.DataDirectory).Remove(Account.Key);
-        _log.Info($"Signed out: {Account.Slug}@{Account.Origin.Host}");
+        await _hydrator.DisposeAsync().ConfigureAwait(false);
+        quiet &= await StopLocalWorkAsync().ConfigureAwait(false);
+        await Runtime.DisposeAsync().ConfigureAwait(false);
+        return quiet;
     }
 
-    private void Rescue(IReadOnlyList<string> paths, string rescueFolder)
+    private async Task<bool> StopLocalWorkAsync()
     {
-        var copied = 0;
+        Processor.Dispose();
+        var idle = await WaitAsync(Processor.WhenIdleAsync(), "local changes").ConfigureAwait(false);
+        return await WaitAsync(Task.WhenAll(_background.Keys), "background work").ConfigureAwait(false) && idle;
+    }
+
+    private void DisposeState(bool quiet)
+    {
+        if (!quiet)
+        {
+            // Work still running may write to the state: leaving it open is safer than a disposed connection.
+            _log.Warn("Stopping: the state databases stay open because work is still running.");
+            return;
+        }
+        State.Dispose();
+        _db.Dispose();
+        _log.Info($"Account stopped: {Account.Slug}@{Account.Origin.Host}");
+    }
+
+    /// <summary>
+    /// Signs the account out of this device. First everything stops (watcher, runtime, local changes), then the
+    /// unsynced files are listed (<see cref="UnsyncedLocalPaths"/>) and copied to <paramref name="rescueFolder"/> (same
+    /// relative structure, each copy checked by its size). The sync folder is deleted only when the listing worked and
+    /// nothing unsynced is left behind (none, or all copied and checked); otherwise its files are kept as regular files
+    /// (empty placeholders removed) and <see cref="SignOutOutcome.Reason"/> says why. In both cases the device is
+    /// unregistered at the server (best effort: it may be revoked or offline), the sync root unregistered, and the
+    /// token and the account's state deleted.
+    /// </summary>
+    public async Task<SignOutOutcome> SignOutAsync(string? rescueFolder)
+    {
+        await _stopGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_stopped) throw new InvalidOperationException("The account was stopped; start it again to sign out.");
+            _stopped = true;
+            IReadOnlyList<string> unsynced = [];
+            string? reason = null;
+            var quiet = await ShutdownAsync(() =>
+            {
+                try
+                {
+                    unsynced = ListUnsynced();
+                }
+                catch (Exception ex)
+                {
+                    _log.Error("Listing the unsynced files failed; the sync folder is kept.", ex);
+                    reason = SignOutReasons.ListingFailed;
+                }
+                finally
+                {
+                    if (reason is null && unsynced.Count > 0)
+                    {
+                        if (rescueFolder is null) reason = SignOutReasons.NoRescueFolder;
+                        else if (!Rescue(unsynced, rescueFolder)) reason = SignOutReasons.CopyFailed;
+                    }
+                    // Still connected: this process can read and change every placeholder.
+                    if (reason is not null) KeepAsRegularFiles();
+                }
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+
+            var deleteRoot = reason is null;
+            try
+            {
+                await _api.UnregisterCurrentDeviceAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("Unregistering the device at the server failed; signing out locally.", ex);
+            }
+            DisposeState(quiet);
+            SyncRootRegistrar.Unregister(SyncRootId, RootPath, deleteFolder: deleteRoot, _log);
+            await _vault.DeleteAsync(Account.Key).ConfigureAwait(false);
+            new AccountStore(_paths.DataDirectory).Remove(Account.Key);
+            _log.Info(deleteRoot
+                ? $"Signed out: {Account.Slug}@{Account.Origin.Host}"
+                : $"Signed out: {Account.Slug}@{Account.Origin.Host}; sync folder kept ({reason}), {unsynced.Count} unsynced file(s).");
+            return new SignOutOutcome(deleteRoot, deleteRoot ? [] : unsynced, reason);
+        }
+        finally
+        {
+            _stopGate.Release();
+        }
+    }
+
+    /// <summary>The unsynced files at sign-out (tests replace it).</summary>
+    internal Func<IReadOnlyList<string>>? ListUnsyncedOverride { get; set; }
+
+    private IReadOnlyList<string> ListUnsynced() => ListUnsyncedOverride?.Invoke() ?? UnsyncedLocalPaths();
+
+    /// <summary>Copies the files and checks each copy's size; false when any of them failed.</summary>
+    private bool Rescue(IReadOnlyList<string> paths, string rescueFolder)
+    {
+        var ok = true;
         foreach (var rel in paths)
         {
             var source = FileSystem.ToFullPath(rel);
             var target = Path.Combine(rescueFolder, rel.Replace('/', Path.DirectorySeparatorChar));
             try
             {
-                if (!File.Exists(source)) continue;
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 File.Copy(source, target, overwrite: true);
-                copied++;
+                var copied = new FileInfo(target).Length;
+                var original = new FileInfo(source).Length;
+                if (copied != original) throw new IOException($"The copy has {copied} bytes, the original {original}.");
             }
             catch (Exception ex)
             {
                 _log.Warn($"Saving {rel} to {rescueFolder} failed.", ex);
+                ok = false;
             }
         }
-        _log.Info($"{copied} unsynced file(s) saved to {rescueFolder}.");
+        _log.Info(ok ? $"{paths.Count} unsynced file(s) saved to {rescueFolder}." : $"Saving unsynced files to {rescueFolder} failed.");
+        return ok;
+    }
+
+    /// <summary>
+    /// The sync folder stays after sign-out: placeholders become regular files and folders (content stays); files
+    /// without local content are removed (their data is on the server). Best effort, deepest items first.
+    /// </summary>
+    private void KeepAsRegularFiles()
+    {
+        void Visit(string folder)
+        {
+            IReadOnlyList<FileEntry> children;
+            try
+            {
+                children = FileSystem.GetChildren(folder);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn($"Listing {folder} failed while keeping the sync folder.", ex);
+                return;
+            }
+            foreach (var child in children)
+            {
+                try
+                {
+                    if (child.IsFolder) Visit(child.Path);
+                    if (!Placeholders.IsPlaceholder(child.Path)) continue;
+                    if (!child.IsFolder && Placeholders.IsDehydrated(child.Path)) Placeholders.Delete(child.Path);
+                    else Placeholders.Revert(child.Path);
+                }
+                catch (Exception ex)
+                {
+                    _log.Warn($"Keeping {child.Path} as a regular item failed.", ex);
+                }
+            }
+        }
+        Visit("");
     }
 
     // ------------------------------------------------------------ unsynced files
 
     /// <summary>
     /// Local files whose content is not on the server yet: local-only items, files waiting for their upload, tracked
-    /// files changed since their last sync and new files nobody saw yet (not ignored, not temporary). Sync-root
-    /// relative <see cref="RelPath"/> paths, ordered.
+    /// files changed since their last sync and new files nobody saw yet (not ignored, not temporary), in every folder
+    /// on disk. Sync-root relative <see cref="RelPath"/> paths, ordered. Throws when a folder cannot be read (the caller
+    /// must then assume unsynced files exist).
     /// </summary>
     public IReadOnlyList<string> UnsyncedLocalPaths()
     {
@@ -286,7 +442,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             }
             if (disk.IsFolder)
             {
-                if (stored.Populated) Walk(disk.Path, result);
+                // Also folders never opened (or whose listing was abandoned): a user may have written into them.
+                Walk(disk.Path, result);
             }
             else if (stored.ItemId is not null && (disk.Size != stored.LocalSize || disk.ModifiedTicksUtc != stored.LocalMtime))
             {
@@ -328,7 +485,6 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
     private void OnRuntimeContentNeeded(IReadOnlyList<string> ids)
     {
-        if (_stopped) return;
         Background(async () =>
         {
             foreach (var id in ids)
@@ -373,29 +529,52 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// <summary>Populates a folder from this process (Windows would only do it when someone opens it).</summary>
     private async Task PopulateLocallyAsync(string folderId)
     {
-        await _populateGate.WaitAsync().ConfigureAwait(false);
+        using var _ = await LockFolderAsync(folderId, CancellationToken.None).ConfigureAwait(false);
+        if (State.GetByItem(folderId) is not { IsFolder: true, Populated: false } folder) return;
+        var (infos, needed) = await PopulateCapturedAsync(folderId, CancellationToken.None).ConfigureAwait(false);
+        IReadOnlyList<Vanara.PInvoke.HRESULT> results;
         try
         {
-            if (State.GetByItem(folderId) is not { IsFolder: true, Populated: false } folder) return;
-            var (infos, needed) = await PopulateCapturedAsync(folderId, CancellationToken.None).ConfigureAwait(false);
-            var results = Placeholders.CreateMany(folder.Path, infos);
-            var created = infos.Where((_, i) => results[i].Succeeded).ToList();
-            var failed = infos.Where((_, i) => results[i].Failed).ToList();
-            Engine.ConfirmCreated(created.Select(c => c.Id));
-            if (failed.Count > 0)
-            {
-                _log.Warn($"{failed.Count} placeholder(s) could not be created in {folder.Path}.");
-                Engine.AbandonCreated(folderId, failed.Select(f => f.Id));
-            }
-            else
-            {
-                Placeholders.MarkPopulated(folder.Path);
-            }
-            foreach (var path in needed) _hydrator.Enqueue(path);
+            results = Placeholders.CreateMany(folder.Path, infos);
         }
-        finally
+        catch
         {
-            _populateGate.Release();
+            Engine.AbandonCreated(folderId, infos.Select(i => i.Id));
+            throw;
+        }
+        var created = infos.Where((_, i) => results[i].Succeeded).ToList();
+        var failed = infos.Where((_, i) => results[i].Failed).ToList();
+        Engine.ConfirmCreated(created.Select(c => c.Id));
+        if (failed.Count > 0)
+        {
+            _log.Warn($"{failed.Count} placeholder(s) could not be created in {folder.Path}.");
+            Engine.AbandonCreated(folderId, failed.Select(f => f.Id));
+        }
+        else
+        {
+            Placeholders.MarkPopulated(folder.Path);
+        }
+        foreach (var path in needed) _hydrator.Enqueue(path);
+    }
+
+    /// <summary>
+    /// Serializes the populating of one folder (a listing Windows asked for and one this process does for a pin): the
+    /// second one finds the folder populated and adds nothing twice.
+    /// </summary>
+    private async Task<IDisposable> LockFolderAsync(string folderId, CancellationToken ct)
+    {
+        var gate = _folderGates.GetOrAdd(folderId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        return new Releaser(gate);
+    }
+
+    private sealed class Releaser(SemaphoreSlim gate) : IDisposable
+    {
+        private int _done;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _done, 1) == 0) gate.Release();
         }
     }
 
@@ -434,6 +613,15 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// <summary>Runs work in the background; it is waited for (briefly) on stop and never throws.</summary>
     private void Background(Func<Task> work)
     {
+        lock (_backgroundLock)
+        {
+            if (_closing) return;
+            Start(work);
+        }
+    }
+
+    private void Start(Func<Task> work)
+    {
         var task = Task.Run(async () =>
         {
             try
@@ -449,23 +637,12 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         task.ContinueWith(t => _background.TryRemove(t, out _), TaskScheduler.Default);
     }
 
-    private async Task WaitAsync(Task task, string what)
+    /// <summary>Waits up to <see cref="IdleTimeout"/>; false (logged) when the work is still running.</summary>
+    private async Task<bool> WaitAsync(Task task, string what)
     {
-        if (await Task.WhenAny(task, Task.Delay(IdleTimeout)).ConfigureAwait(false) != task)
-            _log.Warn($"Stopping: {what} still running after {IdleTimeout.TotalSeconds:0} s.");
-    }
-
-    private T Snapshot<T>(Func<T> read, T fallback)
-    {
-        try
-        {
-            return read();
-        }
-        catch (Exception ex)
-        {
-            _log.Warn("Listing unsynced files failed.", ex);
-            return fallback;
-        }
+        if (await Task.WhenAny(task, Task.Delay(IdleTimeout)).ConfigureAwait(false) == task) return true;
+        _log.Warn($"Stopping: {what} still running after {IdleTimeout.TotalSeconds:0} s.");
+        return false;
     }
 
     /// <summary>Answers the provider from the engine and the runtime.</summary>
@@ -475,6 +652,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         {
             // The sync root holds only the space folders, which the engine creates itself.
             if (folderId == CloudFilesProvider.RootId) return [];
+            using var _ = await host.LockFolderAsync(folderId, ct).ConfigureAwait(false);
             var (infos, needed) = await host.PopulateCapturedAsync(folderId, ct).ConfigureAwait(false);
             if (needed.Count > 0) host._deferred.AddOrUpdate(folderId, needed, (_, old) => [.. old, .. needed]);
             return infos;
@@ -504,6 +682,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             if (host._deferred.TryRemove(folderId, out var needed))
                 foreach (var path in needed)
                     host._hydrator.Enqueue(path);
+            // A pin may have been set while the listing was answered: its ContentNeeded found no placeholder then.
+            foreach (var file in created.Where(c => !c.IsFolder && host.Runtime.IsPinned(c.Id)))
+                if (host.State.GetByItem(file.Id) is { } entry)
+                    host._hydrator.Enqueue(entry.Path);
         }
 
         public Task<long> ReadAsync(string id, Stream dest, long offset, long length, CancellationToken ct) =>
@@ -568,6 +750,32 @@ internal sealed class RuntimeAdapter(SyncAccountRuntime runtime) : IAccountView,
     public Task PinAsync(string itemId, CancellationToken ct = default) => runtime.PinAsync(itemId, ct);
 
     public void Unpin(string itemId) => runtime.Unpin(itemId);
+}
+
+/// <summary>Result of <see cref="WindowsAccountHost.SignOutAsync"/>.</summary>
+/// <param name="RootDeleted">The sync folder was deleted (nothing unsynced was left in it).</param>
+/// <param name="KeptPaths">Unsynced files left in the kept sync folder (<see cref="RelPath"/> paths); empty when deleted.</param>
+/// <param name="Reason">Why the folder was kept (<see cref="SignOutReasons"/>), or null.</param>
+public sealed record SignOutOutcome(bool RootDeleted, IReadOnlyList<string> KeptPaths, string? Reason);
+
+/// <summary>Codes of <see cref="SignOutOutcome.Reason"/>.</summary>
+public static class SignOutReasons
+{
+    /// <summary>The unsynced files could not be listed: the folder is kept as it is.</summary>
+    public const string ListingFailed = "listing_failed";
+    /// <summary>There are unsynced files and no rescue folder was given.</summary>
+    public const string NoRescueFolder = "no_rescue_folder";
+    /// <summary>Copying (or checking the copy of) an unsynced file failed.</summary>
+    public const string CopyFailed = "copy_failed";
+}
+
+/// <summary>Problem codes the Windows host adds to <see cref="LocalProblemCodes"/>.</summary>
+public static class HostProblemCodes
+{
+    /// <summary>A remote change could not be applied locally (file open, access denied, …); it is tried on the next change.</summary>
+    public const string ApplyFailed = "apply_failed";
+    /// <summary>A pinned file could not be downloaded.</summary>
+    public const string DownloadFailed = "download_failed";
 }
 
 /// <summary>Discards everything (when the app passes no log).</summary>

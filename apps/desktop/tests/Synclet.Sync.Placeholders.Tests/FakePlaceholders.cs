@@ -60,6 +60,24 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
         n.InSync = false;
     }
 
+    /// <summary>Runs inside <see cref="ReloadServerVersion"/> before its stamp check (e.g. a save at that moment).</summary>
+    public Action<string>? DuringReload { get; set; }
+
+    /// <summary>Checks the stamps and dehydrates in one step, like Cloud Files under an exclusive handle.</summary>
+    public bool ReloadServerVersion(string path, PlaceholderInfo info, long mtime, long size)
+    {
+        DuringReload?.Invoke(path);
+        var n = Get(path);
+        if (n.Mtime != mtime || n.Size != size)
+        {
+            Calls.Add($"Reload {path} refused");
+            return false;
+        }
+        ConvertToPlaceholder(path, info);
+        Update(path, info, dehydrate: true);
+        return true;
+    }
+
     public void ConvertToPlaceholder(string path, PlaceholderInfo info)
     {
         Calls.Add($"Convert {path}");

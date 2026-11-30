@@ -49,6 +49,20 @@ public interface IPlaceholderProvider
     /// </summary>
     void ConvertToPlaceholder(string path, PlaceholderInfo info);
 
+    /// <summary>
+    /// After an upload conflict: turns the file at <paramref name="path"/> into the in-sync, dehydrated placeholder of
+    /// the server's version <paramref name="info"/>, but only if it still has the stamps <paramref name="mtime"/> and
+    /// <paramref name="size"/> (what was uploaded). Returns false and changes nothing when the file changed. A real
+    /// file system checks the stamps and dehydrates atomically (no write may slip in between); the default suits
+    /// simulations whose caller checked the stamps itself.
+    /// </summary>
+    bool ReloadServerVersion(string path, PlaceholderInfo info, long mtime, long size)
+    {
+        ConvertToPlaceholder(path, info);
+        Update(path, info, dehydrate: true);
+        return true;
+    }
+
     /// <summary>Sets or clears the read-only state of a file or folder.</summary>
     void SetReadOnly(string path, bool readOnly);
 

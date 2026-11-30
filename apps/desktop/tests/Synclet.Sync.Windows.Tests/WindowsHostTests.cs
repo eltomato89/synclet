@@ -30,6 +30,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
     private readonly AppPaths _paths;
     private readonly List<LocalProblem> _problems = [];
     private WindowsAccountHost? _host;
+    private FakeEventSource? _events;
 
     public WindowsHostTests()
     {
@@ -58,6 +59,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
         try
         {
             if (_host is not null) await _host.StopAsync();
+            _server.BeforeCallAsync = null;
         }
         finally
         {
@@ -93,7 +95,8 @@ public sealed class WindowsHostTests : IAsyncLifetime
     {
         _host = await WindowsAccountHost.StartAsync(_account, _vault, _paths, (db, host, _) =>
         {
-            var runtime = new SyncAccountRuntime(_account, _api, new FakeEventSource(), db, host, TimeProvider.System,
+            _events = new FakeEventSource();
+            var runtime = new SyncAccountRuntime(_account, _api, _events, db, host, TimeProvider.System,
                 new CultureInfo("de-DE"), _account.DeviceName, WindowsAccountHost.FallbackDevice);
             return (runtime, _api);
         }, _log, Ct);
@@ -292,7 +295,255 @@ public sealed class WindowsHostTests : IAsyncLifetime
         Assert.Equal(1, _api.Count($"download {file.Id}"));
     }
 
+
+    // ------------------------------------------------------------ sign-out
+
+    [Fact]
+    public async Task Sign_out_without_unsynced_files_deletes_root()
+    {
+        RequireWindows();
+        _server.AddFile(SyncIds.PersonalRoot, "a.txt", "on the server");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var stateDir = Path.Combine(_paths.DataDirectory, _account.Key16);
+
+        var outcome = await _host!.SignOutAsync(rescueFolder: null);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        Assert.Null(outcome.Reason);
+        Assert.Empty(outcome.KeptPaths);
+        Assert.False(Directory.Exists(Root));
+        Assert.False(SyncRootRegistrar.IsRegistered(Id));
+        Assert.Null(await _vault.GetAsync(_account.Key));
+        Assert.True(_api.Locked(() => _server.Unregistered));
+        Assert.False(Directory.Exists(stateDir));
+    }
+
+    [Fact]
+    public async Task Sign_out_rescues_unsynced_files_then_deletes_root()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        // Written right before signing out: the upload never starts (2 s debounce).
+        await File.WriteAllTextAsync(Local(Personal, "neu.txt"), "not uploaded", Ct);
+        var rescue = Path.Combine(_dir, "rescue");
+
+        var outcome = await _host!.SignOutAsync(rescue);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        Assert.Null(outcome.Reason);
+        Assert.Equal("not uploaded", await File.ReadAllTextAsync(Path.Combine(rescue, Personal, "neu.txt"), Ct));
+        Assert.False(Directory.Exists(Root));
+        Assert.False(SyncRootRegistrar.IsRegistered(Id));
+    }
+
+    [Fact]
+    public async Task Sign_out_without_rescue_folder_keeps_unsynced_files()
+    {
+        RequireWindows();
+        _server.AddFile(SyncIds.PersonalRoot, "online.txt", "only on the server");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await File.WriteAllTextAsync(Local(Personal, "neu.txt"), "not uploaded", Ct);
+
+        var outcome = await _host!.SignOutAsync(rescueFolder: null);
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.NoRescueFolder, outcome.Reason);
+        Assert.Equal([$"{Personal}/neu.txt"], outcome.KeptPaths);
+        AssertKept(Local(Personal, "neu.txt"), "not uploaded");
+        Assert.False(File.Exists(Local(Personal, "online.txt"))); // had no local content
+    }
+
+    [Fact]
+    public async Task Sign_out_keeps_root_when_a_copy_fails()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await File.WriteAllTextAsync(Local(Personal, "neu.txt"), "not uploaded", Ct);
+        // A file where the rescue folder should be: nothing can be copied there.
+        var rescue = Path.Combine(_dir, "rescue-file");
+        await File.WriteAllTextAsync(rescue, "in the way", Ct);
+
+        var outcome = await _host!.SignOutAsync(rescue);
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.CopyFailed, outcome.Reason);
+        Assert.Equal([$"{Personal}/neu.txt"], outcome.KeptPaths);
+        AssertKept(Local(Personal, "neu.txt"), "not uploaded");
+    }
+
+    [Fact]
+    public async Task Sign_out_keeps_root_when_listing_fails()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await File.WriteAllTextAsync(Local(Personal, "neu.txt"), "not uploaded", Ct);
+        _host!.ListUnsyncedOverride = () => throw new IOException("disk gone");
+
+        var outcome = await _host.SignOutAsync(Path.Combine(_dir, "rescue"));
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.ListingFailed, outcome.Reason);
+        AssertKept(Local(Personal, "neu.txt"), "not uploaded");
+        Assert.False(Directory.Exists(Path.Combine(_dir, "rescue")));
+    }
+
+    [Fact]
+    public async Task Unsynced_files_include_unopened_folders()
+    {
+        RequireWindows();
+        var docs = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        _server.AddFile(docs.Id, "remote.txt", "x");
+        await StartAsync();
+        Reader.List(Local(Personal)); // Docs exists, but was never opened
+        Assert.False(_host!.State.Get($"{Personal}/Docs")!.Populated);
+        await File.WriteAllTextAsync(Local(Personal, "Docs", "lokal.txt"), "only here", Ct);
+
+        Assert.Contains($"{Personal}/Docs/lokal.txt", _host.UnsyncedLocalPaths());
+
+        var outcome = await _host.SignOutAsync(rescueFolder: null);
+        Assert.False(outcome.RootDeleted);
+        Assert.Contains($"{Personal}/Docs/lokal.txt", outcome.KeptPaths);
+        AssertKept(Local(Personal, "Docs", "lokal.txt"), "only here");
+    }
+
+    // ------------------------------------------------------------ dehydration is safe
+
+    [Fact]
+    public async Task Dehydrate_keeps_a_file_written_since_its_sync()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "doc.txt", "server text");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var rel = $"{Personal}/doc.txt";
+        var path = Local(Personal, "doc.txt");
+        Reader.Hash(path); // hydrated, in sync
+        var stamp = new FileInfo(path);
+        var (mtime, size) = (stamp.LastWriteTimeUtc.Ticks, stamp.Length);
+
+        // Another program writes after the engine found the file clean.
+        Reader.Run($"[IO.File]::AppendAllText('{path}', ' + local edit')");
+
+        var info = new PlaceholderInfo(file.Id, "doc.txt", false, 11, file.CreatedAt, file.ModifiedAt, false);
+        Assert.Throws<IOException>(() => _host!.Placeholders.Update(rel, info, dehydrate: true));
+        Assert.False(_host!.Placeholders.Dehydrate(rel, mtime, size)); // stamps differ
+        Assert.False(IsDehydrated(path));
+        Assert.Equal("server text + local edit", await File.ReadAllTextAsync(path, Ct));
+    }
+
+    [Fact]
+    public async Task Open_file_is_not_dehydrated()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "open.txt", "in use");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var rel = $"{Personal}/open.txt";
+        var path = Local(Personal, "open.txt");
+        Reader.Hash(path);
+        var stamp = new FileInfo(path);
+        var info = new PlaceholderInfo(file.Id, "open.txt", false, 6, file.CreatedAt, file.ModifiedAt, false);
+
+        using (var holder = Reader.Start(
+                   $"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite'); 'ready'; [Console]::Out.Flush(); Start-Sleep 60"))
+        {
+            try
+            {
+                Assert.Equal("ready", (await holder.StandardOutput.ReadLineAsync(Ct))?.Trim());
+                Assert.Throws<IOException>(() => _host!.Placeholders.Update(rel, info, dehydrate: true));
+                Assert.Throws<IOException>(() => _host!.Placeholders.Dehydrate(rel, stamp.LastWriteTimeUtc.Ticks, stamp.Length));
+                Assert.False(IsDehydrated(path));
+            }
+            finally
+            {
+                holder.Kill(entireProcessTree: true);
+                await holder.WaitForExitAsync(Ct);
+            }
+        }
+
+        // Closed again: now it can be freed.
+        Assert.True(_host!.Placeholders.Dehydrate(rel, stamp.LastWriteTimeUtc.Ticks, stamp.Length));
+        Assert.True(IsDehydrated(path));
+    }
+
+    // ------------------------------------------------------------ pins inside pinned folders
+
+    [Fact]
+    public async Task Free_up_space_inside_pinned_folder_demotes_the_folder_pin()
+    {
+        RequireWindows();
+        var docs = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        var a = _server.AddFile(docs.Id, "a.txt", "aaa");
+        var b = _server.AddFile(docs.Id, "b.txt", "bbb");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Docs"));
+        await _host!.Pins.PinAsync(docs.Id, Ct);
+        var pathA = Local(Personal, "Docs", "a.txt");
+        var pathB = Local(Personal, "Docs", "b.txt");
+        await Eventually(() => !IsDehydrated(pathA) && !IsDehydrated(pathB));
+
+        Reader.Run($"attrib -P +U '{pathA}'");
+
+        await Eventually(() => !_host.Runtime.IsPinned(a.Id));
+        await Eventually(() => IsDehydrated(pathA));
+        Assert.True(_host.Runtime.IsPinned(b.Id));
+        Assert.False(_host.Runtime.IsPinned(docs.Id));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs/b.txt"));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED, _host.Placeholders.GetPinState($"{Personal}/Docs"));
+        await Eventually(() => _host.Placeholders.GetPinState($"{Personal}/Docs/a.txt") == CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
+        // Nothing downloads it again.
+        await Task.Delay(3000, Ct);
+        Assert.True(IsDehydrated(pathA));
+        Assert.False(IsDehydrated(pathB));
+    }
+
+    // ------------------------------------------------------------ stopping
+
+    [Fact]
+    public async Task Remote_change_during_stop_touches_nothing_disposed()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var draining = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _api.Locked(() =>
+        {
+            _server.AddFile(SyncIds.PersonalRoot, "late.txt", "arrives while stopping");
+            _server.BeforeCallAsync = async call =>
+            {
+                if (!call.StartsWith("changes personal", StringComparison.Ordinal)) return;
+                draining.TrySetResult();
+                await Task.Delay(1500);
+            };
+            return true;
+        });
+
+        _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+        await draining.Task.WaitAsync(Wait, Ct);
+        await _host!.StopAsync();
+
+        Assert.False(_log.Contains("ObjectDisposedException"));
+        Assert.False(_log.Contains("Stopping:")); // everything finished in time, state disposed afterwards
+        Assert.DoesNotContain(Problems(), p => p.Code == HostProblemCodes.ApplyFailed);
+        Assert.DoesNotContain(_host.Runtime.Status.Problems, p => p.Code == "host_callback");
+    }
+
     // ------------------------------------------------------------ helpers
+
+    /// <summary>The file is still there, readable by other programs, and the sync root is gone.</summary>
+    private void AssertKept(string path, string content)
+    {
+        Assert.False(SyncRootRegistrar.IsRegistered(Id));
+        Assert.True(File.Exists(path));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes(content)), Reader.Hash(path));
+        Assert.Null(_vault.GetAsync(_account.Key).Result);
+    }
 
     private List<LocalProblem> Problems()
     {
