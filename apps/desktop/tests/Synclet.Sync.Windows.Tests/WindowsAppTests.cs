@@ -175,6 +175,71 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Assert.Equal("first", await next.WaitAsync(TimeSpan.FromSeconds(20), Ct));
     }
 
+    [Fact]
+    public async Task Quit_signal_reaches_the_first_instance_and_wait_ends_with_it()
+    {
+        RequireWindows();
+        var name = @"Local\Synclet-Test-" + Guid.NewGuid().ToString("N")[..12];
+        Assert.False(SingleInstance.SignalQuit(name)); // nobody runs
+        var quit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        using var first = new InstanceThread(name, i => i.QuitRequested += () => quit.TrySetResult());
+        Assert.NotNull(first.Instance);
+        Assert.False(await OnNewThread(() => SingleInstance.WaitUntilEnded(name, TimeSpan.FromMilliseconds(200))));
+
+        Assert.True(await OnNewThread(() => SingleInstance.SignalQuit(name)));
+        await quit.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        var ended = OnNewThread(() => SingleInstance.WaitUntilEnded(name, TimeSpan.FromSeconds(20)));
+        first.Dispose(); // "Beenden" completed
+        Assert.True(await ended.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+    }
+
+    [Fact]
+    public void Installer_commands_are_found_case_insensitively()
+    {
+        Assert.Equal("--quit", InstallerCommands.Find(["--autostart", "--QUIT"]));
+        Assert.Equal("--unregister-roots", InstallerCommands.Find(["--unregister-roots"]));
+        Assert.Null(InstallerCommands.Find(["--autostart"]));
+        Assert.Null(InstallerCommands.Find([]));
+    }
+
+    [Fact]
+    public void Unregister_roots_unregisters_only_registered_roots_and_keeps_folders()
+    {
+        RequireWindows();
+        Directory.CreateDirectory(_paths.DataDirectory);
+        var other = _account with { Key = "srv2:" + Guid.NewGuid().ToString("N"), Slug = "bert" };
+        other = other with { Key16 = AccountStore.Key16(other.Key) };
+        var store = new AccountStore(_paths.DataDirectory);
+        store.Save(_account);
+        store.Save(other);
+        Directory.CreateDirectory(Root);
+        File.WriteAllText(Path.Combine(Root, "keep.txt"), "x");
+        var unregistered = new List<(string Id, string Root)>();
+
+        var cleaned = new List<(string Root, bool Dry)>();
+        SyncRootCleanupResult Clean(string root, bool dry)
+        {
+            cleaned.Add((root, dry));
+            return new(2, 1, 0, 0);
+        }
+
+        var dry = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, true, Clean, (id, root) => unregistered.Add((id, root)));
+        Assert.Equal(1, dry.Roots);
+        Assert.Empty(unregistered); // a dry run changes nothing
+        Assert.Equal([(Root, true)], cleaned);
+        cleaned.Clear();
+
+        var result = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, false, Clean, (id, root) => unregistered.Add((id, root)));
+
+        Assert.Equal(1, result.Roots);
+        Assert.Equal(new SyncRootCleanupResult(2, 1, 0, 0), result.Cleanup);
+        Assert.Equal([(Root, false)], cleaned);
+        Assert.Equal([(Id, Root)], unregistered);
+        Assert.True(File.Exists(Path.Combine(Root, "keep.txt")));
+    }
+
     private static Task<T> OnNewThread<T>(Func<T> work)
     {
         var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);

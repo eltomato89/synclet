@@ -7,9 +7,9 @@
 #       Cloud Files tests (Synclet.Sync.Windows.Tests) in the user's interactive session (build.ps1 -Task integration);
 #       the user must be logged on at the server
 #   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
-#   apps/desktop/scripts/windows-remote.sh setup     (installer; arrives in Task 8)
+#   apps/desktop/scripts/windows-remote.sh setup     (publish + Inno Setup installer, copied to apps/desktop/out/windows/Synclet-Setup-<version>.exe)
 # SYNCLET_LIVE_URL and SYNCLET_LIVE_TOKEN are forwarded to `test` when set (live server tests).
-# SKIP_TESTS=1 skips the test run before publish.
+# SKIP_TESTS=1 skips the test run before publish and setup.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
 # worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
 # The server's SSH default shell is PowerShell 7; tar.exe is built in.
@@ -66,13 +66,30 @@ case "$cmd" in
     if [ "${SKIP_TESTS:-0}" = 1 ]; then skip=" -SkipTests"; fi
     ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task publish$skip; exit \$LASTEXITCODE"
     out="$root/apps/desktop/out/windows"
-    rm -rf "$out"; mkdir -p "$out"
-    ssh "$host" "tar.exe -cf - -C '$dest\\apps\\desktop\\out\\windows' ." | tar -xf - -C "$out"
+    # Extract aside and swap in only when complete: a failed copy keeps the previous output.
+    mkdir -p "$root/apps/desktop/out"
+    tmp="$(mktemp -d "$root/apps/desktop/out/.publish.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    ssh "$host" "tar.exe -cf - -C '$dest\\apps\\desktop\\out\\windows' ." | tar -xf - -C "$tmp"
+    if [ ! -f "$tmp/Synclet.exe" ]; then echo "publish: Synclet.exe is missing from the copied output" >&2; exit 1; fi
+    chmod 755 "$tmp"; rm -rf "$out"; mv "$tmp" "$out"
     echo "published to $out"
     ;;
   setup)
-    echo "setup: the installer arrives in Task 8" >&2
-    exit 1
+    ship
+    skip=""
+    if [ "${SKIP_TESTS:-0}" = 1 ]; then skip=" -SkipTests"; fi
+    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task setup$skip; exit \$LASTEXITCODE"
+    mkdir -p "$root/apps/desktop/out/windows"
+    tmp="$(mktemp -d "$root/apps/desktop/out/.setup.XXXXXX")"
+    trap 'rm -rf "$tmp"' EXIT
+    ssh "$host" "tar.exe -cf - -C '$dest\\apps\\desktop\\out\\setup' ." | tar -xf - -C "$tmp"
+    set -- "$tmp"/Synclet-Setup-*.exe
+    if [ ! -f "$1" ]; then echo "setup: no Synclet-Setup-*.exe in the copied output" >&2; exit 1; fi
+    # Only the setup exe is swapped in; the published app next to it stays.
+    rm -f "$root"/apps/desktop/out/windows/Synclet-Setup-*.exe
+    mv "$1" "$root/apps/desktop/out/windows/"
+    echo "setup: $root/apps/desktop/out/windows/$(basename "$1")"
     ;;
   *)
     echo "usage: $0 test [dotnet test args] | integration [dotnet test args] | publish | setup" >&2

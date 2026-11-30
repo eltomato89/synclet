@@ -20,6 +20,8 @@ internal sealed partial class SingleInstance : IDisposable
     private readonly Lock _lock = new();
     private EventWaitHandle? _activate;
     private RegisteredWaitHandle? _wait;
+    private EventWaitHandle? _quit;
+    private RegisteredWaitHandle? _quitWait;
     private bool _disposed;
 
     private SingleInstance(Mutex mutex, string name)
@@ -27,7 +29,12 @@ internal sealed partial class SingleInstance : IDisposable
         _mutex = mutex;
         _activate = new EventWaitHandle(false, EventResetMode.AutoReset, EventName(name));
         _wait = ThreadPool.RegisterWaitForSingleObject(_activate, (_, _) => OnActivate(), null, Timeout.Infinite, executeOnlyOnce: false);
+        _quit = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName(name));
+        _quitWait = ThreadPool.RegisterWaitForSingleObject(_quit, (_, _) => OnQuit(), null, Timeout.Infinite, executeOnlyOnce: false);
     }
+
+    /// <summary>The installer (<c>Synclet.exe --quit</c>) asked this instance to end (raised on a thread pool thread).</summary>
+    public event Action? QuitRequested;
 
     /// <summary>The second start asked for the window (raised on a thread pool thread).</summary>
     public event Action? Activated;
@@ -40,6 +47,26 @@ internal sealed partial class SingleInstance : IDisposable
     }
 
     private static string EventName(string name) => name + "-activate";
+
+    private static string QuitEventName(string name) => name + "-quit";
+
+    /// <summary>
+    /// Asks the running instance of this user to quit (the uninstaller does, by this app's own mutex, never by
+    /// process name). False when none answers (none runs, or it is shutting down already).
+    /// </summary>
+    public static bool SignalQuit(string name)
+    {
+        if (!EventWaitHandle.TryOpenExisting(QuitEventName(name), out var handle)) return false;
+        using (handle) handle.Set();
+        return true;
+    }
+
+    /// <summary>Waits until no instance holds the mutex any more (a running one ended); false on timeout.</summary>
+    public static bool WaitUntilEnded(string name, TimeSpan wait)
+    {
+        using var instance = Acquire(name, wait);
+        return instance is not null;
+    }
 
     /// <summary>The instance when this process is the first; null when another one runs.</summary>
     public static SingleInstance? TryAcquire(string name) => Acquire(name, TimeSpan.Zero);
@@ -109,6 +136,10 @@ internal sealed partial class SingleInstance : IDisposable
             _wait = null;
             _activate?.Dispose();
             _activate = null;
+            _quitWait?.Unregister(null);
+            _quitWait = null;
+            _quit?.Dispose();
+            _quit = null;
         }
     }
 
@@ -117,6 +148,18 @@ internal sealed partial class SingleInstance : IDisposable
         try
         {
             Activated?.Invoke();
+        }
+        catch
+        {
+            // A failing handler must not end the wait.
+        }
+    }
+
+    private void OnQuit()
+    {
+        try
+        {
+            QuitRequested?.Invoke();
         }
         catch
         {

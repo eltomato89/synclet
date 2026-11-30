@@ -8,7 +8,7 @@ namespace Synclet.Windows.App;
 
 /// <summary>
 /// The Windows app: one instance per user (<see cref="SingleInstance"/>; a second start brings the window to the
-/// front), the file log, every stored account started in this process, the tray and the window (at the first start or
+/// front; the uninstaller's <c>--quit</c> ends it, see <see cref="InstallerCommands"/>), the file log, every stored account started in this process, the tray and the window (at the first start or
 /// without an account; <c>--autostart</c> starts in the tray). On "Beenden" the UI ends first, then the hosts stop.
 /// </summary>
 internal static class Program
@@ -34,6 +34,13 @@ internal static class Program
 
         var paths = AppPaths.Default;
         var name = SingleInstance.DefaultName();
+        if (InstallerCommands.Find(args) is { } command)
+        {
+            // The uninstaller's switches: they run instead of the app.
+            var code = InstallerCommands.Run(command, args, name, paths, log);
+            log.Info($"{command} finished with exit code {code}.");
+            return code;
+        }
         var instance = SingleInstance.TryAcquire(name);
         if (instance is null)
         {
@@ -62,6 +69,11 @@ internal static class Program
             var ui = new UiQueue(action => Dispatcher.UIThread.Post(action));
             DesktopApp? app = null;
             instance.Activated += () => ui.Run(() => app?.ShowMainWindow());
+            instance.QuitRequested += () => ui.Run(() =>
+            {
+                log.Info("Quit requested by the uninstaller.");
+                app?.Quit();
+            });
             platform = WindowsPlatformServices.Create(paths, log, version);
             platform.Notice += (title, message) => ui.Run(() => new NoticeWindow(title, message).Show());
             platform.StartStoredAccounts();

@@ -296,6 +296,102 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
 
+    // ------------------------------------------------------------ cleanup before unregistering (installer)
+
+    [Fact]
+    public async Task Cleanup_removes_online_only_stubs_and_keeps_files_with_local_content()
+    {
+        RequireWindows();
+        _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        _server.AddFile(SyncIds.PersonalRoot, "hydrated.txt", "downloaded");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "stubs-only");
+        _server.AddFile(folder.Id, "inside.txt", "only online too");
+        _server.AddFolder(SyncIds.PersonalRoot, "never-opened");
+        await StartAsync();
+        Assert.Contains("stub.txt", Reader.List(Local(Personal)));
+        Reader.List(Local(Personal, "stubs-only"));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("downloaded")), Reader.Hash(Local(Personal, "hydrated.txt")));
+        await _host!.StopAsync();
+        // Written after the stop: not uploaded, so only local.
+        await File.WriteAllTextAsync(Local(Personal, "unsynced.txt"), "mine", Ct);
+
+        var dry = SyncRootCleanup.Run(Root, dryRun: true, _log);
+
+        Assert.Equal(new SyncRootCleanupResult(2, 2, 2, 0), dry);
+        Assert.True(File.Exists(Local(Personal, "stub.txt")));
+        Assert.True(Directory.Exists(Local(Personal, "stubs-only")));
+
+        var result = SyncRootCleanup.Run(Root, dryRun: false, _log);
+
+        Assert.Equal(dry, result);
+        Assert.False(File.Exists(Local(Personal, "stub.txt")));
+        Assert.False(Directory.Exists(Local(Personal, "stubs-only")));
+        Assert.False(Directory.Exists(Local(Personal, "never-opened"))); // never listed: nothing of it is local
+        Assert.Equal("downloaded", await File.ReadAllTextAsync(Local(Personal, "hydrated.txt"), Ct));
+        Assert.Equal("mine", await File.ReadAllTextAsync(Local(Personal, "unsynced.txt"), Ct));
+        Assert.True(Directory.Exists(Root));
+        Assert.True(Directory.Exists(Local(Personal)));
+    }
+
+    [Fact]
+    public async Task Cleanup_removes_read_only_stubs_and_the_dry_run_counts_the_same()
+    {
+        RequireWindows();
+        var team = _server.AddSpace("Team", canWrite: false);
+        var folder = _server.AddFolder(_server.RootOf(team), "docs");
+        _server.AddFile(_server.RootOf(team), "info.txt", "read-only stub");
+        _server.AddFile(folder.Id, "deep.txt", "in a read-only folder");
+        await StartAsync();
+        Reader.List(Local("Team"));
+        Reader.List(Local("Team", "docs"));
+        Assert.True(File.GetAttributes(Local("Team", "info.txt")).HasFlag(FileAttributes.ReadOnly));
+        await _host!.StopAsync();
+
+        var dry = SyncRootCleanup.Run(Root, dryRun: true, _log);
+        Assert.Equal(new SyncRootCleanupResult(2, 0, 3, 0), dry); // docs, Team and the empty personal space folder
+        Assert.True(File.Exists(Local("Team", "info.txt")));
+
+        var result = SyncRootCleanup.Run(Root, dryRun: false, _log);
+
+        Assert.Equal(dry, result);
+        Assert.False(File.Exists(Local("Team", "info.txt")));
+        Assert.False(Directory.Exists(Local("Team", "docs")));
+    }
+
+    [Fact]
+    public async Task Cleanup_does_not_enter_junctions_that_leave_the_sync_root()
+    {
+        RequireWindows();
+        _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await _host!.StopAsync();
+        // Outside the sync root: a normal file and an empty folder; a junction inside the root points at it.
+        var outside = Path.Combine(_dir, "elsewhere");
+        Directory.CreateDirectory(Path.Combine(outside, "empty"));
+        await File.WriteAllTextAsync(Path.Combine(outside, "theirs.txt"), "not ours", Ct);
+        var junction = Local(Personal, "link");
+        Reader.Run($"cmd /c mklink /J '{junction}' '{outside}'");
+        Assert.True(File.GetAttributes(junction).HasFlag(FileAttributes.ReparsePoint));
+
+        var result = SyncRootCleanup.Run(Root, dryRun: false, _log);
+
+        try
+        {
+            Assert.Equal(new SyncRootCleanupResult(1, 0, 0, 0), result); // only stub.txt; nothing found behind the junction
+            Assert.False(File.Exists(Local(Personal, "stub.txt")));
+            Assert.True(_log.Contains($"Not entering {junction}"));
+            Assert.True(Directory.Exists(junction)); // the junction itself stays
+            Assert.Equal("not ours", await File.ReadAllTextAsync(Path.Combine(outside, "theirs.txt"), Ct));
+            Assert.True(Directory.Exists(Path.Combine(outside, "empty")));
+        }
+        finally
+        {
+            // Only the link; the teardown of the sync root must not meet it.
+            if (Directory.Exists(junction)) Directory.Delete(junction);
+        }
+    }
+
     // ------------------------------------------------------------ sign-out
 
     [Fact]
