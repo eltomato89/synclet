@@ -76,6 +76,12 @@ public sealed class PlaceholderEngine : ISyncHost
     /// <summary>A change could not be applied locally (file locked, access denied, any other error). Arguments: item id, the error.</summary>
     public event Action<string, Exception>? ApplyFailed;
 
+    /// <summary>
+    /// A remote rename or move of an item was not applied because its pending local move wins (see
+    /// <see cref="LocalState.PendingMove"/>). Argument: the local path. Raised after the lock was released.
+    /// </summary>
+    public event Action<string>? LocalMoveWins;
+
     /// <summary>The spaces were applied (<see cref="OnSpacesChanged"/>); raised after the lock was released.</summary>
     public event Action<IReadOnlyList<SpaceView>>? SpacesApplied;
 
@@ -109,7 +115,9 @@ public sealed class PlaceholderEngine : ISyncHost
                 _state.SetPopulated(folder.Path, true);
                 batch.Populating = folder.Path;
                 var listed = children.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-                foreach (var stale in _state.Children(folder.Path).Where(e => e.ItemId is not null && !listed.Contains(e.ItemId)))
+                // An item with a pending local move is here because the user put it here; its move is not sent yet.
+                foreach (var stale in _state.Children(folder.Path).Where(e =>
+                             e.ItemId is not null && !listed.Contains(e.ItemId) && _state.PendingMove(e.ItemId) is null))
                     Guard(stale.ItemId!, batch, () => RemoveLocal(stale.Path, batch));
 
                 // Known items first, so they keep their names; then the new ones.
@@ -262,7 +270,15 @@ public sealed class PlaceholderEngine : ISyncHost
 
         // The user moved or renamed the item while it was uploaded and the processor has not sent that yet: the local
         // place wins, only content and version follow the server.
-        if (_state.PendingMove(item.Id) is null)
+        if (_state.PendingMove(item.Id) is { } target)
+        {
+            // Told once per remote rename/move; the processor's own move (to the target) is no override.
+            var toTarget = _state.Get(RelPath.Parent(target))?.ItemId == item.ParentId
+                && WindowsNames.ToServer(RelPath.Name(target)) == item.Name;
+            if (old is not null && (old.ParentId != item.ParentId || old.Name != item.Name) && !toTarget)
+                batch.LocalMoveWins.Add(entry.Path);
+        }
+        else
         {
             if (!parentShown)
             {
@@ -688,6 +704,7 @@ public sealed class PlaceholderEngine : ISyncHost
     {
         foreach (var (id, ex) in batch.Failures) ApplyFailed?.Invoke(id, ex);
         foreach (var path in batch.ContentNeeded.Distinct(StringComparer.Ordinal)) ContentNeeded?.Invoke(path);
+        foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
     }
 
     private sealed class Batch
@@ -695,6 +712,7 @@ public sealed class PlaceholderEngine : ISyncHost
         /// <summary>Items this batch removes that were not removed yet.</summary>
         public HashSet<string> PendingRemovals { get; } = new(StringComparer.Ordinal);
         public List<string> ContentNeeded { get; } = [];
+        public List<string> LocalMoveWins { get; } = [];
         /// <summary>The folder <see cref="Populate"/> fills: it has no untracked local children.</summary>
         public string? Populating { get; set; }
         public List<(string ItemId, Exception Error)> Failures { get; } = [];

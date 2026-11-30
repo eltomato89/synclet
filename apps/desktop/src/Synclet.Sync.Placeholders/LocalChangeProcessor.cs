@@ -140,6 +140,7 @@ public sealed class LocalChangeProcessor : IDisposable
         foreach (var u in _uploads)
             if (u.Request.ItemId is null) _engine.Claim(u.CurrentPath); // queued before a restart
         _engine.SpacesApplied += Policy.SetSpaces;
+        _engine.LocalMoveWins += OnLocalMoveWins;
         _actions.UploadCompleted += OnUploadCompleted;
         if (_touched.Count > 0) _debouncer.Touch(Key);
     }
@@ -223,6 +224,7 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         _actions.UploadCompleted -= OnUploadCompleted;
         _engine.SpacesApplied -= Policy.SetSpaces;
+        _engine.LocalMoveWins -= OnLocalMoveWins;
         _debouncer.Dispose();
         _wake.Dispose();
     }
@@ -880,6 +882,13 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private void OnUploadCompleted(UploadResult result) => Enqueue(() => CompleteAsync(result));
 
+    /// <summary>A remote rename/move was overridden by a pending local move: reported on the round chain.</summary>
+    private void OnLocalMoveWins(string path) => Enqueue(() =>
+    {
+        Report(path, LocalProblemCodes.LocalMoveWins);
+        return Task.CompletedTask;
+    });
+
     private async Task CompleteAsync(UploadResult result)
     {
         var key = result.Request.Key;
@@ -952,7 +961,8 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         if (local is null)
         {
-            if (!IsHeld(target, round)) DropPendingMove(id); // a held rename above it explains its absence
+            // Missing for now (a held rename, or a delete within its grace that may be undone): kept. A real delete
+            // removes the entry after DeleteGrace, and the branch above drops the move then.
             return;
         }
         var decision = Policy.CanWrite(target);

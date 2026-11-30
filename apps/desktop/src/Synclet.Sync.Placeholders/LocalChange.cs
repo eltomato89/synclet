@@ -43,6 +43,11 @@ public static class LocalProblemCodes
     public const string UploadedBeforeMove = "uploaded_before_move";
     /// <summary>A tracked file was renamed to a name the server never accepts (e.g. <c>Thumbs.db</c>); it stays local.</summary>
     public const string IgnoredName = "ignored_name";
+    /// <summary>
+    /// Info: the item was renamed or moved on the server while its local rename/move (made during its upload) was not
+    /// sent yet; the local name and place win and are sent to the server.
+    /// </summary>
+    public const string LocalMoveWins = "local_move_wins";
     /// <summary>The server refused to create a folder; it stays local.</summary>
     public const string CreateFailed = "create_failed";
 }

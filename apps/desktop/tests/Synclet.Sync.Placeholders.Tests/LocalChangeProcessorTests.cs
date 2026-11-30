@@ -526,6 +526,83 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Pending_move_survives_quick_delete_and_restore()
+    {
+        Add(Folder("b", Root, "B"));
+        Start();
+        Open("b");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Rename($"{Top}/neu.txt", $"{Top}/B/anders.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        // Gone for a moment (a round sees it missing), back within the delete grace.
+        Delete($"{Top}/B/anders.txt");
+        await Settle(2.5);
+        Write($"{Top}/B/anders.txt", "hallo");
+        await Settle(10);
+
+        Assert.Contains("Move u1 b anders.txt", _actions.Calls);
+        Assert.DoesNotContain(_actions.Calls, c => c.StartsWith("Delete", StringComparison.Ordinal));
+        Assert.Equal(("b", "anders.txt"), (_view.Items["u1"].ParentId, _view.Items["u1"].Name));
+        Assert.Equal($"{Top}/B/anders.txt", _state.GetByItem("u1")!.Path);
+        Assert.Empty(_state.PendingMoves());
+    }
+
+    [Fact]
+    public async Task Pending_move_into_unopened_folder_survives_its_populate()
+    {
+        Add(Folder("c", Root, "C"));
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Assert.False(_state.Get($"{Top}/C")!.Populated);
+        Rename($"{Top}/neu.txt", $"{Top}/C/neu.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        Open("c"); // before the move is sent: the server lists nothing in C
+        Assert.NotNull(_fs.Find($"{Top}/C/neu.txt"));
+        await Settle(5);
+
+        Assert.Equal([$"Upload {Top}/neu.txt", "Move u1 c -"], _actions.Calls);
+        Assert.NotNull(_fs.Find($"{Top}/C/neu.txt"));
+        Assert.Equal($"{Top}/C/neu.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal("c", _view.Items["u1"].ParentId);
+    }
+
+    [Fact]
+    public async Task Remote_rename_overridden_by_pending_move_is_reported()
+    {
+        Add(Folder("b", Root, "B"));
+        Start();
+        Open("b");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = _actions.Uploads.Single();
+        Rename($"{Top}/neu.txt", $"{Top}/B/anders.txt");
+        await Settle(3);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+
+        // Another device renames the item before the local move is sent: the local move wins, and that is told.
+        var old = _view.Items["u1"];
+        var renamed = old with { Name = "fremd.txt" };
+        _view.Items["u1"] = renamed;
+        _engine.OnRemoteChanged([new ItemChange(old, renamed)]);
+        await Settle(5);
+
+        Assert.Equal("Move u1 b anders.txt", _actions.Calls[^1]);
+        Assert.NotNull(_fs.Find($"{Top}/B/anders.txt"));
+        Assert.Equal([new LocalProblem($"{Top}/B/anders.txt", LocalProblemCodes.LocalMoveWins)], _problems);
+    }
+
+    [Fact]
     public async Task Dropped_request_moved_to_read_only_space_is_not_reported_later()
     {
         _view.Spaces.Add(Space("team", TeamRoot, Team, canWrite: false));
