@@ -6,6 +6,11 @@
     <AssemblyName>Synclet</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\synclet.ico</ApplicationIcon>
+    <!-- The RID makes build/test produce the win-x64 apphost and RID-specific assets (Avalonia's native libraries)
+         next to the tests. SelfContained=false keeps those builds from copying the whole .NET runtime into every
+         bin folder (the SDK default for a RID is not self-contained from .NET 6 on, but stating it keeps that
+         independent of SDK defaults). The release publish passes the self-contained switch (packaging/windows/build.ps1),
+         which overrides this, so the installed app needs no installed runtime. -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <!-- AppStrings.resx is German; AppStrings.en.resx the English satellite. -->

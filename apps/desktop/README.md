@@ -19,7 +19,8 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
 | `tests/Synclet.Sync.Placeholders.Tests`, `tests/Synclet.Desktop.UI.Tests` | Platform-neutral; run on Linux and Windows |
 | `tests/Synclet.Sync.Windows.Tests` | Windows only |
-| `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`) |
+| `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`, `setup`, `integration`); `Synclet.iss`: the Inno Setup 6 installer script |
+| `tools/make-ico.py` | Rebuilds `Synclet.Windows.App/Assets/synclet.ico` (16, 32, 48, 64, 128, 256 px) from the macOS icon PNGs |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
 ## Using the core
@@ -53,7 +54,21 @@ exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (defau
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
 apps/desktop/scripts/windows-remote.sh integration   # Synclet.Sync.Windows.Tests in the logged-on user's desktop session (scheduled task)
 apps/desktop/scripts/windows-remote.sh publish   # self-contained win-x64 publish into apps/desktop/out/windows/ (SKIP_TESTS=1 skips the tests)
+apps/desktop/scripts/windows-remote.sh setup     # publish + Inno Setup: apps/desktop/out/windows/Synclet-Setup-<version>.exe
 ```
+
+### Windows installer
+
+`Synclet-Setup-<version>.exe` (version from `Directory.Build.props`) is an Inno Setup 6 per-user setup: no administrator
+rights, installs to `%LOCALAPPDATA%\Programs\Synclet`, Start menu entry, optional autostart (`HKCU\...\Run\Synclet`),
+"Start Synclet" at the end. It is not code-signed yet (SmartScreen warns). Building needs Inno Setup 6 on the Windows
+machine (`winget install JRSoftware.InnoSetup`; `build.ps1` finds `ISCC.exe` per user, in Program Files or on the PATH).
+
+Uninstall quits the running app through its own switch (`Synclet.exe --quit`, by the app's per-user mutex, never by process
+name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: the folders and
+the already downloaded files stay) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). A
+silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
+`unins000.exe /VERYSILENT /REMOVEROOTS /REMOVEDATA`.
 
 The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the
 neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.

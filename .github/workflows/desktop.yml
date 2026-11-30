@@ -53,3 +53,21 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet test
+      # The self-contained publish and the Inno Setup 6 installer. Inno Setup is not guaranteed on the runner image:
+      # install it from Chocolatey (preinstalled) when ISCC cannot be found.
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          $known = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not ($known | Where-Object { Test-Path $_ }) -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build the installer
+        shell: pwsh
+        run: ./packaging/windows/build.ps1 -Task setup -SkipTests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Synclet-Setup
+          path: apps/desktop/out/setup/Synclet-Setup-*.exe
+          if-no-files-found: error
