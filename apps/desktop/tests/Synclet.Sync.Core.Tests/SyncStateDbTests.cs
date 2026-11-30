@@ -1,3 +1,5 @@
+using System.Globalization;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Time.Testing;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.State;
@@ -284,5 +286,121 @@ public sealed class SyncStateDbTests : IDisposable
         using var db = SyncStateDb.InMemory();
         db.UpsertItems([Item("a", "b", "a", true), Item("b", "a", "b", true)]);
         Assert.NotNull(db.GetAncestors("a"));
+    }
+
+    [Fact]
+    public void Exclusions_roundtrip_and_go_with_their_items()
+    {
+        using var db = SyncStateDb.InMemory();
+        db.UpsertItems([Item("root", null, "r", true), Item("d1", "root", "d1", true), Item("f1", "d1", "f1"), Item("f2", "root", "f2")]);
+        db.Exclude("f1", "personal");
+        db.Exclude("f2", "personal");
+        db.Exclude("f2", "s1"); // re-excluding updates the space
+        Assert.Equal(["f1", "f2"], db.GetExclusions());
+        Assert.Equal(["f1"], db.GetExclusions("personal"));
+        Assert.Equal(["f2"], db.GetExclusions("s1"));
+
+        db.Include("f2");
+        db.Include("unknown");
+        Assert.Equal(["f1"], db.GetExclusions());
+
+        db.DeleteSubtree("d1");
+        Assert.Empty(db.GetExclusions());
+    }
+
+    [Fact]
+    public void Delete_space_removes_its_exclusions()
+    {
+        using var db = SyncStateDb.InMemory();
+        db.Exclude("x", "s1");
+        db.Exclude("p", "personal");
+        db.DeleteSpace("s1");
+        Assert.Equal(["p"], db.GetExclusions());
+    }
+
+    [Fact]
+    public void Reopen_keeps_exclusions()
+    {
+        var path = Path.Combine(_dir, "state.db");
+        using (var db = SyncStateDb.Open(path)) db.Exclude("f", "personal");
+        using (var db = SyncStateDb.Open(path)) Assert.Equal(["f"], db.GetExclusions("personal"));
+    }
+
+    [Fact]
+    public void Schema_1_database_is_migrated_and_keeps_its_data()
+    {
+        var path = Path.Combine(_dir, "v1.db");
+        Directory.CreateDirectory(_dir);
+        var cs = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        using (var conn = new SqliteConnection(cs))
+        {
+            // The schema 1 layout as the first released clients wrote it.
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = """
+                CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                CREATE TABLE spaces(
+                  id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, root_id TEXT NOT NULL,
+                  can_write INTEGER NOT NULL, status TEXT NULL, cursor TEXT NULL);
+                CREATE TABLE items(
+                  id TEXT PRIMARY KEY, space_id TEXT NOT NULL, parent_id TEXT NULL, name TEXT NOT NULL, name_key TEXT NOT NULL,
+                  is_folder INTEGER NOT NULL, size INTEGER NOT NULL, version INTEGER NULL, etag TEXT NOT NULL,
+                  content_etag TEXT NULL, sha256 TEXT NULL, created_at INTEGER NOT NULL, modified_at INTEGER NOT NULL,
+                  caps INTEGER NOT NULL, listed INTEGER NOT NULL DEFAULT 0);
+                CREATE INDEX items_parent_name ON items(parent_id, name_key);
+                CREATE INDEX items_space ON items(space_id);
+                CREATE TABLE pins(item_id TEXT PRIMARY KEY, space_id TEXT NOT NULL);
+                CREATE TABLE uploads(
+                  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, item_id TEXT NULL,
+                  parent_id TEXT NULL, name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL,
+                  attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, last_error TEXT NULL);
+                CREATE TABLE tus(
+                  key TEXT PRIMARY KEY, location TEXT NOT NULL, length INTEGER NOT NULL,
+                  modified_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+                INSERT INTO meta(key, value) VALUES('schema', '1');
+                INSERT INTO spaces(id, kind, name, root_id, can_write, cursor) VALUES('personal', 'personal', 'Meine', 'root', 1, 'c-7');
+                INSERT INTO items(id, space_id, parent_id, name, name_key, is_folder, size, etag, created_at, modified_at, caps, listed)
+                  VALUES('root', 'personal', NULL, 'r', 'r', 1, 0, 'e', 0, 0, 63, 1),
+                        ('d', 'personal', 'root', 'd', 'd', 1, 0, 'e', 0, 0, 63, 1);
+                INSERT INTO pins(item_id, space_id) VALUES('d', 'personal');
+                """;
+            cmd.ExecuteNonQuery();
+        }
+
+        using (var db = SyncStateDb.Open(path))
+        {
+            Assert.Equal("c-7", db.GetCursor("personal"));
+            Assert.Equal(["d"], db.GetPins());
+            Assert.True(db.GetItem("d")!.Listed);
+            Assert.Empty(db.GetExclusions());
+            db.Exclude("d", "personal");
+            Assert.Equal(["d"], db.GetExclusions());
+        }
+
+        using (var conn = new SqliteConnection(cs))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT value FROM meta WHERE key='schema'";
+            Assert.Equal(SyncStateDb.SchemaVersion.ToString(CultureInfo.InvariantCulture), cmd.ExecuteScalar());
+        }
+        Assert.Equal(2, SyncStateDb.SchemaVersion);
+        using (var db = SyncStateDb.Open(path)) Assert.Equal(["d"], db.GetExclusions()); // reopening a schema 2 file
+    }
+
+    [Fact]
+    public void Newer_schema_is_refused()
+    {
+        var path = Path.Combine(_dir, "v99.db");
+        using (SyncStateDb.Open(path)) { }
+        var cs = new SqliteConnectionStringBuilder { DataSource = path, Pooling = false }.ToString();
+        using (var conn = new SqliteConnection(cs))
+        {
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "UPDATE meta SET value='99' WHERE key='schema'";
+            cmd.ExecuteNonQuery();
+        }
+        Assert.Throws<InvalidOperationException>(() => SyncStateDb.Open(path));
     }
 }

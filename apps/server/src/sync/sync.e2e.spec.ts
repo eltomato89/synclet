@@ -1,6 +1,7 @@
-import { symlink, writeFile } from 'node:fs/promises';
+import { symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, itIfCaseSensitive, personalSpace, TestContext } from '../../test/context';
+import * as fsOps from '../files/fs-ops';
 import { FilesService } from '../files/files.service';
 import { ItemStore } from '../journal/item-store';
 import { IndexerService } from '../indexer/indexer.service';
@@ -371,6 +372,31 @@ describe('Sync API v1', () => {
     const changed = await api('GET', `/items/${f.id}/content`, { headers: { range: 'bytes=6-', 'if-range': '"v1"' } });
     expect(changed.statusCode).toBe(200);
     expect(changed.body).toBe('HELLO WORLD!');
+  });
+
+  it('If-Range resumes right after a replace (the row matches the renamed file)', async () => {
+    const f = (await api('POST', '/items/upload?parentId=root&name=rr.txt', { body: 'hello world' })).json();
+    const put = await api('PUT', `/items/${f.id}/content`, { body: 'brand new text', headers: { 'if-match': '"v1"' } });
+    expect(put.json()).toMatchObject({ version: 2 });
+    const resumed = await api('GET', `/items/${f.id}/content`, { headers: { range: 'bytes=6-', 'if-range': '"v2"' } });
+    expect(resumed.statusCode).toBe(206);
+    expect(resumed.body).toBe('new text');
+  });
+
+  it('If-Range resumes after a replace even when the rename changed the target mtime', async () => {
+    const f = (await api('POST', '/items/upload?parentId=root&name=rm.txt', { body: 'hello world' })).json();
+    const real = fsOps.replaceAtomic;
+    const spy = jest.spyOn(fsOps, 'replaceAtomic').mockImplementation(async (src, dst) => {
+      await real(src, dst);
+      const t = new Date(Date.now() + 5000);
+      await utimes(dst, t, t); // a file system that touches mtime on rename
+    });
+    try {
+      await api('PUT', `/items/${f.id}/content`, { body: 'brand new text', headers: { 'if-match': '"v1"' } });
+    } finally { spy.mockRestore(); }
+    const resumed = await api('GET', `/items/${f.id}/content`, { headers: { range: 'bytes=6-', 'if-range': '"v2"' } });
+    expect(resumed.statusCode).toBe(206);
+    expect(resumed.body).toBe('new text');
   });
 
   it('content never follows a symlink swapped in after the path check (O_NOFOLLOW)', async () => {

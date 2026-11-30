@@ -1,0 +1,43 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+             x:Class="Synclet.Desktop.UI.Views.SignOutView"
+             x:DataType="vm:SignOutViewModel">
+  <Border Background="{DynamicResource CardBrush}" CornerRadius="8" Padding="24" MaxWidth="520" MinWidth="360">
+    <StackPanel Spacing="10">
+      <TextBlock Classes="title" FontSize="18" Text="{Binding Title}" TextWrapping="Wrap" />
+      <TextBlock Text="{l:Loc SignOut_Explanation}" TextWrapping="Wrap" />
+      <StackPanel Spacing="6" IsVisible="{Binding IsUnknown}">
+        <TextBlock Classes="warning" Text="{Binding UnknownText}" />
+        <CheckBox IsChecked="{Binding AcceptRisk}">
+          <TextBlock Text="{l:Loc SignOut_AcceptRisk}" TextWrapping="Wrap" />
+        </CheckBox>
+      </StackPanel>
+      <StackPanel Spacing="6" IsVisible="{Binding HasUnsynced}">
+        <TextBlock FontWeight="SemiBold" Text="{Binding UnsyncedText}" TextWrapping="Wrap" />
+        <ScrollViewer MaxHeight="140">
+          <ItemsControl ItemsSource="{Binding ListedPaths}">
+            <ItemsControl.ItemTemplate>
+              <DataTemplate DataType="x:String">
+                <TextBlock FontSize="12" Text="{Binding}" TextTrimming="CharacterEllipsis" ToolTip.Tip="{Binding}" />
+              </DataTemplate>
+            </ItemsControl.ItemTemplate>
+          </ItemsControl>
+        </ScrollViewer>
+        <TextBlock Classes="muted" FontSize="12" Text="{Binding MoreText}" IsVisible="{Binding MoreText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+        <CheckBox Content="{l:Loc SignOut_CreateBackup}" IsChecked="{Binding CreateBackup}" />
+        <StackPanel Spacing="4" IsVisible="{Binding CreateBackup}">
+          <TextBlock Classes="muted" FontSize="12" Text="{l:Loc SignOut_BackupHint}" TextWrapping="Wrap" />
+          <TextBox Text="{Binding BackupFolder}" AutomationProperties.Name="{l:Loc SignOut_BackupHint}" />
+        </StackPanel>
+        <TextBlock Classes="warning" Text="{l:Loc SignOut_LossWarning}" IsVisible="{Binding ShowsLossWarning}" />
+      </StackPanel>
+      <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Right" Margin="0,8,0,0">
+        <Button Name="CancelButton" Content="{l:Loc Common_Cancel}" Command="{Binding CancelCommand}" IsCancel="True" />
+        <Button Classes="accent" Content="{l:Loc SignOut_Confirm}" Command="{Binding ConfirmCommand}" />
+      </StackPanel>
+    </StackPanel>
+  </Border>
+</UserControl>

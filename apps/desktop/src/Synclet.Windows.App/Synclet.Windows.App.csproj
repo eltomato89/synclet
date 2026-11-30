@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>Synclet.Windows.App</RootNamespace>
+    <AssemblyName>Synclet</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\synclet.ico</ApplicationIcon>
+    <!-- The RID makes build/test produce the win-x64 apphost and RID-specific assets (Avalonia's native libraries)
+         next to the tests. SelfContained=false keeps those builds from copying the whole .NET runtime into every
+         bin folder (the SDK default for a RID is not self-contained from .NET 6 on, but stating it keeps that
+         independent of SDK defaults). The release publish passes the self-contained switch (packaging/windows/build.ps1),
+         which overrides this, so the installed app needs no installed runtime. -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <!-- AppStrings.resx is German; AppStrings.en.resx the English satellite. -->
+    <NeutralLanguage>de</NeutralLanguage>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Synclet.Sync.Windows.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Synclet.Sync.Windows\Synclet.Sync.Windows.csproj" />
+    <ProjectReference Include="..\Synclet.Desktop.UI\Synclet.Desktop.UI.csproj" />
+  </ItemGroup>
+</Project>

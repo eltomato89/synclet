@@ -42,10 +42,34 @@ public class NamingTests
     [InlineData("datei.txt~")]
     [InlineData(".~lock.a.odt#")]
     [InlineData("~$a.docx")]
+    [InlineData("~WRD0000.tmp")]
+    [InlineData("~wrf1234.TMP")]
+    [InlineData("~WRL0001.tmp")]
+    [InlineData("A1B2C3D4")]
+    [InlineData("a1b2c3d4.tmp")]
+    [InlineData("0F9E8D7C.TMP")]
     public void IsTemporary_detects_editor_scratch_files(string name) => Assert.True(IgnoreRules.IsTemporary(name));
 
-    [Fact]
-    public void IsTemporary_keeps_normal_names() => Assert.False(IgnoreRules.IsTemporary("notiz.txt"));
+    [Theory]
+    [InlineData("notiz.txt")]
+    [InlineData("~WR.tmp")]
+    [InlineData("~WRD0000.txt")]
+    [InlineData("A1B2C3D")]
+    [InlineData("A1B2C3D4E")]
+    [InlineData("A1B2C3G4")]
+    [InlineData("A1B2C3D4.txt")]
+    [InlineData("A1B2C3D4.tmp.docx")]
+    public void IsTemporary_keeps_normal_names(string name) => Assert.False(IgnoreRules.IsTemporary(name));
+
+    [Theory]
+    [InlineData("20261130")]
+    [InlineData("A1B2C3D4")]
+    [InlineData("A1B2C3D4.tmp")]
+    public void IsTemporary_8_hex_rules_apply_to_files_only(string name)
+    {
+        Assert.True(IgnoreRules.IsTemporary(name, isFolder: false));
+        Assert.False(IgnoreRules.IsTemporary(name, isFolder: true));
+    }
 
     private static readonly DateTime Stamp = new(2026, 11, 29, 14, 5, 0);
 

@@ -1,0 +1,16 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+             x:Class="Synclet.Desktop.UI.Views.SettingsView"
+             x:DataType="vm:SettingsViewModel">
+  <StackPanel Spacing="10" HorizontalAlignment="Left" MaxWidth="460">
+    <TextBlock Classes="title" Text="{l:Loc Settings_Title}" />
+    <TextBlock Classes="section" Text="{l:Loc Settings_General}" />
+    <CheckBox Content="{l:Loc Settings_Autostart}" IsChecked="{Binding Autostart}" />
+    <Button Content="{l:Loc Settings_OpenLogs}" Command="{Binding OpenLogsCommand}" />
+    <TextBlock Classes="error" Text="{Binding ErrorText}" IsVisible="{Binding ErrorText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+    <TextBlock Classes="muted" Margin="0,12,0,0" Text="{Binding VersionText}" />
+  </StackPanel>
+</UserControl>

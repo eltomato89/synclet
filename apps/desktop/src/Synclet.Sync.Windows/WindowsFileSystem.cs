@@ -1,0 +1,68 @@
+using Synclet.Sync.Placeholders;
+
+namespace Synclet.Sync.Windows;
+
+/// <summary>
+/// <see cref="ILocalFileSystem"/> over System.IO for one sync root. Reading attributes, sizes and times never hydrates
+/// a placeholder, and the connected provider process gets no Cloud Files callbacks for its own I/O, so listing a folder
+/// that was never populated returns what is on disk (nothing) instead of asking for its placeholders.
+/// </summary>
+public sealed class WindowsFileSystem : ILocalFileSystem
+{
+    public WindowsFileSystem(string rootPath)
+    {
+        RootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
+    }
+
+    /// <summary>The sync root, without a trailing separator.</summary>
+    public string RootPath { get; }
+
+    /// <summary><see cref="RelPath"/> path → OS path.</summary>
+    public string ToFullPath(string relPath)
+    {
+        relPath = RelPath.Normalize(relPath);
+        return relPath.Length == 0 ? RootPath : Path.Combine(RootPath, relPath.Replace('/', Path.DirectorySeparatorChar));
+    }
+
+    /// <summary>OS path → <see cref="RelPath"/> path, or null when it is not below (or equal to) the sync root.</summary>
+    public string? ToRelPath(string fullPath)
+    {
+        if (string.IsNullOrEmpty(fullPath)) return null;
+        var full = Path.TrimEndingDirectorySeparator(fullPath);
+        if (string.Equals(full, RootPath, StringComparison.OrdinalIgnoreCase)) return "";
+        var prefix = RootPath + Path.DirectorySeparatorChar;
+        if (!full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return null;
+        return RelPath.Normalize(full[prefix.Length..]);
+    }
+
+    public FileEntry? GetEntry(string path)
+    {
+        var full = ToFullPath(path);
+        var file = new FileInfo(full);
+        if (file.Exists) return new FileEntry(RelPath.Normalize(path), false, file.Length, file.LastWriteTimeUtc.Ticks);
+        return Directory.Exists(full) ? new FileEntry(RelPath.Normalize(path), true, 0, 0) : null;
+    }
+
+    public IReadOnlyList<FileEntry> GetChildren(string folderPath)
+    {
+        folderPath = RelPath.Normalize(folderPath);
+        var dir = new DirectoryInfo(ToFullPath(folderPath));
+        if (!dir.Exists) return [];
+        var list = new List<FileEntry>();
+        try
+        {
+            foreach (var e in dir.EnumerateFileSystemInfos())
+            {
+                var rel = RelPath.Combine(folderPath, e.Name);
+                list.Add(e is FileInfo f
+                    ? new FileEntry(rel, false, f.Length, f.LastWriteTimeUtc.Ticks)
+                    : new FileEntry(rel, true, 0, 0));
+            }
+        }
+        catch (DirectoryNotFoundException)
+        {
+            return [];
+        }
+        return list;
+    }
+}

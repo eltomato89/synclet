@@ -5,9 +5,16 @@
   <Folder Name="/src/">
     <Project Path="src/Synclet.Sync.Core/Synclet.Sync.Core.csproj" />
     <Project Path="src/Synclet.Sync.Linux/Synclet.Sync.Linux.csproj" />
+    <Project Path="src/Synclet.Sync.Placeholders/Synclet.Sync.Placeholders.csproj" />
+    <Project Path="src/Synclet.Sync.Windows/Synclet.Sync.Windows.csproj" />
+    <Project Path="src/Synclet.Desktop.UI/Synclet.Desktop.UI.csproj" />
+    <Project Path="src/Synclet.Windows.App/Synclet.Windows.App.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Synclet.Sync.Core.Tests/Synclet.Sync.Core.Tests.csproj" />
     <Project Path="tests/Synclet.Sync.Linux.Tests/Synclet.Sync.Linux.Tests.csproj" />
+    <Project Path="tests/Synclet.Sync.Placeholders.Tests/Synclet.Sync.Placeholders.Tests.csproj" />
+    <Project Path="tests/Synclet.Desktop.UI.Tests/Synclet.Desktop.UI.Tests.csproj" />
+    <Project Path="tests/Synclet.Sync.Windows.Tests/Synclet.Sync.Windows.Tests.csproj" />
   </Folder>
 </Solution>

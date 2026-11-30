@@ -1,8 +1,10 @@
 name: Desktop
 
-# Pull requests and pushes touching apps/desktop: build and test the shared core and the Linux
-# binding on Linux, and the core on Windows. Tests that need /dev/fuse or the libfuse3 headers skip
-# themselves when those are missing.
+# Pull requests and pushes touching apps/desktop: build and test the platform-neutral projects and the Linux
+# binding on Linux, and the whole solution on Windows. Tests that need /dev/fuse or the libfuse3 headers skip
+# themselves when those are missing. The real Cloud Files tests (Synclet.Sync.Windows.Tests) probe once for a working
+# Cloud Files filter (cldflt): on this hosted runner they skip with the reason when it is missing; on the build server
+# (no GITHUB_ACTIONS) a missing filter fails them instead.
 
 on:
   push:
@@ -35,7 +37,12 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test
+      - name: Test platform-neutral projects
+        run: |
+          dotnet test --project tests/Synclet.Sync.Core.Tests
+          dotnet test --project tests/Synclet.Sync.Linux.Tests
+          dotnet test --project tests/Synclet.Sync.Placeholders.Tests
+          dotnet test --project tests/Synclet.Desktop.UI.Tests
 
   windows:
     runs-on: windows-2025
@@ -48,3 +55,21 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet test
+      # The self-contained publish and the Inno Setup 6 installer. Inno Setup is not guaranteed on the runner image:
+      # install it from Chocolatey (preinstalled) when ISCC cannot be found.
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          $known = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:ProgramFiles\Inno Setup 6\ISCC.exe")
+          if (-not ($known | Where-Object { Test-Path $_ }) -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build the installer
+        shell: pwsh
+        run: ./packaging/windows/build.ps1 -Task setup -SkipTests
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Synclet-Setup
+          path: apps/desktop/out/setup/Synclet-Setup-*.exe
+          if-no-files-found: error
