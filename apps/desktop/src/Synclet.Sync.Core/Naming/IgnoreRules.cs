@@ -25,9 +25,19 @@ public static class IgnoreRules
     /// <summary>
     /// Transient local files that must not be uploaded although the server would accept the name
     /// (GIO/LibreOffice/Office scratch files, editor backups). Word saves through <c>~WRD0000.tmp</c>/<c>~WRL0001.tmp</c>
-    /// (any <c>~WR?…tmp</c>), Excel through 8 hex digits without extension or with <c>.tmp</c>.
+    /// (any <c>~WR?…tmp</c>), Excel through 8 hex digits without extension or with <c>.tmp</c>; the 8-hex rules apply
+    /// to files only (a folder named <c>20261130</c> is a normal folder).
     /// </summary>
-    public static bool IsTemporary(string name)
+    public static bool IsTemporary(string name, bool isFolder)
+    {
+        if (isFolder) return IsTemporaryName(name);
+        return IsTemporaryName(name) || IsExcelTemp(name);
+    }
+
+    /// <summary><see cref="IsTemporary(string, bool)"/> for a file.</summary>
+    public static bool IsTemporary(string name) => IsTemporary(name, isFolder: false);
+
+    private static bool IsTemporaryName(string name)
     {
         if (name.StartsWith(".goutputstream-", StringComparison.Ordinal)) return true;
         if (name.EndsWith('~') && name.Length > 1) return true;
@@ -35,7 +45,6 @@ public static class IgnoreRules
         if (name.StartsWith("~$", StringComparison.Ordinal)) return true;
         if (IsLibreOfficeTemp(name)) return true;
         if (IsWordTemp(name)) return true;
-        if (IsExcelTemp(name)) return true;
         return false;
     }
 

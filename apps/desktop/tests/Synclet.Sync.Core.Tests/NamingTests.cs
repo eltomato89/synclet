@@ -61,6 +61,16 @@ public class NamingTests
     [InlineData("A1B2C3D4.tmp.docx")]
     public void IsTemporary_keeps_normal_names(string name) => Assert.False(IgnoreRules.IsTemporary(name));
 
+    [Theory]
+    [InlineData("20261130")]
+    [InlineData("A1B2C3D4")]
+    [InlineData("A1B2C3D4.tmp")]
+    public void IsTemporary_8_hex_rules_apply_to_files_only(string name)
+    {
+        Assert.True(IgnoreRules.IsTemporary(name, isFolder: false));
+        Assert.False(IgnoreRules.IsTemporary(name, isFolder: true));
+    }
+
     private static readonly DateTime Stamp = new(2026, 11, 29, 14, 5, 0);
 
     [Theory]

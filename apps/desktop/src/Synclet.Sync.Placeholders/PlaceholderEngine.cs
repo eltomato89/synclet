@@ -370,7 +370,7 @@ public sealed class PlaceholderEngine : ISyncHost
     {
         if (entry is { ItemId: null }) return;
         if (entry is not null) _ph.Revert(path);
-        if (entry is null && IgnoreRules.IsTemporary(RelPath.Name(path))) return; // never uploaded, nothing to track
+        if (entry is null && IgnoreRules.IsTemporary(RelPath.Name(path), local.IsFolder)) return; // never uploaded, nothing to track
         var name = RelPath.Name(path);
         _state.Upsert(new StateEntry(path, null, name, entry?.ServerName ?? WindowsNames.ToServer(name), local.IsFolder,
             local.ModifiedTicksUtc, local.Size, null, false));
@@ -487,19 +487,23 @@ public sealed class PlaceholderEngine : ISyncHost
     /// that is not on the server; its next upload converts it. A placeholder the engine made for the item meanwhile is
     /// removed. Returns the final path, or null when the local item is gone.
     /// </summary>
-    internal string? Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown)
+    /// <param name="keepLocalName">The file moved or was renamed after its request was queued: it keeps its name (the
+    /// caller moves the server item to it) instead of taking the server's name.</param>
+    internal string? Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName = false)
     {
         string? result = null;
         Run(batch =>
         {
             _claims.Remove(path, out var skipped);
-            Guard(item.Id, batch, () => result = AdoptLocked(path, item, mtime, size, stampsKnown || item.IsFolder, batch));
+            Guard(item.Id, batch, () =>
+                result = AdoptLocked(path, item, mtime, size, stampsKnown || item.IsFolder, keepLocalName, batch));
             ReapplySkipped(skipped, item.Id, batch);
         });
         return result;
     }
 
-    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, bool stampsKnown, Batch batch)
+    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, bool stampsKnown, bool keepLocalName,
+        Batch batch)
     {
         var local = _fs.GetEntry(path);
         if (local is null || local.IsFolder != item.IsFolder) return null;
@@ -512,7 +516,7 @@ public sealed class PlaceholderEngine : ISyncHost
 
         var parent = RelPath.Parent(path);
         var name = RelPath.Name(path);
-        if (WindowsNames.ToServer(name) != item.Name)
+        if (!keepLocalName && WindowsNames.ToServer(name) != item.Name)
         {
             var wanted = AssignName(parent, item.Name, item.Id, path, batch);
             if (wanted != name)

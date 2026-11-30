@@ -15,6 +15,10 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
 
     public List<string> Calls { get; } = [];
     public List<UploadRequest> Uploads { get; } = [];
+    /// <summary>Keys the (persistent) queue holds.</summary>
+    public HashSet<string> Queued { get; } = new(StringComparer.Ordinal);
+
+    public bool IsQueued(string key) => Queued.Contains(key);
     public ISyncHost? Host { get; set; }
     /// <summary>Returns an exception to throw for a call (by its text), or null.</summary>
     public Func<string, Exception?>? Fail { get; set; }
@@ -25,6 +29,7 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
     {
         Record(request.ItemId is null ? $"Upload {request.Key}" : $"Upload {request.Key} {request.ItemId} {request.BaseEtag}");
         Uploads.Add(request);
+        Queued.Add(request.Key);
     }
 
     public Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default)
@@ -76,6 +81,7 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
     /// </summary>
     public void Complete(UploadRequest request, ItemRecord item, ItemRecord? conflictCopy = null)
     {
+        Queued.Remove(request.Key);
         var changes = new List<ItemChange>();
         changes.Add(new ItemChange(view.Items.GetValueOrDefault(item.Id), item));
         view.Items[item.Id] = item;

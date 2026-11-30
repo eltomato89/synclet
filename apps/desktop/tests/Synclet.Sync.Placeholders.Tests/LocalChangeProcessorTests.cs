@@ -311,6 +311,123 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Rename_of_queued_new_file_rebuilds_its_request()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = Assert.Single(_actions.Uploads);
+
+        Rename($"{Top}/neu.txt", $"{Top}/anders.txt");
+        await Settle(2);
+
+        var second = _actions.Uploads[1];
+        Assert.Equal(new UploadRequest($"{Top}/neu.txt", null, Root, "anders.txt", $"C:/sync/{Top}/anders.txt", null), second);
+
+        // The first request was already running and created the item under the old name: the item follows the file.
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        Assert.Equal("Move u1 - anders.txt", _actions.Calls[^1]);
+        Assert.Equal("anders.txt", _view.Items["u1"].Name);
+        Assert.Equal("u1", _fs.Find($"{Top}/anders.txt")!.PlaceholderId);
+        Assert.Null(_fs.Find($"{Top}/neu.txt"));
+        Assert.Equal($"{Top}/anders.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal("anders.txt", _state.GetByItem("u1")!.ServerName);
+    }
+
+    [Fact]
+    public async Task Move_of_queued_new_file_into_other_folder_rebuilds_its_request()
+    {
+        Add(Folder("b", Root, "B"));
+        Start();
+        Open("b");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+
+        Rename($"{Top}/neu.txt", $"{Top}/B/neu.txt");
+        await Settle(2);
+
+        Assert.Equal(new UploadRequest($"{Top}/neu.txt", null, "b", "neu.txt", $"C:/sync/{Top}/B/neu.txt", null), _actions.Uploads[1]);
+        // Not started before the move: the new request replaced it in the queue.
+        _actions.Complete(_actions.Uploads[1], File("u1", "b", "neu.txt", size: 5));
+        await Settle(20);
+        Assert.Equal(2, _actions.Calls.Count);
+        Assert.Equal("u1", _fs.Find($"{Top}/B/neu.txt")!.PlaceholderId);
+        Assert.Empty(_state.Uploads());
+    }
+
+    [Fact]
+    public async Task Move_of_queued_new_file_into_read_only_space_stays_local()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, Team, canWrite: false));
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+
+        Rename($"{Top}/neu.txt", $"{Team}/neu.txt");
+        await Settle(20);
+
+        Assert.Single(_actions.Uploads);
+        Assert.Equal([new LocalProblem($"{Team}/neu.txt", LocalProblemCodes.ReadOnly)], _problems);
+        Assert.Empty(_state.Uploads());
+        Assert.NotNull(_fs.Find($"{Team}/neu.txt"));
+    }
+
+    [Fact]
+    public async Task Startup_requeues_uploads_the_queue_no_longer_holds()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        _actions.Queued.Clear(); // the completion was lost (crash between upload and callback)
+
+        Restart();
+        await Settle(5);
+
+        Assert.Equal([$"Upload {Top}/neu.txt", $"Upload {Top}/neu.txt"], _actions.Calls);
+        Assert.Single(_state.Uploads());
+    }
+
+    [Fact]
+    public async Task Folder_named_with_8_hex_digits_syncs()
+    {
+        Add(Folder("d1", Root, "Alt"));
+        Start();
+
+        _fs.UserCreateFolder($"{Top}/20261130");
+        Write($"{Top}/20261130/a.txt", "a");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/20261130"));
+        Rename($"{Top}/Alt", $"{Top}/ABCDEF01");
+        await Settle(10);
+
+        Assert.Equal(["CreateFolder root 20261130", "Move d1 - ABCDEF01", $"Upload {Top}/20261130/a.txt"], _actions.Calls.Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task File_renamed_to_8_hex_is_released_after_60s()
+    {
+        Add(File("f1", Root, "bericht.txt"));
+        Add(File("f2", Root, "notiz.txt"));
+        Start();
+
+        Rename($"{Top}/bericht.txt", $"{Top}/A1B2C3D4");
+        Rename($"{Top}/notiz.txt", $"{Top}/Thumbs.db"); // a name the server never accepts
+        await Settle(50);
+        Assert.Empty(_actions.Calls); // a save could still be in progress
+        Assert.Empty(_problems);
+
+        await Settle(20);
+
+        Assert.Equal(["Move f1 - A1B2C3D4"], _actions.Calls);
+        Assert.Equal($"{Top}/A1B2C3D4", _state.GetByItem("f1")!.Path);
+        Assert.Equal([new LocalProblem($"{Top}/Thumbs.db", LocalProblemCodes.IgnoredName)], _problems);
+        Assert.Equal($"{Top}/notiz.txt", _state.GetByItem("f2")!.Path); // not deleted on the server
+        await Settle(120);
+        Assert.Single(_actions.Calls);
+        Assert.Single(_problems);
+    }
+
+    [Fact]
     public async Task New_file_changed_during_upload_is_not_marked_in_sync()
     {
         Start();
@@ -728,7 +845,7 @@ public sealed class LocalChangeProcessorTests : IDisposable
         var engine = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
         _actions.Host = engine;
         engine.ApplyFailed += (id, ex) => _failures.Add($"apply {id}: {ex}");
-        var processor = new LocalChangeProcessor(_fs, engine, _state, _view, _actions, p => "C:/sync/" + p, _time);
+        var processor = new LocalChangeProcessor(_fs, engine, _state, _view, _actions, p => "C:/sync/" + p, _time, _actions.IsQueued);
         processor.Problem += _problems.Add;
         processor.Error += ex => _failures.Add($"processor: {ex}");
         return (engine, processor);
