@@ -393,6 +393,38 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Sign_out_keeps_root_when_a_file_is_saved_right_before_the_delete()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        _host!.BeforeDelete = () => File.WriteAllText(Local(Personal, "letzte.txt"), "saved at the last moment");
+
+        var outcome = await _host.SignOutAsync(Path.Combine(_dir, "rescue"));
+
+        Assert.False(outcome.RootDeleted);
+        Assert.Equal(SignOutReasons.ChangedDuringSignOut, outcome.Reason);
+        Assert.Contains($"{Personal}/letzte.txt", outcome.KeptPaths);
+        AssertKept(Local(Personal, "letzte.txt"), "saved at the last moment");
+        Assert.True(_api.Locked(() => _server.Unregistered));
+    }
+
+    [Fact]
+    public async Task Sign_out_with_unopened_folders_deletes_root()
+    {
+        RequireWindows();
+        var docs = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        _server.AddFile(docs.Id, "remote.txt", "x");
+        await StartAsync();
+        Reader.List(Local(Personal)); // Docs stays unopened
+
+        var outcome = await _host!.SignOutAsync(rescueFolder: null);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        Assert.False(Directory.Exists(Root));
+    }
+
+    [Fact]
     public async Task Unsynced_files_include_unopened_folders()
     {
         RequireWindows();

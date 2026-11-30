@@ -321,11 +321,14 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         await _stopGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            // The order matters for data: list → rescue → unregister the device (network) → list again → stamp the whole
+            // tree → disconnect → … → stamp the tree once more → delete only if nothing changed.
             if (_stopped) throw new InvalidOperationException("The account was stopped; start it again to sign out.");
             _stopped = true;
             IReadOnlyList<string> unsynced = [];
             string? reason = null;
-            var quiet = await ShutdownAsync(quietSoFar =>
+            Dictionary<string, (long, long)>? tree = null;
+            var quiet = await ShutdownAsync(async quietSoFar =>
             {
                 Dictionary<string, (long, long)> listed = [];
                 try
@@ -348,38 +351,51 @@ public sealed class WindowsAccountHost : IAsyncDisposable
                     else if (!Rescue(unsynced, rescueFolder)) reason = SignOutReasons.CopyFailed;
                 }
                 AfterRescue?.Invoke();
+                // The network call before the second listing, so it does not widen the window after it.
+                await UnregisterDeviceAsync().ConfigureAwait(false);
                 if (reason is null && ChangedSince(listed, out var now))
                 {
                     reason = SignOutReasons.ChangedDuringSignOut;
                     unsynced = [.. unsynced.Union(now, StringComparer.Ordinal).Order(StringComparer.Ordinal)];
                 }
+                // The whole tree as it is now: checked again right before it is deleted.
+                if (reason is null) tree = TryStampTree();
+                if (reason is null && tree is null) reason = SignOutReasons.ListingFailed;
                 // Still connected: this process can read and change every placeholder.
                 if (reason is not null) KeepAsRegularFiles();
-                return Task.CompletedTask;
             }).ConfigureAwait(false);
             if (!quiet && reason is null)
             {
                 reason = SignOutReasons.Busy;
                 KeepAsRegularFiles(); // best effort, disconnected now
             }
+            await UnregisterDeviceAsync().ConfigureAwait(false); // no-op when done above
 
-            var deleteRoot = reason is null && quiet;
-            try
-            {
-                await _api.UnregisterCurrentDeviceAsync().ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _log.Warn("Unregistering the device at the server failed; signing out locally.", ex);
-            }
             DisposeState(quiet);
+            var deleteRoot = reason is null && quiet;
+            if (deleteRoot)
+            {
+                BeforeDelete?.Invoke();
+                // Last check, right before the recursive delete: anything saved since the second listing keeps it.
+                var current = TryStampTree();
+                if (current is null || !SameTree(tree!, current))
+                {
+                    _log.Warn("The sync folder changed during sign-out; it is kept.");
+                    reason = SignOutReasons.ChangedDuringSignOut;
+                    deleteRoot = false;
+                    unsynced = Changed(tree!, current);
+                    KeepAsRegularFiles(); // best effort, disconnected now
+                }
+            }
             SyncRootRegistrar.Unregister(SyncRootId, RootPath, deleteFolder: deleteRoot, _log);
             await _vault.DeleteAsync(Account.Key).ConfigureAwait(false);
             new AccountStore(_paths.DataDirectory).Remove(Account.Key);
             _log.Info(deleteRoot
                 ? $"Signed out: {Account.Slug}@{Account.Origin.Host}"
                 : $"Signed out: {Account.Slug}@{Account.Origin.Host}; sync folder kept ({reason}), {unsynced.Count} unsynced file(s).");
-            return new SignOutOutcome(deleteRoot, deleteRoot ? [] : unsynced, reason);
+            // Kept without knowing which files are unsynced (busy, listing failed): the folder itself is named.
+            IReadOnlyList<string> kept = deleteRoot ? [] : unsynced.Count > 0 ? unsynced : [RootPath];
+            return new SignOutOutcome(deleteRoot, kept, reason);
         }
         finally
         {
@@ -389,6 +405,53 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
     /// <summary>Runs after the rescue copies, before the second listing (tests: a write at that moment).</summary>
     internal Action? AfterRescue { get; set; }
+
+    /// <summary>Runs right before the last check of the tree and the delete (tests: a write at that moment).</summary>
+    internal Action? BeforeDelete { get; set; }
+
+    private bool _deviceUnregistered;
+
+    private async Task UnregisterDeviceAsync()
+    {
+        if (_deviceUnregistered) return;
+        _deviceUnregistered = true;
+        try
+        {
+            await _api.UnregisterCurrentDeviceAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Unregistering the device at the server failed; signing out locally.", ex);
+        }
+    }
+
+    /// <summary>Every file (size, mtime) and folder (0, 0) below the sync root; null when a folder cannot be read.</summary>
+    private Dictionary<string, (long, long)>? TryStampTree()
+    {
+        var result = new Dictionary<string, (long, long)>(StringComparer.Ordinal);
+        try
+        {
+            var folders = new Stack<string>([""]);
+            while (folders.TryPop(out var folder))
+                foreach (var e in FileSystem.GetChildren(folder))
+                {
+                    result[e.Path] = e.IsFolder ? (0, 0) : (e.Size, e.ModifiedTicksUtc);
+                    if (e.IsFolder) folders.Push(e.Path);
+                }
+            return result;
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Reading the sync folder failed.", ex);
+            return null;
+        }
+    }
+
+    private static bool SameTree(Dictionary<string, (long, long)> before, Dictionary<string, (long, long)> now) =>
+        before.Count == now.Count && now.All(kv => before.TryGetValue(kv.Key, out var b) && b == kv.Value);
+
+    private static IReadOnlyList<string> Changed(Dictionary<string, (long, long)> before, Dictionary<string, (long, long)>? now) =>
+        now is null ? [] : [.. now.Where(kv => !before.TryGetValue(kv.Key, out var b) || b != kv.Value).Select(kv => kv.Key).Order(StringComparer.Ordinal)];
 
     /// <summary>Size and mtime of each listed file.</summary>
     private Dictionary<string, (long, long)> Stamps(IReadOnlyList<string> paths)
