@@ -153,8 +153,12 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
 
     public ObservableCollection<OfflineNodeViewModel> Children { get; } = [];
 
-    /// <summary>Pinned through an ancestor: shown checked, not changeable.</summary>
-    public bool IsInherited => Parent is { IsPinned: true };
+    /// <summary>
+    /// Pinned through an ancestor: shown checked, not changeable. An item excluded from its pinned parent ("free up
+    /// space" in Explorer) is not pinned, so it shows unchecked and can be checked again (<c>PinAsync</c> lifts the
+    /// exclusion).
+    /// </summary>
+    public bool IsInherited => Parent is { IsPinned: true } && IsPinned;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanToggle))]
@@ -268,6 +272,8 @@ public sealed partial class OfflineNodeViewModel : ObservableObject
         if (_isPinned == pinned) return;
         _isPinned = pinned;
         OnPropertyChanged(nameof(IsPinned));
+        OnPropertyChanged(nameof(IsInherited));
+        OnPropertyChanged(nameof(CanToggle));
     }
 
     private static string? SpaceDetail(SyncSpace space)

@@ -51,7 +51,8 @@ public sealed class PinManager
     /// </summary>
     /// <remarks>
     /// An excluded item loses its exclusion; if a pinned ancestor then covers it again, no pin of its own is stored
-    /// (it is kept through the ancestor, as before it was excluded).
+    /// (it is kept through the ancestor, as before it was excluded). Pinning a folder also lifts every exclusion
+    /// below it: the whole subtree is kept, as Windows' recursive "Always keep on this device" marks it.
     /// </remarks>
     public async Task PinAsync(string itemId, CancellationToken ct = default)
     {
@@ -66,6 +67,9 @@ public sealed class PinManager
         {
             var excluded = _db.GetExclusions().Contains(item.Id, StringComparer.Ordinal);
             _db.Include(item.Id);
+            if (item.IsFolder)
+                foreach (var below in _db.GetExclusions())
+                    if (IsBelow(below, item.Id)) _db.Include(below);
             if (!excluded || !IsPinned(item.Id)) _db.Pin(item.Id, item.SpaceId);
         });
         if (item.IsFolder) await WalkAsync(item.Id, collectAll: false, null, ct).ConfigureAwait(false);
@@ -127,6 +131,16 @@ public sealed class PinManager
             if (set.Pins.Contains(ancestors[i].Id)) return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// The ids of <paramref name="ids"/> that are pinned now (<see cref="IsPinned"/>), in order. For results computed
+    /// earlier: an <see cref="Exclude"/> or <see cref="Unpin"/> meanwhile must not trigger a download.
+    /// </summary>
+    public IReadOnlyList<string> WherePinned(IEnumerable<string> ids)
+    {
+        var set = LoadPins();
+        return ids.Where(id => IsPinned(id, set)).ToList();
     }
 
     private bool IsBelow(string id, string ancestorId) => _db.GetAncestors(id).Any(a => a.Id == ancestorId);

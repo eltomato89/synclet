@@ -490,6 +490,44 @@ public sealed class PinManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task Pinning_a_folder_lifts_every_exclusion_below_it()
+    {
+        var a = _server.AddFolder("root", "A");
+        var b = _server.AddFolder(a.Id, "B");
+        var f = _server.AddFile(b.Id, "f.txt");
+        var g = _server.AddFile(a.Id, "g.txt");
+        var o = _server.AddFolder("root", "O");
+        var x = _server.AddFile(o.Id, "x.txt");
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        await _pins.PinAsync(o.Id, Ct);
+        _pins.Exclude(f.Id);
+        _pins.Exclude(g.Id);
+        _pins.Exclude(x.Id);
+
+        await _pins.PinAsync(a.Id, Ct); // Windows: "Always keep on this device" on A again, recursively
+
+        Assert.True(_pins.IsPinned(f.Id));
+        Assert.True(_pins.IsPinned(g.Id));
+        Assert.Equal([x.Id], _db.GetExclusions()); // outside A: untouched
+        Assert.Equal([a.Id, o.Id], _db.GetPins().Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public async Task WherePinned_keeps_only_ids_pinned_now()
+    {
+        var a = _server.AddFolder("root", "A");
+        var f = _server.AddFile(a.Id, "f.txt");
+        var g = _server.AddFile(a.Id, "g.txt");
+        var outside = _server.AddFile("root", "o.txt");
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        _pins.Exclude(f.Id);
+
+        Assert.Equal([g.Id], _pins.WherePinned([f.Id, g.Id, outside.Id, "unknown"]));
+    }
+
+    [Fact]
     public async Task Pinning_below_an_exclusion_pins_just_that_item()
     {
         var a = _server.AddFolder("root", "A");

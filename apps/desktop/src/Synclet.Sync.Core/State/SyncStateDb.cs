@@ -65,6 +65,13 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         Exec("PRAGMA journal_mode=WAL");
         Exec("PRAGMA synchronous=NORMAL");
         Exec("PRAGMA foreign_keys=OFF");
+        // Tables, schema check and migration in one transaction: a crash midway leaves the old schema intact.
+        RunInTransaction(Migrate);
+        PurgeTus();
+    }
+
+    private void Migrate()
+    {
         Exec("""
             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS spaces(
@@ -97,8 +104,6 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         if (version < SchemaVersion)
             Exec("INSERT INTO meta(key, value) VALUES('schema', $v) ON CONFLICT(key) DO UPDATE SET value=$v",
                 ("$v", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)));
-
-        PurgeTus();
     }
 
     // ----- infrastructure -----

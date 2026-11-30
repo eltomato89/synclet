@@ -693,6 +693,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     private void RaiseContentNeeded(IReadOnlyList<string> files)
     {
         if (files.Count == 0) return;
+        // The list was computed before (listings in between): an Exclude/Unpin meanwhile must not download.
+        files = _pins.WherePinned(files);
+        if (files.Count == 0) return;
         try
         {
             ContentNeeded?.Invoke(files);
