@@ -1267,6 +1267,41 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.NotNull(_fs.Find($"{Team}/neu.txt"));
     }
 
+    [Fact]
+    public async Task Failure_while_a_pending_move_waits_keeps_the_move_and_the_file()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var first = Assert.Single(_actions.Uploads);
+        _actions.Fail = c => c.StartsWith("Move ", StringComparison.Ordinal)
+            ? new SyncApiException(0, null, "offline", null, null) : null;
+        var path = $"{Top}/anders.txt";
+        Rename($"{Top}/neu.txt", path);
+        await Settle(10);
+        _actions.Complete(first, File("u1", Root, "neu.txt", size: 5));
+        await Settle(3);
+        Assert.Equal(path, _state.PendingMove("u1")); // offline: the move waits
+
+        Write(path, "hallo, neu", LocalChangeKind.Changed);
+        await Settle(3);
+        var replace = _actions.Uploads[^1];
+        Assert.Equal("u1", replace.ItemId);
+        _actions.FailUpload(replace, new SyncApiException(HttpStatusCode.Forbidden, null, "no", null, null));
+        await _processor.WhenIdleAsync();
+
+        Assert.Equal([new LocalProblem(path, LocalProblemCodes.UploadForbidden)], _problems);
+        Assert.Empty(_state.Uploads());
+        Assert.Equal(path, _state.PendingMove("u1"));
+
+        _actions.Fail = null;
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 1);
+        Assert.Equal("Move u1 - anders.txt", _actions.Calls[^1]);
+        Assert.Null(_state.PendingMove("u1"));
+        Assert.Equal("hallo, neu", System.Text.Encoding.UTF8.GetString(_fs.Find(path)!.Content!));
+        Assert.Single(_problems);
+    }
+
     // ----- harness -----
 
     /// <summary>A new engine and processor on the same disk and state (an app start).</summary>

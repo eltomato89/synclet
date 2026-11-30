@@ -107,6 +107,8 @@ public sealed class LocalChangeProcessor : IDisposable
     private readonly Dictionary<string, (TimeSpan Delay, DateTimeOffset Due)> _polls = new(StringComparer.Ordinal);
     /// <summary>Queued uploads waiting for their completion (persisted in <see cref="LocalState"/>), oldest first.</summary>
     private readonly List<QueuedUpload> _uploads;
+    /// <summary>The newest sequence number in <see cref="_uploads"/> so far (written on the chain, read by <see cref="OnUploadFailed"/>).</summary>
+    private long _lastSeq = long.MinValue;
 
     /// <param name="fullPath">Maps a <see cref="RelPath"/> path to the file's OS path (<see cref="UploadRequest.LocalPath"/>).</param>
     /// <param name="isQueued">
@@ -135,6 +137,7 @@ public sealed class LocalChangeProcessor : IDisposable
         _debouncer = new Debouncer<int>(Quiet, MaxDelay, _time, _ => Kick(), RaiseError);
         _wake = _time.CreateTimer(_ => _debouncer.Touch(Key), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _uploads = [.. state.Uploads()];
+        if (_uploads.Count > 0) _lastSeq = _uploads.Max(u => u.Seq);
         foreach (var lost in _uploads.Where(u => !isQueued(u.Request.Key)).ToList())
         {
             Forget(lost);
@@ -488,7 +491,7 @@ public sealed class LocalChangeProcessor : IDisposable
             var now = RelPath.Rebase(latest.CurrentPath, from, to);
             var request = latest.Request with { LocalPath = _fullPath(now) };
             _actions.EnqueueUpload(request);
-            _uploads.Add(_state.AddUpload(request, latest.Mtime, latest.Size, now));
+            Remember(_state.AddUpload(request, latest.Mtime, latest.Size, now));
             round.Touched.Add(now);
         }
     }
@@ -823,7 +826,7 @@ public sealed class LocalChangeProcessor : IDisposable
             if (itemId is null && latest is null) _engine.ReleaseClaim(path);
             throw;
         }
-        _uploads.Add(_state.AddUpload(request, local.ModifiedTicksUtc, local.Size, path));
+        Remember(_state.AddUpload(request, local.ModifiedTicksUtc, local.Size, path));
     }
 
     /// <summary>
@@ -879,6 +882,12 @@ public sealed class LocalChangeProcessor : IDisposable
         round.Wake(round.Now + after);
     }
 
+    private void Remember(QueuedUpload upload)
+    {
+        _uploads.Add(upload);
+        Volatile.Write(ref _lastSeq, Math.Max(_lastSeq, upload.Seq));
+    }
+
     private void Forget(QueuedUpload upload)
     {
         _uploads.Remove(upload);
@@ -888,39 +897,42 @@ public sealed class LocalChangeProcessor : IDisposable
     private void OnUploadCompleted(UploadResult result) => Enqueue(() => CompleteAsync(result));
 
     /// <summary>
-    /// The queue gave <paramref name="request"/> up. The newest remembered request of its key is read right away (on
-    /// the queue's thread): the queue checked that no newer request replaced the failed one, so requests remembered
-    /// later (a save during the round that is running now) are newer and are kept.
+    /// The queue gave <paramref name="request"/> up. Only the newest sequence number handed out so far is taken here
+    /// (on the queue's thread; a plain read that cannot fail): requests remembered later were queued after the queue
+    /// gave up and are kept. Everything else is done on the round chain.
     /// </summary>
     private void OnUploadFailed(UploadRequest request, SyncApiException error)
     {
-        var key = request.Key;
-        var newest = _state.Uploads().Where(u => u.Request.Key == key).Select(u => u.Seq).DefaultIfEmpty(long.MinValue).Max();
+        var bound = Volatile.Read(ref _lastSeq);
         Enqueue(() =>
         {
-            Failed(key, newest, error);
+            Failed(request, bound, error);
             return Task.CompletedTask;
         });
     }
 
     /// <summary>
-    /// Forgets the requests of <paramref name="key"/> up to <paramref name="newest"/> and releases the claims of their
-    /// files. The file itself is never touched. Reported once, unless a newer request of the key still runs (it is
-    /// reported on its own when it fails too).
+    /// The failed request is the newest remembered one of its key (up to <paramref name="bound"/>) that matches it (same
+    /// file path, same item; the queue may have pointed a new file's request at its uploaded item). It and the older
+    /// ones of the key are forgotten and the claims of their files released; the file itself is never touched.
+    /// Reported once, unless a newer request of the key still runs (it reports its own failure). A request this
+    /// processor no longer waits for (its file went away or moved where it may not sync) is not reported again.
     /// </summary>
-    private void Failed(string key, long newest, SyncApiException error)
+    private void Failed(UploadRequest request, long bound, SyncApiException error)
     {
+        var key = request.Key;
+        var match = _uploads.LastOrDefault(u => u.Request.Key == key && u.Seq <= bound
+            && u.Request.LocalPath == request.LocalPath && (u.Request.ItemId is null || u.Request.ItemId == request.ItemId));
+        if (match is null) return;
         _suspect.Remove(key);
         _polls.Remove(key);
-        // Its file moved where it may not sync: that was reported then, and nothing reached the server.
         if (_orphaned.Remove(key)) _orphanSuspect.Remove(key);
-        var failed = _uploads.Where(u => u.Request.Key == key && u.Seq <= newest).ToList();
-        if (failed.Count == 0) return;
+        var failed = _uploads.Where(u => u.Request.Key == key && u.Seq <= match.Seq).ToList();
         foreach (var u in failed) Forget(u);
         foreach (var path in failed.Where(u => u.Request.ItemId is null).Select(u => u.CurrentPath).Distinct(StringComparer.Ordinal))
             if (_uploads.All(o => o.CurrentPath != path)) _engine.ReleaseClaim(path);
         if (_uploads.Any(u => u.Request.Key == key)) return;
-        Report(failed[^1].CurrentPath, error.Status == HttpStatusCode.Forbidden
+        Report(match.CurrentPath, error.Status == HttpStatusCode.Forbidden
             ? LocalProblemCodes.UploadForbidden : LocalProblemCodes.UploadFailed);
     }
 
