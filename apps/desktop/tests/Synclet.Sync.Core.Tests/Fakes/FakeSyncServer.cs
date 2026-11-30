@@ -339,7 +339,11 @@ public sealed class FakeSyncServer : ISyncApi
         }
         var bytes = await ReadExactly(content, length, ct);
         progress?.Report(bytes.Length);
-        lock (_lock) return AddFile(parentId, ResolveName(parentId, name, onConflict, folder: false), bytes, modifiedAt);
+        lock (_lock)
+        {
+            WritableFolder(parentId); // may have changed while the body was read
+            return AddFile(parentId, ResolveName(parentId, name, onConflict, folder: false), bytes, modifiedAt);
+        }
     }
 
     public async Task<SyncItem> CreateFolderAsync(string parentId, string name, string onConflict, CancellationToken ct = default)

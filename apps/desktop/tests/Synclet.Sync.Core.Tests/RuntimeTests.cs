@@ -112,6 +112,12 @@ public sealed class RuntimeTests : IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// Waits until the host was told of a matching change. A write that returned has committed the mirror, but the
+    /// notification may still be delivered by another thread that was delivering at the time (MirrorSync outbox).
+    /// </summary>
+    private Task WaitForHostChangeAsync(Func<ItemChange, bool> match) => WaitUntilAsync(() => _host.Changes.Any(match));
+
     private Task WaitForStateAsync(SyncState state) => WaitUntilAsync(() => _runtime.Status.State == state);
 
     private bool Has(string parentId, string name) => _db.Lookup(parentId, name) is not null;
@@ -414,7 +420,7 @@ public sealed class RuntimeTests : IAsyncDisposable
         Assert.NotNull(stored); // in the mirror before the event
         Assert.Equal("neu.txt", stored.Name);
         Assert.Equal("hallo", _server.ContentText(result.Item.Id));
-        Assert.Contains(_host.Changes, c => c.Old is null && c.New?.Id == result.Item.Id);
+        await WaitForHostChangeAsync(c => c.Old is null && c.New?.Id == result.Item.Id);
         // Then its space is drained; the drain finds nothing new to report.
         await WaitUntilAsync(() => CallCount("changes personal ") == 1 && _runtime.Status is { State: SyncState.Idle, PendingUploads: 0 });
         Assert.Single(_host.Changes, c => c.New?.Id == result.Item.Id);
@@ -432,7 +438,7 @@ public sealed class RuntimeTests : IAsyncDisposable
 
         _runtime.EnqueueUpload(new UploadRequest("k1", null, folder.Id, "neu.txt", LocalFile("neu.txt", "hallo"), null));
         var result = await done.Task.WaitAsync(Timeout, Ct);
-        Assert.Contains(_host.Changes, c => c is { Old: null, Local: true } && c.New?.Id == result.Item.Id);
+        await WaitForHostChangeAsync(c => c is { Old: null, Local: true } && c.New?.Id == result.Item.Id);
         // A later remote file in the same pin is needed; pin work runs in order, so the upload's was handled before.
         var remote = await PinWorkDoneAsync(folder.Id);
 
@@ -460,8 +466,8 @@ public sealed class RuntimeTests : IAsyncDisposable
         var remote = await PinWorkDoneAsync(folder.Id);
 
         Assert.DoesNotContain(result.ConflictCopy!.Id, Needed());
-        Assert.Contains(_host.Changes, c => c is { Local: false } && c.New is { Version: 2 } && c.New.Id == file.Id);
-        Assert.Contains(_host.Changes, c => c is { Old: null, Local: true } && c.New?.Id == result.ConflictCopy.Id);
+        await WaitForHostChangeAsync(c => c is { Local: false } && c.New is { Version: 2 } && c.New.Id == file.Id);
+        await WaitForHostChangeAsync(c => c is { Old: null, Local: true } && c.New?.Id == result.ConflictCopy.Id);
     }
 
     [Fact]
@@ -489,7 +495,7 @@ public sealed class RuntimeTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.PreconditionFailed, e.Status);
         Assert.Equal("Fremd", _db.GetItem(folder.Id)!.Name);
         Assert.Equal("Fremd", _server[folder.Id].Name);
-        Assert.Contains(_host.Changes, c => c is { Local: false } && c.Old?.Name == "Ordner" && c.New?.Name == "Fremd");
+        await WaitForHostChangeAsync(c => c is { Local: false } && c.Old?.Name == "Ordner" && c.New?.Name == "Fremd");
     }
 
     [Fact]
@@ -504,7 +510,7 @@ public sealed class RuntimeTests : IAsyncDisposable
         Assert.Equal(HttpStatusCode.PreconditionFailed, e.Status);
         Assert.True(_server.Exists(file.Id));
         Assert.Equal("v2", _db.GetItem(file.Id)!.ContentEtag);
-        Assert.Contains(_host.Changes, c => c is { Local: false } && c.New?.ContentEtag == "v2");
+        await WaitForHostChangeAsync(c => c is { Local: false } && c.New?.ContentEtag == "v2");
     }
 
     [Fact]
@@ -571,8 +577,8 @@ public sealed class RuntimeTests : IAsyncDisposable
         await _runtime.DeleteAsync(folder.Id, Ct);
         Assert.Null(_runtime.GetItem(folder.Id));
 
-        Assert.Contains(_host.Changes, c => c.Old is null && c.New?.Id == folder.Id);
-        Assert.Contains(_host.Changes, c => c.Old?.Id == folder.Id && c.New is null);
+        await WaitForHostChangeAsync(c => c.Old is null && c.New?.Id == folder.Id);
+        await WaitForHostChangeAsync(c => c.Old?.Id == folder.Id && c.New is null);
     }
 
     [Fact]
@@ -773,6 +779,12 @@ public sealed class RuntimeTests : IAsyncDisposable
         problem = Assert.Single(_runtime.Status.Problems);
         Assert.Equal("Meine Dateien/Akten/lokal2.txt", problem.Path);
         Assert.Contains("lokal2.txt", problem.Message, StringComparison.Ordinal);
+
+        // The server changes the item again: its state arrives, the problem is cleared.
+        _server.BeforeCall = null;
+        _server.Rename(file.Id, "neu.txt");
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => _db.GetItem(file.Id)?.Name == "neu.txt" && _runtime.Status is { State: SyncState.Idle, Problems.Count: 0 });
     }
 
     /// <summary>
@@ -796,7 +808,7 @@ public sealed class RuntimeTests : IAsyncDisposable
             var expected = i < MirrorSync.MaxRefetchAttempts ? SyncState.Offline : SyncState.Idle; // a 500 is transient
             await WaitUntilAsync(() => CallCount("item " + fileId) == fetches + i && _runtime.Status.State == expected);
         }
-        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Path is not null));
+        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Path?.EndsWith("/" + localName, StringComparison.Ordinal) == true));
         _server.BeforeCallAsync = null;
     }
 

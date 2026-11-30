@@ -620,7 +620,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         lock (_statusLock)
         {
             // Read under the lock: Changed is raised on several threads, and a count read before the lock could be
-            // stored after a newer one (a finished upload would stay pending).
+            // stored after a newer one (a finished upload would stay pending). The database lock nests inside
+            // _statusLock here; nothing takes _statusLock while holding the database lock.
             var pending = _uploads.Pending;
             if (_pendingUploads == pending) return;
             _pendingUploads = pending;
@@ -730,6 +731,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             finally
             {
                 runtime._pinWork.Writer.TryWrite(new PinWork(changes));
+                // The server's state of the item arrived: a given-up refetch no longer matters. Local changes (this
+                // client's own writes) say nothing about the server state and keep the problem.
+                foreach (var c in changes)
+                    if (!c.Local && (c.New ?? c.Old) is { } item) runtime.RemoveProblem(RefetchKey(item.Id));
             }
         }
     }
@@ -780,7 +785,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     {
         var item = _db.GetItem(id);
         var text = CoreStrings.Format(_ui, "Problem_RefetchAbandoned", item?.Name ?? id, e.Message);
-        AddProblem("refetch:" + id, item is null ? null : MirrorPath(item), CodeOf(e), text);
+        AddProblem(RefetchKey(id), item is null ? null : MirrorPath(item), CodeOf(e), text);
     }
 
     /// <summary>
@@ -794,6 +799,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         if (space is null) return null;
         return string.Join('/', chain.Skip(1).Select(i => i.Name).Prepend(space.DisplayName));
     }
+
+    private static string RefetchKey(string id) => "refetch:" + id;
 
     private const string RoundKey = "round";
     private const string PinsKey = "pins";
