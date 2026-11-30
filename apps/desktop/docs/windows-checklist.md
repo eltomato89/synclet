@@ -43,7 +43,7 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
 - [ ] **2.6 Datei nach „Speicher freigeben" öffnen.**
   - Erwartet: Die Datei lädt normal und wird nicht sofort wieder freigegeben.
 - [ ] **2.7 Freigeben innerhalb eines behaltenen Ordners (Regel).** In einem Ordner mit „Immer behalten" eine Datei freigeben.
-  - Erwartet: Die Datei wird zur Wolke und bleibt es. Der Ordner und die darüber liegenden Ordner gelten danach nicht mehr als Ganzes als „immer behalten", nur ihre anderen Inhalte bleiben behalten. Im Web neu in diesen Ordner gelegte Dateien werden nicht mehr automatisch behalten (bekannte Einschränkung).
+  - Erwartet: Die Datei wird zur Wolke und bleibt es (sie wird nicht erneut geladen). Der Ordner bleibt „immer behalten", ebenso seine anderen Inhalte. Eine danach im Web in diesen Ordner gelegte Datei wird automatisch geladen. „Immer behalten" auf der freigegebenen Datei hebt die Ausnahme wieder auf.
 - [ ] **2.8 Ein Pin überlebt Verschieben.** Eine behaltene Datei in einen anderen Ordner desselben Bereichs ziehen.
   - Erwartet: Sie bleibt geladen und wird nicht neu geladen.
 

@@ -374,6 +374,12 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     public void Unpin(string itemId) => _pins.Unpin(itemId);
 
+    /// <summary>
+    /// "Free up space": no pin is left on the item or below it, and a pinned ancestor keeps everything else
+    /// (<see cref="PinManager.Exclude"/>). Downloads and evicts nothing.
+    /// </summary>
+    public void Exclude(string itemId) => _pins.Exclude(itemId);
+
     public bool IsPinned(string id) => _pins.IsPinned(id);
 
     // ---------------- rounds ----------------
