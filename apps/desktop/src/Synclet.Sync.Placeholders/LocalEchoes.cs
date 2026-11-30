@@ -91,6 +91,9 @@ internal sealed class EchoMarkingPlaceholders(IPlaceholderProvider inner, LocalE
         inner.ConvertToPlaceholder(path, info);
     }
 
+    public bool ReloadServerVersion(string path, PlaceholderInfo info, long mtime, long size) =>
+        inner.ReloadServerVersion(path, info, mtime, size);
+
     public void SetReadOnly(string path, bool readOnly)
     {
         inner.SetReadOnly(path, readOnly);

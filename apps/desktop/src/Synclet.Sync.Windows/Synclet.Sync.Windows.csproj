@@ -4,6 +4,7 @@
     <RootNamespace>Synclet.Sync.Windows</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <PackageReference Include="Vanara.PInvoke.CldApi" Version="4.2.1" />
   </ItemGroup>
   <ItemGroup>

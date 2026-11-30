@@ -499,6 +499,29 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.NotNull(_fs.Find($"{Top}/good.txt"));
     }
 
+    [Fact]
+    public void Abandoned_listing_is_returned_again()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Add(File("f2", "d1", "b.txt"));
+        Start();
+        var infos = _engine.Populate("d1", TestContext.Current.CancellationToken);
+        // Windows created only a.txt.
+        _ph.Create($"{Top}/Docs", infos.Single(i => i.Id == "f1"));
+
+        _engine.AbandonCreated("d1", ["f1", "f2"]);
+
+        Assert.False(_state.GetByItem("d1")!.Populated);
+        Assert.False(_state.IsUnconfirmed("f2"));
+        Assert.Null(_state.GetByItem("f2"));
+        Assert.NotNull(_state.GetByItem("f1")); // on disk: kept
+        Assert.False(_state.IsUnconfirmed("f1"));
+        var again = _engine.Populate("d1", TestContext.Current.CancellationToken);
+        Assert.Equal(["f2"], again.Select(i => i.Id));
+        Assert.True(_state.GetByItem("d1")!.Populated);
+    }
+
     // ----- harness -----
 
     /// <summary>Applies the spaces and opens the personal space root (as Explorer would).</summary>

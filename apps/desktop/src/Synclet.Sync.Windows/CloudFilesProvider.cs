@@ -4,7 +4,6 @@ using System.Runtime.InteropServices;
 using System.Text;
 using Vanara.PInvoke;
 using static Vanara.PInvoke.CldApi;
-using ComFileTime = System.Runtime.InteropServices.ComTypes.FILETIME;
 
 namespace Synclet.Sync.Windows;
 
@@ -17,6 +16,9 @@ namespace Synclet.Sync.Windows;
 /// <c>CfExecute(TRANSFER_DATA)</c> in 4 MB blocks at 4 KB aligned offsets, with progress.</item>
 /// <item>CANCEL_FETCH_DATA: cancel the running read. Windows has dropped the request by then, so it is not
 /// answered; reads cancelled by <see cref="Disconnect"/> are answered with STATUS_CLOUD_FILE_REQUEST_CANCELED.</item>
+/// <item>NOTIFY_DELETE / NOTIFY_RENAME (only with an <see cref="ILocalGuard"/>): another program is about to delete,
+/// rename or move a placeholder; the guard decides on the callback thread, a refusal is answered with
+/// STATUS_CLOUD_FILE_ACCESS_DENIED (the program gets "access denied") and reported through <see cref="ActionDenied"/>.</item>
 /// </list>
 /// Callbacks never throw into native code: a failure is logged and the request answered with
 /// STATUS_CLOUD_FILE_UNSUCCESSFUL. All background work is tracked; <see cref="Disconnect"/> cancels and drains it
@@ -37,13 +39,7 @@ public sealed class CloudFilesProvider : IDisposable
     internal const int StatusCloudFileUnsuccessful = unchecked((int)0xC000CF12);
     internal const int StatusCloudFileNetworkUnavailable = unchecked((int)0xC000CF11);
     internal const int StatusCloudFileRequestCanceled = unchecked((int)0xC000CF1B);
-
-    // A child that is already there (e.g. created locally meanwhile) is not an error for the listing.
-    private static readonly HRESULT ErrorAlreadyExists = new(unchecked((int)0x800700B7)); // HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)
-
-    private const uint FileAttributeReadOnly = 0x1;
-    private const uint FileAttributeDirectory = 0x10;
-    private const uint FileAttributeNormal = 0x80;
+    internal const int StatusCloudFileAccessDenied = unchecked((int)0xC000CF18);
 
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(30);
     private static readonly TimeSpan DrainTimeout = TimeSpan.FromSeconds(10);
@@ -51,6 +47,7 @@ public sealed class CloudFilesProvider : IDisposable
 
     private readonly string _rootPath;
     private readonly IContentSource _source;
+    private readonly ILocalGuard? _guard;
     private readonly ISyncLog _log;
     private readonly ConcurrentDictionary<long, Fetch> _fetches = new();
     private readonly ConcurrentDictionary<Task, byte> _work = new();
@@ -62,13 +59,28 @@ public sealed class CloudFilesProvider : IDisposable
     private CF_CONNECTION_KEY _key;
     private CancellationTokenSource _shutdown = new();
     private volatile bool _connected;
+    /// <summary>New requests are served (false from the start of <see cref="Disconnect"/>).</summary>
+    private volatile bool _accepting;
+    /// <summary>Callbacks running right now (Disconnect waits for them).</summary>
+    private int _inCallbacks;
+    /// <summary>True on a thread while it runs a callback: answering it is valid while the connection exists.</summary>
+    [ThreadStatic] private static bool t_inCallback;
 
-    public CloudFilesProvider(string rootPath, IContentSource source, ISyncLog log)
+    /// <param name="guard">Decides NOTIFY_DELETE/NOTIFY_RENAME; null: those callbacks are not registered (Windows
+    /// then deletes and renames without asking).</param>
+    public CloudFilesProvider(string rootPath, IContentSource source, ISyncLog log, ILocalGuard? guard = null)
     {
         _rootPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath));
         _source = source;
+        _guard = guard;
         _log = log;
     }
+
+    /// <summary>
+    /// A delete, rename or move by another program was refused: (full path, <see cref="LocalProblemCodes"/> reason).
+    /// Raised on a background thread after the request was answered.
+    /// </summary>
+    public event Action<string, string>? ActionDenied;
 
     public bool IsConnected => _connected;
 
@@ -90,15 +102,22 @@ public sealed class CloudFilesProvider : IDisposable
     public void Connect()
     {
         if (_connected) return;
-        _table =
-        [
-            new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, Callback = OnFetchPlaceholders },
-            new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_DATA, Callback = OnFetchData },
-            new CF_CALLBACK_REGISTRATION { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Callback = OnCancelFetchData },
-            CF_CALLBACK_REGISTRATION.CF_CALLBACK_REGISTRATION_END,
-        ];
+        var table = new List<CF_CALLBACK_REGISTRATION>
+        {
+            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_PLACEHOLDERS, Callback = OnFetchPlaceholders },
+            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_FETCH_DATA, Callback = OnFetchData },
+            new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_CANCEL_FETCH_DATA, Callback = OnCancelFetchData },
+        };
+        if (_guard is not null)
+        {
+            table.Add(new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_DELETE, Callback = OnNotifyDelete });
+            table.Add(new() { Type = CF_CALLBACK_TYPE.CF_CALLBACK_TYPE_NOTIFY_RENAME, Callback = OnNotifyRename });
+        }
+        table.Add(CF_CALLBACK_REGISTRATION.CF_CALLBACK_REGISTRATION_END);
+        _table = [.. table];
         _shutdown = new CancellationTokenSource();
         _connected = true;
+        _accepting = true;
         var hr = CfConnectSyncRoot(_rootPath, _table, IntPtr.Zero,
             CF_CONNECT_FLAGS.CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, out _key);
         if (hr.Failed)
@@ -116,16 +135,30 @@ public sealed class CloudFilesProvider : IDisposable
     public void Disconnect()
     {
         if (!_connected) return;
+        // Requests arriving from now on are answered as cancelled right in their callback (Windows may send another
+        // FETCH_DATA for a read whose first request was just cancelled); work that started is cancelled and drained
+        // until nothing runs any more, so no answer comes too late.
+        _accepting = false;
         _shutdown.Cancel();
-        var running = _work.Keys.ToArray();
-        try
+        var deadline = DateTime.UtcNow + DrainTimeout;
+        while (true)
         {
-            if (!Task.WhenAll(running).Wait(DrainTimeout))
+            var running = _work.Keys.ToArray();
+            if (running.Length == 0 && Volatile.Read(ref _inCallbacks) == 0) break;
+            var left = deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero)
+            {
                 _log.Warn($"{running.Count(t => !t.IsCompleted)} Cloud Files request(s) still running at disconnect.");
-        }
-        catch (AggregateException)
-        {
-            // The tasks log their own failures.
+                break;
+            }
+            try
+            {
+                Task.WhenAll(running).Wait(left < TimeSpan.FromMilliseconds(50) ? left : TimeSpan.FromMilliseconds(50));
+            }
+            catch (AggregateException)
+            {
+                // The tasks log their own failures.
+            }
         }
         _connected = false;
         var hr = CfDisconnectSyncRoot(_key);
@@ -148,7 +181,7 @@ public sealed class CloudFilesProvider : IDisposable
     /// <summary>All CfExecute calls go through here: never after disconnect, and observable by the tests.</summary>
     private HRESULT Execute(CF_OPERATION_INFO op, ref CF_OPERATION_PARAMETERS parameters, int status)
     {
-        if (!_connected)
+        if (!_connected && !t_inCallback)
         {
             Interlocked.Increment(ref _lateExecutes);
             return new HRESULT(unchecked((int)0x80004004)); // E_ABORT
@@ -164,6 +197,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnFetchPlaceholdersCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnFetchPlaceholdersCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         // Nothing may escape into native code. CF_CALLBACK_INFO is only valid during the callback: copy what is
         // needed and answer asynchronously.
         CF_OPERATION_INFO? answer = null;
@@ -174,22 +222,43 @@ public sealed class CloudFilesProvider : IDisposable
             answer = op;
             path = ToFullPath(info, info.NormalizedPath);
             var folderId = info.FileId == info.SyncRootFileId ? RootId : ReadIdentity(info);
+            if (!_accepting)
+            {
+                FailPlaceholders(op, StatusCloudFileRequestCanceled);
+                return;
+            }
             var shutdown = _shutdown.Token;
             Track(async () =>
             {
+                IReadOnlyList<PlaceholderInfo> children;
                 try
                 {
                     if (folderId == null) throw new InvalidOperationException("Placeholder folder without server ID.");
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
                     cts.CancelAfter(FetchTimeout);
-                    var children = await _source.ChildrenAsync(folderId, cts.Token).ConfigureAwait(false);
-                    TransferPlaceholders(op, children, StatusSuccess);
+                    children = await _source.ChildrenAsync(folderId, cts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {
                     _log.Warn($"Listing failed: {path}", ex);
                     FailPlaceholders(op, StatusCloudFileUnsuccessful);
+                    return;
                 }
+                bool[] created;
+                try
+                {
+                    created = TransferPlaceholders(op, children, StatusSuccess);
+                }
+                catch (Exception ex)
+                {
+                    _log.Warn($"Transferring the listing failed: {path}", ex);
+                    ListingCompleted(folderId, [], children, populated: false);
+                    FailPlaceholders(op, StatusCloudFileUnsuccessful);
+                    return;
+                }
+                var failed = children.Where((_, i) => !created[i]).ToList();
+                if (failed.Count > 0) _log.Warn($"{failed.Count} placeholder(s) could not be created in {path}.");
+                ListingCompleted(folderId, children.Where((_, i) => created[i]).ToList(), failed, populated: true);
             });
         }
         catch (Exception ex)
@@ -211,7 +280,21 @@ public sealed class CloudFilesProvider : IDisposable
         }
     }
 
-    private void TransferPlaceholders(CF_OPERATION_INFO op, IReadOnlyList<PlaceholderInfo> children, int status)
+    private void ListingCompleted(string folderId, IReadOnlyList<PlaceholderInfo> created, IReadOnlyList<PlaceholderInfo> failed,
+        bool populated)
+    {
+        try
+        {
+            _source.ListingCompleted(folderId, created, failed, populated);
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"Handling the finished listing of {folderId} failed.", ex);
+        }
+    }
+
+    /// <summary>Answers a listing; returns which children Windows created (an existing one counts as created).</summary>
+    private bool[] TransferPlaceholders(CF_OPERATION_INFO op, IReadOnlyList<PlaceholderInfo> children, int status)
     {
         var size = Marshal.SizeOf<CF_PLACEHOLDER_CREATE_INFO>();
         var pins = new List<GCHandle>(children.Count);
@@ -228,7 +311,7 @@ public sealed class CloudFilesProvider : IDisposable
                 var entry = new CF_PLACEHOLDER_CREATE_INFO
                 {
                     RelativeFileName = child.Name,
-                    FsMetadata = Metadata(child),
+                    FsMetadata = CloudFilesPlaceholders.Metadata(child),
                     FileIdentity = pin.AddrOfPinnedObject(),
                     FileIdentityLength = (uint)identity.Length,
                     Flags = CF_PLACEHOLDER_CREATE_FLAGS.CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
@@ -250,11 +333,14 @@ public sealed class CloudFilesProvider : IDisposable
             var opParams = CF_OPERATION_PARAMETERS.Create(transfer);
             var hr = Execute(op, ref opParams, status);
             if (hr.Failed) throw new IOException($"CfExecute(TRANSFER_PLACEHOLDERS) failed: {hr}");
+            var created = new bool[written];
             for (var i = 0; i < written; i++)
             {
                 var result = Marshal.PtrToStructure<CF_PLACEHOLDER_CREATE_INFO>(array + i * size).Result;
-                if (result.Failed && !result.Equals(ErrorAlreadyExists)) throw new IOException($"Placeholder {children[i].Name} could not be created: {result}");
+                created[i] = result.Succeeded || result.Equals(CloudFilesPlaceholders.ErrorAlreadyExists);
+                if (!created[i]) _log.Warn($"Placeholder {children[i].Name} could not be created: {result}");
             }
+            return created;
         }
         finally
         {
@@ -268,6 +354,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnFetchDataCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnFetchDataCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         var connectionKey = info.ConnectionKey;
         var transferKey = info.TransferKey;
         var requestKey = info.RequestKey;
@@ -280,6 +381,13 @@ public sealed class CloudFilesProvider : IDisposable
             var serverId = ReadIdentity(info);
             var fetchData = parameters.FetchData;
             (offset, length) = ChunkingStream.AlignRange(fetchData.RequiredFileOffset, fetchData.RequiredLength, info.FileSize);
+            if (!_accepting)
+            {
+                _log.Info($"Fetching data cancelled (disconnecting): {path}");
+                TryFail(connectionKey, transferKey, requestKey, offset, length, StatusCloudFileRequestCanceled);
+                FetchDataCompleted?.Invoke(serverId ?? "", StatusCloudFileRequestCanceled);
+                return;
+            }
             var fetch = new Fetch(fileId, offset, length, CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token));
             fetch.Cancel.CancelAfter(FetchTimeout);
             var handle = Interlocked.Increment(ref _nextFetch);
@@ -363,6 +471,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnCancelFetchDataCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnCancelFetchDataCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         try
         {
             var fileId = info.FileId;
@@ -425,6 +548,126 @@ public sealed class CloudFilesProvider : IDisposable
         }
     }
 
+    // ------------------------------------------------------------ NOTIFY_DELETE / NOTIFY_RENAME
+
+    private void OnNotifyDelete(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnNotifyDeleteCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnNotifyDeleteCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
+        var path = "";
+        var decision = LocalActionDecision.Allow;
+        try
+        {
+            path = ToFullPath(info, info.NormalizedPath);
+            decision = _guard!.CanDelete(path);
+        }
+        catch (Exception ex)
+        {
+            // Allowed: the local change processor restores what may not be deleted.
+            _log.Error($"NOTIFY_DELETE check failed: {path}", ex);
+        }
+        Acknowledge(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DELETE, path, decision, (in CF_OPERATION_INFO op, int status) =>
+        {
+            var ack = new CF_OPERATION_PARAMETERS.ACKDELETE
+            {
+                Flags = CF_OPERATION_ACK_DELETE_FLAGS.CF_OPERATION_ACK_DELETE_FLAG_NONE,
+                CompletionStatus = new NTStatus(status),
+            };
+            var p = CF_OPERATION_PARAMETERS.Create(ack);
+            return Execute(op, ref p, status);
+        });
+    }
+
+    private void OnNotifyRename(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnNotifyRenameCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnNotifyRenameCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
+        var path = "";
+        var decision = LocalActionDecision.Allow;
+        try
+        {
+            path = ToFullPath(info, info.NormalizedPath);
+            var rename = parameters.Rename;
+            var target = rename.Flags.HasFlag(CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_TARGET_IN_SCOPE)
+                ? ToFullPath(info, rename.TargetPath)
+                : null;
+            decision = _guard!.CanRename(path, target);
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"NOTIFY_RENAME check failed: {path}", ex);
+        }
+        Acknowledge(info, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_RENAME, path, decision, (in CF_OPERATION_INFO op, int status) =>
+        {
+            var ack = new CF_OPERATION_PARAMETERS.ACKRENAME
+            {
+                Flags = CF_OPERATION_ACK_RENAME_FLAGS.CF_OPERATION_ACK_RENAME_FLAG_NONE,
+                CompletionStatus = new NTStatus(status),
+            };
+            var p = CF_OPERATION_PARAMETERS.Create(ack);
+            return Execute(op, ref p, status);
+        });
+    }
+
+    private delegate HRESULT AckCall(in CF_OPERATION_INFO op, int status);
+
+    /// <summary>Answers a NOTIFY_* callback on its own thread (the guard is fast) and reports a refusal.</summary>
+    private void Acknowledge(in CF_CALLBACK_INFO info, CF_OPERATION_TYPE type, string path, LocalActionDecision decision, AckCall ack)
+    {
+        var status = decision.Allowed ? StatusSuccess : StatusCloudFileAccessDenied;
+        try
+        {
+            var op = OperationInfo(info, type);
+            var hr = ack(op, status);
+            if (hr.Failed) _log.Warn($"Answering {type} failed for {path}: {hr}");
+        }
+        catch (Exception ex)
+        {
+            _log.Error($"Answering {type} failed for {path}", ex);
+        }
+        if (decision.Allowed) return;
+        _log.Info($"Refused ({decision.Reason}): {type} {path}");
+        var reason = decision.Reason ?? "";
+        Track(() =>
+        {
+            try
+            {
+                ActionDenied?.Invoke(path, reason);
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("ActionDenied handler failed.", ex);
+            }
+            return Task.CompletedTask;
+        });
+    }
+
     // ------------------------------------------------------------ helpers
 
     private sealed record Fetch(long FileId, long Offset, long Length, CancellationTokenSource Cancel)
@@ -455,28 +698,5 @@ public sealed class CloudFilesProvider : IDisposable
         if (string.IsNullOrEmpty(normalized)) return "";
         if (normalized.Length >= 2 && normalized[1] == ':') return normalized;
         return (info.VolumeDosName ?? "").TrimEnd('\\') + normalized;
-    }
-
-    private static CF_FS_METADATA Metadata(PlaceholderInfo info)
-    {
-        var attrs = info.IsFolder ? FileAttributeDirectory : info.ReadOnly ? FileAttributeReadOnly : FileAttributeNormal;
-        return new CF_FS_METADATA
-        {
-            FileSize = info.IsFolder ? 0 : info.Size,
-            BasicInfo = new Kernel32.FILE_BASIC_INFO
-            {
-                CreationTime = ToFileTime(info.CreatedAt),
-                LastWriteTime = ToFileTime(info.ModifiedAt),
-                ChangeTime = ToFileTime(info.ModifiedAt),
-                LastAccessTime = ToFileTime(info.ModifiedAt),
-                FileAttributes = (FileFlagsAndAttributes)attrs,
-            },
-        };
-    }
-
-    private static ComFileTime ToFileTime(DateTimeOffset value)
-    {
-        var ft = value <= DateTimeOffset.FromFileTime(0) ? 0 : value.ToFileTime();
-        return new ComFileTime { dwLowDateTime = unchecked((int)(ft & 0xFFFFFFFF)), dwHighDateTime = unchecked((int)(ft >> 32)) };
     }
 }

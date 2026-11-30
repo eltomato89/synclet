@@ -9,6 +9,12 @@
     <ProjectReference Include="..\..\src\Synclet.Sync.Windows\Synclet.Sync.Windows.csproj" />
   </ItemGroup>
   <ItemGroup>
+    <!-- The in-memory server of the core tests, shared as source. -->
+    <Compile Include="..\Synclet.Sync.Core.Tests\Fakes\FakeSyncServer.cs" Link="Fakes\FakeSyncServer.cs" />
+    <Compile Include="..\Synclet.Sync.Core.Tests\Fakes\FakeEventSource.cs" Link="Fakes\FakeEventSource.cs" />
+    <Compile Include="..\Synclet.Sync.Core.Tests\Fakes\MemoryVault.cs" Link="Fakes\MemoryVault.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <Using Include="Xunit" />
   </ItemGroup>
   <ItemGroup>
