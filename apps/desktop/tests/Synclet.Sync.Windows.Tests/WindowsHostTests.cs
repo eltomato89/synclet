@@ -296,6 +296,43 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
 
+    // ------------------------------------------------------------ cleanup before unregistering (installer)
+
+    [Fact]
+    public async Task Cleanup_removes_online_only_stubs_and_keeps_files_with_local_content()
+    {
+        RequireWindows();
+        _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        _server.AddFile(SyncIds.PersonalRoot, "hydrated.txt", "downloaded");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "stubs-only");
+        _server.AddFile(folder.Id, "inside.txt", "only online too");
+        _server.AddFolder(SyncIds.PersonalRoot, "never-opened");
+        await StartAsync();
+        Assert.Contains("stub.txt", Reader.List(Local(Personal)));
+        Reader.List(Local(Personal, "stubs-only"));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("downloaded")), Reader.Hash(Local(Personal, "hydrated.txt")));
+        await _host!.StopAsync();
+        // Written after the stop: not uploaded, so only local.
+        await File.WriteAllTextAsync(Local(Personal, "unsynced.txt"), "mine", Ct);
+
+        var dry = SyncRootCleanup.Run(Root, dryRun: true, _log);
+
+        Assert.Equal(new SyncRootCleanupResult(2, 2, 2, 0), dry);
+        Assert.True(File.Exists(Local(Personal, "stub.txt")));
+        Assert.True(Directory.Exists(Local(Personal, "stubs-only")));
+
+        var result = SyncRootCleanup.Run(Root, dryRun: false, _log);
+
+        Assert.Equal(dry, result);
+        Assert.False(File.Exists(Local(Personal, "stub.txt")));
+        Assert.False(Directory.Exists(Local(Personal, "stubs-only")));
+        Assert.False(Directory.Exists(Local(Personal, "never-opened"))); // never listed: nothing of it is local
+        Assert.Equal("downloaded", await File.ReadAllTextAsync(Local(Personal, "hydrated.txt"), Ct));
+        Assert.Equal("mine", await File.ReadAllTextAsync(Local(Personal, "unsynced.txt"), Ct));
+        Assert.True(Directory.Exists(Root));
+        Assert.True(Directory.Exists(Local(Personal)));
+    }
+
     // ------------------------------------------------------------ sign-out
 
     [Fact]

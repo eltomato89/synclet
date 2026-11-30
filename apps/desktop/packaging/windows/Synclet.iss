@@ -49,17 +49,17 @@ Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 [CustomMessages]
 en.AutostartTask=Start Synclet when I sign in to Windows
 en.RunNow=Start Synclet
-en.RemoveRoots=Synclet is about to be removed.%n%nUnregister the Synclet folders from Windows? Files already downloaded stay in the folders as normal files; files that are only online will no longer open.%n%nChoose No to leave the folders registered (Synclet can pick them up again after a reinstall).
+en.RemoveRoots=Synclet is about to be removed.%n%nUnregister the Synclet folders from Windows? Files that were only online will be removed (they stay on the server; %1 file(s)); files that exist locally stay as normal files (%2 file(s)).%n%nChoose No to leave the folders registered (Synclet can pick them up again after a reinstall).
 en.RemoveData=Also remove the sign-in (device token) and the local state of Synclet? You have to sign in again after a reinstall.
 en.StillRunning=Synclet is still running and did not quit. Quit it from the tray icon (Quit Synclet), then try again.
 de.AutostartTask=Synclet beim Anmelden an Windows starten
 de.RunNow=Synclet starten
-de.RemoveRoots=Synclet wird entfernt.%n%nSynclet-Ordner bei Windows abmelden? Bereits geladene Dateien bleiben als normale Dateien in den Ordnern; Dateien, die nur online liegen, lassen sich dann nicht mehr öffnen.%n%nMit Nein bleiben die Ordner registriert (Synclet kann sie nach einer Neuinstallation wieder aufnehmen).
+de.RemoveRoots=Synclet wird entfernt.%n%nSynclet-Ordner bei Windows abmelden? Dateien, die nur online waren, werden entfernt (sie bleiben auf dem Server; %1 Datei(en)); lokal vorhandene Dateien bleiben als normale Dateien (%2 Datei(en)).%n%nMit Nein bleiben die Ordner registriert (Synclet kann sie nach einer Neuinstallation wieder aufnehmen).
 de.RemoveData=Auch die Anmeldung (Geräte-Token) und den lokalen Zustand von Synclet entfernen? Nach einer Neuinstallation müssen Sie sich erneut anmelden.
 de.StillRunning=Synclet läuft noch und hat sich nicht beendet. Beenden Sie es über das Tray-Symbol (Synclet beenden) und versuchen Sie es erneut.
 
 [Tasks]
-Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "autostart"; Description: "{cm:AutostartTask}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb"
@@ -74,6 +74,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\Synclet.exe"; Description: "{cm:RunNow}"; Flags: nowait postinstall skipifsilent
+; A silent update restarts the app (in the tray) when it was running before; not skipped when silent.
+Filename: "{app}\Synclet.exe"; Parameters: "--autostart"; Flags: nowait; Check: RestartAfterSilentUpdate
 
 [Code]
 const
@@ -89,8 +91,12 @@ begin
     if CompareText(ParamStr(I), '/' + Name) = 0 then Result := True;
 end;
 
-{ Quits this user's running Synclet through its own switch (it signals the app's mutex-named event, then waits
-  for it to end); never by process name. Returns False when the app did not end. }
+var
+  WasRunning: Boolean;
+
+{ Quits this user's running Synclet through its own switch (it signals the app's mutex-named event, waits for the
+  mutex and the process to end); never by process name. Exit code 0: nothing was running, 1: it was running and ended,
+  2: it did not end. Remembers whether it was running. }
 function QuitApp: Boolean;
 var
   Exe: String;
@@ -99,7 +105,15 @@ begin
   Result := True;
   Exe := ExpandConstant('{app}\Synclet.exe');
   if FileExists(Exe) then
-    Result := Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  begin
+    Result := Exec(Exe, '--quit', '', SW_HIDE, ewWaitUntilTerminated, Code) and ((Code = 0) or (Code = 1));
+    if Result and (Code = 1) then WasRunning := True;
+  end;
+end;
+
+function RestartAfterSilentUpdate: Boolean;
+begin
+  Result := WasRunning and WizardSilent;
 end;
 
 { Before files are replaced (update over a running app). }
@@ -109,6 +123,42 @@ begin
   if not QuitApp then Result := CustomMessage('StillRunning');
 end;
 
+{ The app must be gone before anything is removed; if it does not end, nothing is touched. }
+function InitializeUninstall: Boolean;
+begin
+  Result := QuitApp;
+  if not Result then
+  begin
+    Log('Synclet did not quit; the uninstall is aborted.');
+    if not UninstallSilent then MsgBox(CustomMessage('StillRunning'), mbError, MB_OK);
+  end;
+end;
+
+function ReportValue(const Lines: TArrayOfString; const Key: String): String;
+var
+  I: Integer;
+begin
+  Result := '?';
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos(Key + '=', Lines[I]) = 1 then Result := Copy(Lines[I], Length(Key) + 2, MaxInt);
+end;
+
+{ What unregistering would remove (online-only files) and keep (files with local content), from a dry run of the app. }
+function RootsQuestion: String;
+var
+  Report, Params: String;
+  Lines: TArrayOfString;
+  Code: Integer;
+begin
+  Report := ExpandConstant('{tmp}\roots-report.txt');
+  Params := '--unregister-roots --dry-run "--report=' + Report + '"';
+  if Exec(ExpandConstant('{app}\Synclet.exe'), Params, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0)
+     and LoadStringsFromFile(Report, Lines) then
+    Result := FmtMessage(CustomMessage('RemoveRoots'), [ReportValue(Lines, 'OnlineOnly'), ReportValue(Lines, 'Local')])
+  else
+    Result := FmtMessage(CustomMessage('RemoveRoots'), ['?', '?']);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Code: Integer;
@@ -116,9 +166,6 @@ var
 begin
   if CurUninstallStep = usUninstall then
   begin
-    if not QuitApp then
-      Log('Synclet did not quit; leaving it running.');
-
     { Questions only when the user is present; a silent uninstall keeps everything unless /REMOVEROOTS and /REMOVEDATA say so. }
     if UninstallSilent then
     begin
@@ -126,11 +173,12 @@ begin
       RemoveData := HasSwitch('REMOVEDATA');
     end else
     begin
-      RemoveRoots := MsgBox(CustomMessage('RemoveRoots'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      RemoveRoots := MsgBox(RootsQuestion, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
       RemoveData := MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
     end;
 
-    { Unregisters the sync roots of the stored accounts; the folders and files stay. Before the state is removed. }
+    { Removes online-only files, then unregisters the sync roots of the stored accounts (folders and local files stay).
+      Before the state is removed. }
     if RemoveRoots then
       if not Exec(ExpandConstant('{app}\Synclet.exe'), '--unregister-roots', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
         Log('--unregister-roots failed (exit code ' + IntToStr(Code) + ').');

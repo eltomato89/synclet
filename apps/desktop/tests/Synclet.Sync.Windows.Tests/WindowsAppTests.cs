@@ -218,9 +218,24 @@ public sealed class WindowsAppTests : IAsyncLifetime
         File.WriteAllText(Path.Combine(Root, "keep.txt"), "x");
         var unregistered = new List<(string Id, string Root)>();
 
-        var count = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, (id, root) => unregistered.Add((id, root)));
+        var cleaned = new List<(string Root, bool Dry)>();
+        SyncRootCleanupResult Clean(string root, bool dry)
+        {
+            cleaned.Add((root, dry));
+            return new(2, 1, 0, 0);
+        }
 
-        Assert.Equal(1, count);
+        var dry = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, true, Clean, (id, root) => unregistered.Add((id, root)));
+        Assert.Equal(1, dry.Roots);
+        Assert.Empty(unregistered); // a dry run changes nothing
+        Assert.Equal([(Root, true)], cleaned);
+        cleaned.Clear();
+
+        var result = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, false, Clean, (id, root) => unregistered.Add((id, root)));
+
+        Assert.Equal(1, result.Roots);
+        Assert.Equal(new SyncRootCleanupResult(2, 1, 0, 0), result.Cleanup);
+        Assert.Equal([(Root, false)], cleaned);
         Assert.Equal([(Id, Root)], unregistered);
         Assert.True(File.Exists(Path.Combine(Root, "keep.txt")));
     }

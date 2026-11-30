@@ -60,14 +60,15 @@ apps/desktop/scripts/windows-remote.sh setup     # publish + Inno Setup: apps/de
 ### Windows installer
 
 `Synclet-Setup-<version>.exe` (version from `Directory.Build.props`) is an Inno Setup 6 per-user setup: no administrator
-rights, installs to `%LOCALAPPDATA%\Programs\Synclet`, Start menu entry, optional autostart (`HKCU\...\Run\Synclet`),
+rights, installs to `%LOCALAPPDATA%\Programs\Synclet`, Start menu entry, optional autostart (`HKCU\...\Run\Synclet`; unchecked by default),
 "Start Synclet" at the end. It is not code-signed yet (SmartScreen warns). Building needs Inno Setup 6 on the Windows
 machine (`winget install JRSoftware.InnoSetup`; `build.ps1` finds `ISCC.exe` per user, in Program Files or on the PATH).
 
 Uninstall quits the running app through its own switch (`Synclet.exe --quit`, by the app's per-user mutex, never by process
-name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: the folders and
-the already downloaded files stay) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). A
-silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
+name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: files that were only
+online are removed, they stay on the server; files with local content stay as normal files; `--dry-run` only counts) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). A
+If the app does not quit, the uninstall aborts before anything is touched. An update over a running app restarts it (also
+silently). A silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
 `unins000.exe /VERYSILENT /REMOVEROOTS /REMOVEDATA`.
 
 The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the

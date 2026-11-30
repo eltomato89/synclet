@@ -37,7 +37,7 @@ internal static class Program
         if (InstallerCommands.Find(args) is { } command)
         {
             // The uninstaller's switches: they run instead of the app.
-            var code = InstallerCommands.Run(command, name, paths, log);
+            var code = InstallerCommands.Run(command, args, name, paths, log);
             log.Info($"{command} finished with exit code {code}.");
             return code;
         }
