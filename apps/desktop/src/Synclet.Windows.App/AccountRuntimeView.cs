@@ -155,11 +155,8 @@ internal sealed class AccountRuntimeView : IAccountRuntimeView
         await host.Pins.PinAsync(itemId, ct).ConfigureAwait(false);
     }
 
-    public void Unpin(string itemId)
-    {
-        var host = Host ?? throw new InvalidOperationException(AppStrings.Get("Start_NotReady"));
-        host.Pins.Unpin(itemId);
-    }
+    /// <summary>Before the host runs nothing can be pinned, so there is nothing to unpin.</summary>
+    public void Unpin(string itemId) => Host?.Pins.Unpin(itemId);
 
     public bool IsPinned(string id) => Host?.Runtime.IsPinned(id) ?? false;
 

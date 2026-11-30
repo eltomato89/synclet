@@ -54,7 +54,7 @@
   <data name="SignOut_AcceptRisk" xml:space="preserve"><value>Trotzdem abmelden – nicht hochgeladene Änderungen können verloren gehen.</value></data>
   <data name="A11y_Working" xml:space="preserve"><value>Wird bearbeitet</value></data>
   <data name="SignOut_Confirm" xml:space="preserve"><value>Abmelden</value></data>
-  <data name="SignOut_BackupFolderName" xml:space="preserve"><value>Synclet – nicht hochgeladene Dateien {0}</value></data>
+  <data name="SignOut_BackupFolderName" xml:space="preserve"><value>Synclet – Gesichert {0}</value></data>
   <data name="Offline_Explanation" xml:space="preserve"><value>Ausgewählte Ordner bleiben samt neuer Dateien auf diesem Gerät geladen. Alles andere wird beim Öffnen geladen.</value></data>
   <data name="Offline_Loading" xml:space="preserve"><value>Wird geladen …</value></data>
   <data name="Offline_LoadFailed" xml:space="preserve"><value>Die Ordner konnten nicht geladen werden: {0}</value></data>

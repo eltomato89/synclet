@@ -40,7 +40,9 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     private readonly HostStarter _startHost;
     private readonly SignIn _signIn;
     private readonly Func<Account, Task> _signOutWithoutHost;
-    private readonly Func<string> _revokedBackupFolder;
+    private readonly Func<Account, Func<string, bool>, string> _revokedBackupFolder;
+    private readonly HashSet<string> _reservedBackups = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CancellationTokenSource _shutdown = new();
     private readonly TimeProvider _time;
     private readonly Lock _lock = new();
     private readonly List<AccountEntry> _entries = [];
@@ -48,9 +50,13 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     private bool _disposed;
 
     /// <param name="signOutWithoutHost">Signs an account out whose host never ran (server best effort, token, account).</param>
-    /// <param name="revokedBackupFolder">Where the unsynced files of a revoked device go.</param>
+    /// <param name="revokedBackupFolder">
+    /// Where the unsynced files of a revoked device go: the account and a check for folders other rescues of this
+    /// process reserved (production: <see cref="SignOutViewModel.DefaultBackupFolder"/>).
+    /// </param>
     public WindowsPlatformServices(AppPaths paths, ITokenVault vault, ISyncLog log, IAutostart autostart, HostStarter startHost,
-        SignIn signIn, Func<Account, Task> signOutWithoutHost, Func<string> revokedBackupFolder, TimeProvider? time = null)
+        SignIn signIn, Func<Account, Task> signOutWithoutHost, Func<Account, Func<string, bool>, string> revokedBackupFolder,
+        TimeProvider? time = null)
     {
         _paths = paths;
         _vault = vault;
@@ -74,8 +80,11 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             (account, ct) => WindowsAccountHost.StartAsync(account, vault, paths, log, ct),
             (origin, hint, ct) => login.SignInAsync(origin, hint, options, OpenUriAsync, ct),
             account => login.SignOutAsync(account, CancellationToken.None),
-            () => SignOutViewModel.DefaultBackupFolder(DateTime.Now));
+            (account, taken) => SignOutViewModel.DefaultBackupFolder(DateTime.Now, Label(account), taken));
     }
+
+    /// <summary><c>slug@host</c> (with a non-default port), as the UI shows the account.</summary>
+    internal static string Label(Account account) => account.Slug + "@" + account.Origin.Authority;
 
     /// <summary>A message for the user (sign-out kept the folder, device revoked); raised on any thread.</summary>
     public event Action<string, string>? Notice;
@@ -130,11 +139,35 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         catch (Exception e)
         {
             _log.Error("Reading the accounts failed.", e);
+            MoveAsideCorruptAccounts();
             return;
         }
         foreach (var account in accounts) Add(account, previous: null);
         _log.Info($"{accounts.Count} account(s) found.");
     }
+
+    /// <summary>
+    /// <c>accounts.json</c> cannot be read: it is moved to <c>accounts.json.corrupt-&lt;timestamp&gt;</c>, so new sign-ins
+    /// work; the user is told (the accounts must be signed in again).
+    /// </summary>
+    private void MoveAsideCorruptAccounts()
+    {
+        var file = Path.Combine(_paths.DataDirectory, AccountsFile);
+        var aside = $"{file}.corrupt-{_time.GetUtcNow():yyyyMMdd-HHmmss}";
+        try
+        {
+            if (!File.Exists(file)) return;
+            File.Move(file, aside, overwrite: true);
+            _log.Warn($"The account list was damaged; moved to {aside}.");
+            RaiseNotice(AppStrings.Get("Accounts_CorruptTitle"), AppStrings.Format("Accounts_Corrupt", aside));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            _log.Error($"Moving the damaged account list to {aside} failed.", e);
+        }
+    }
+
+    internal const string AccountsFile = "accounts.json";
 
     public async Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, CancellationToken ct)
     {
@@ -155,7 +188,8 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             if (!entry.Removed)
             {
                 await entry.Started.ConfigureAwait(false);
-                var outcome = entry.View.Host is { } host
+                // A host that was stopped cannot sign out (it no longer lists or rescues files).
+                var outcome = entry.View.Host is { } host && !entry.Stopped
                     ? await HostSignOutAdapter.SignOutAsync(host, rescueFolder).ConfigureAwait(false)
                     : await SignOutWithoutHostAsync(entry).ConfigureAwait(false);
                 entry.Removed = true;
@@ -222,7 +256,9 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
                 entry.View.Fail(SyncState.Starting, null, new ObjectDisposedException(nameof(WindowsPlatformServices)));
                 return;
             }
-            var host = await _startHost(entry.Account, CancellationToken.None).ConfigureAwait(false);
+            var token = _shutdown.Token;
+            // Off the calling (UI) thread: the start registers the root and runs the first round.
+            var host = await Task.Run(() => _startHost(entry.Account, token), token).ConfigureAwait(false);
             host.Runtime.StatusChanged += status =>
             {
                 if (status.State == SyncState.SignedOut) BeginRevoked(entry);
@@ -230,6 +266,11 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             entry.View.Attach(host);
             // Revoked in the first round, before the handler was there.
             if (host.Runtime.Status.State == SyncState.SignedOut) BeginRevoked(entry);
+        }
+        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+        {
+            _log.Info($"Start of {entry.Account.Slug}@{entry.Account.Origin.Host} cancelled: the app quits.");
+            entry.View.Fail(SyncState.Starting, null, new OperationCanceledException(_shutdown.Token));
         }
         catch (Exception e)
         {
@@ -246,7 +287,11 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         try
         {
             await entry.Started.ConfigureAwait(false);
-            if (entry.View.Host is { } host && !entry.Removed) await host.StopAsync().ConfigureAwait(false);
+            if (entry.View.Host is { } host && !entry.Removed && !entry.Stopped)
+            {
+                entry.Stopped = true;
+                await host.StopAsync().ConfigureAwait(false);
+            }
         }
         catch (Exception e)
         {
@@ -272,15 +317,21 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         await entry.Gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (entry.Removed || entry.Superseded || _disposed || entry.View.Host is not { } host) return;
+            if (entry.Removed || entry.Superseded || entry.Stopped || _disposed || entry.View.Host is not { } host) return;
             _log.Warn($"Device revoked for {name}: signing out locally.");
             // A sign-in of the same account revokes this device's old token: then the new token stays.
             if (await _vault.GetAsync(entry.Account.Key).ConfigureAwait(false) != entry.Token)
             {
+                entry.Stopped = true;
                 await host.StopAsync().ConfigureAwait(false);
                 return;
             }
-            var backup = _revokedBackupFolder();
+            string backup;
+            lock (_reservedBackups)
+            {
+                backup = _revokedBackupFolder(entry.Account, _reservedBackups.Contains);
+                _reservedBackups.Add(backup);
+            }
             var outcome = await HostSignOutAdapter.SignOutAsync(host, backup).ConfigureAwait(false);
             entry.Removed = true;
             var message = AppStrings.Format("Revoked_Message", name);
@@ -314,9 +365,14 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             : new HostSignOut(true, [], null);
     }
 
-    private static string KeptText(AccountEntry entry, HostSignOut outcome) => outcome.Reason is { Length: > 0 } reason
-        ? AppStrings.Format("SignOut_Kept", entry.View.RootPath, reason)
-        : AppStrings.Format("SignOut_KeptNoReason", entry.View.RootPath);
+    private static string KeptText(AccountEntry entry, HostSignOut outcome)
+    {
+        var text = outcome.Reason is { Length: > 0 } reason
+            ? AppStrings.Format("SignOut_Kept", entry.View.RootPath, reason)
+            : AppStrings.Format("SignOut_KeptNoReason", entry.View.RootPath);
+        if (outcome.KeptPaths.Count > 0) text += " " + AppStrings.Format("SignOut_KeptFiles", outcome.KeptPaths.Count);
+        return text;
+    }
 
     private void RaiseNotice(string title, string message)
     {
@@ -348,6 +404,8 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             entries = [.. _entries];
             background = [.. _background];
         }
+        // First: hosts still starting give up instead of finishing their first round.
+        await _shutdown.CancelAsync().ConfigureAwait(false);
         var all = Task.WhenAll(entries.Select(StopAsync).Concat(background));
         if (await Task.WhenAny(all, Task.Delay(StopTimeout)).ConfigureAwait(false) != all)
             _log.Warn($"Stopping the accounts took longer than {StopTimeout.TotalSeconds:0} s.");
@@ -366,6 +424,8 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         public volatile bool Removed;
         /// <summary>Replaced by a new sign-in of the same account.</summary>
         public volatile bool Superseded;
+        /// <summary>The host was stopped (quit, replaced): it can no longer sign out.</summary>
+        public volatile bool Stopped;
         public int RevokedStarted;
     }
 }

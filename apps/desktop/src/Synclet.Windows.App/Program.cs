@@ -19,12 +19,20 @@ internal static class Program
         var paths = AppPaths.Default;
         var log = new FileLog(paths.LogsDirectory);
         var name = SingleInstance.DefaultName();
-        using var instance = SingleInstance.TryAcquire(name);
+        var instance = SingleInstance.TryAcquire(name);
         if (instance is null)
         {
-            if (!SingleInstance.SignalExisting(name)) log.Warn("Synclet runs already but did not answer.");
-            return 0;
+            if (SingleInstance.SignalExisting(name)) return 0;
+            // The running instance is shutting down (or hangs): wait for it and become the first, so a restart is not lost.
+            log.Info("Synclet is shutting down; waiting for it to end.");
+            instance = SingleInstance.WaitAcquire(name, SingleInstance.ShutdownWait);
+            if (instance is null)
+            {
+                log.Warn($"Synclet runs already and did not answer or end within {SingleInstance.ShutdownWait.TotalSeconds:0} s.");
+                return 0;
+            }
         }
+        using var _ = instance;
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) => log.Error("Unhandled exception.", e.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, e) =>
@@ -39,11 +47,13 @@ internal static class Program
         WindowsPlatformServices? platform = null;
         try
         {
-            platform = WindowsPlatformServices.Create(paths, log, version);
-            platform.StartStoredAccounts();
+            // Activations and notices before the UI exists wait for it (nothing is dropped).
+            var ui = new UiQueue(action => Dispatcher.UIThread.Post(action));
             DesktopApp? app = null;
-            instance.Activated += () => Dispatcher.UIThread.Post(() => app?.ShowMainWindow());
-            platform.Notice += (title, message) => Dispatcher.UIThread.Post(() => new NoticeWindow(title, message).Show());
+            instance.Activated += () => ui.Run(() => app?.ShowMainWindow());
+            platform = WindowsPlatformServices.Create(paths, log, version);
+            platform.Notice += (title, message) => ui.Run(() => new NoticeWindow(title, message).Show());
+            platform.StartStoredAccounts();
             var code = BuildAvaloniaApp()
                 .AfterSetup(builder =>
                 {
@@ -51,6 +61,7 @@ internal static class Program
                     app.Platform = platform;
                     app.Version = version;
                     app.StartHidden = hidden;
+                    ui.Open(); // posted: runs once the main loop runs, after the window and tray exist
                 })
                 .StartWithClassicDesktopLifetime(args);
             return code;
@@ -62,6 +73,8 @@ internal static class Program
         }
         finally
         {
+            // Shutting down: a new start now waits for the mutex instead of signalling this instance.
+            instance.StopListening();
             if (platform is not null)
             {
                 // Off the UI thread's context: the hosts' continuations must not need it.

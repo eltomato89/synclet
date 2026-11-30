@@ -121,6 +121,8 @@ public sealed class WindowsAppTests : IAsyncLifetime
         return key?.GetValue(name) as string;
     }
 
+    // A mutex is owned by a thread and re-entrant on it: every "process" below gets a thread of its own.
+
     [Fact]
     public async Task Second_instance_signals_first()
     {
@@ -129,17 +131,15 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Assert.StartsWith(@"Local\Synclet-S-1-", SingleInstance.DefaultName());
         var activated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        using (var first = SingleInstance.TryAcquire(name))
+        using (var first = new InstanceThread(name, i => i.Activated += () => activated.TrySetResult()))
         {
-            Assert.NotNull(first);
-            first.Activated += () => activated.TrySetResult();
+            Assert.NotNull(first.Instance);
 
-            // The second start runs elsewhere (another thread stands in for another process).
-            var (second, signalled) = await Task.Run(() =>
+            var (second, signalled) = await OnNewThread(() =>
             {
                 var s = SingleInstance.TryAcquire(name);
                 return (s, SingleInstance.SignalExisting(name));
-            }, Ct);
+            });
 
             Assert.Null(second);
             Assert.True(signalled);
@@ -148,8 +148,80 @@ public sealed class WindowsAppTests : IAsyncLifetime
 
         // Released: the next start is the first again; nobody answers a signal any more.
         Assert.False(SingleInstance.SignalExisting(name, TimeSpan.Zero));
-        using var again = SingleInstance.TryAcquire(name);
-        Assert.NotNull(again);
+        using var again = new InstanceThread(name);
+        Assert.NotNull(again.Instance);
+    }
+
+    [Fact]
+    public async Task Start_during_shutdown_waits_and_becomes_first()
+    {
+        RequireWindows();
+        var name = @"Local\Synclet-Test-" + Guid.NewGuid().ToString("N")[..12];
+        var first = new InstanceThread(name);
+        Assert.NotNull(first.Instance);
+        first.Instance.StopListening(); // "Beenden": the hosts are stopping
+
+        var next = OnNewThread(() =>
+        {
+            if (SingleInstance.TryAcquire(name) is not null) return "acquired at once";
+            if (SingleInstance.SignalExisting(name, TimeSpan.FromMilliseconds(300))) return "signalled";
+            using var instance = SingleInstance.WaitAcquire(name, TimeSpan.FromSeconds(20));
+            return instance is null ? "timed out" : "first";
+        });
+        await Task.Delay(1000, Ct);
+        Assert.False(next.IsCompleted);
+        first.Dispose(); // the old instance ended
+
+        Assert.Equal("first", await next.WaitAsync(TimeSpan.FromSeconds(20), Ct));
+    }
+
+    private static Task<T> OnNewThread<T>(Func<T> work)
+    {
+        var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                result.SetResult(work());
+            }
+            catch (Exception e)
+            {
+                result.SetException(e);
+            }
+        }) { IsBackground = true };
+        thread.Start();
+        return result.Task;
+    }
+
+    /// <summary>A first instance on a thread of its own, which holds the mutex until disposed.</summary>
+    private sealed class InstanceThread : IDisposable
+    {
+        private readonly ManualResetEventSlim _ready = new();
+        private readonly ManualResetEventSlim _release = new();
+        private readonly Thread _thread;
+
+        public InstanceThread(string name, Action<SingleInstance>? setup = null)
+        {
+            _thread = new Thread(() =>
+            {
+                Instance = SingleInstance.TryAcquire(name);
+                if (Instance is not null) setup?.Invoke(Instance);
+                _ready.Set();
+                _release.Wait();
+                Instance?.Dispose();
+            }) { IsBackground = true };
+            _thread.Start();
+            _ready.Wait();
+        }
+
+        public SingleInstance? Instance { get; private set; }
+
+        public void Dispose()
+        {
+            if (_release.IsSet) return;
+            _release.Set();
+            _thread.Join();
+        }
     }
 
     [Fact]
@@ -215,6 +287,42 @@ public sealed class WindowsAppTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Sign_out_without_backup_keeps_folder_and_says_why()
+    {
+        RequireWindows();
+        var session = await StartPlatformAsync();
+        Reader.List(Path.Combine(Root, Personal));
+        _api.Locked(() => _server.BeforeCall = _ => throw SyncApiException.Transport(new HttpRequestException("offline")));
+        var file = Path.Combine(Root, Personal, "draft.txt");
+        await File.WriteAllTextAsync(file, "not uploaded", Ct);
+        await Eventually(() => session.UnsyncedLocalPaths().Contains(file));
+
+        await _platform!.SignOutAsync(session, null);
+
+        // Nothing could be rescued: the folder stays with the file as a regular file, and the user is told.
+        Assert.Equal("not uploaded", await File.ReadAllTextAsync(file, Ct));
+        Assert.False(SyncRootRegistrar.IsRegistered(Id));
+        Assert.Null(await _vault.GetAsync(_account.Key));
+        Assert.Empty(_platform.Sessions);
+        var notice = Assert.Single(Notices());
+        Assert.Contains(Root, notice.Message);
+        Assert.DoesNotContain(SignOutReasons.NoRescueFolder, notice.Message); // translated, not the code
+    }
+
+    [Fact]
+    public void Sign_out_outcome_is_shown_with_full_paths_and_text()
+    {
+        var root = Path.Combine(_dir, "root");
+        var shown = HostSignOutAdapter.From(new SignOutOutcome(false, [$"{Personal}/a.txt"], SignOutReasons.CopyFailed), root);
+
+        Assert.False(shown.RootDeleted);
+        Assert.Equal([Path.Combine(root, Personal, "a.txt")], shown.KeptPaths);
+        Assert.NotNull(shown.Reason);
+        Assert.NotEqual(SignOutReasons.CopyFailed, shown.Reason);
+        Assert.Null(HostSignOutAdapter.From(new SignOutOutcome(true, [], null), root).Reason);
+    }
+
+    [Fact]
     public async Task Device_revoked_removes_root_and_shows_sign_in()
     {
         RequireWindows();
@@ -270,31 +378,153 @@ public sealed class WindowsAppTests : IAsyncLifetime
         lock (raised) Assert.Contains(raised, s => s.Problems.Count == 2);
     }
 
+    // ------------------------------------------------------------ start, quit, broken state (fake host starter)
+
+    [Fact]
+    public async Task Missing_token_asks_to_sign_in_and_starts_no_host()
+    {
+        RequireWindows();
+        StoredAccount("anna");
+        var starts = 0;
+        var platform = NewPlatform((_, _) =>
+        {
+            Interlocked.Increment(ref starts);
+            throw new InvalidOperationException("must not start");
+        });
+
+        platform.StartStoredAccounts();
+
+        var session = Assert.Single(platform.Sessions);
+        await Eventually(() => session.Runtime.Status.State == SyncState.AuthRequired);
+        Assert.Equal(0, starts);
+        session.Runtime.Unpin("anything"); // nothing runs: a no-op, not a throw
+        Assert.Empty(session.Runtime.GetSpaceViews());
+    }
+
+    [Fact]
+    public async Task Failing_start_shows_start_failed_and_does_not_block_other_accounts()
+    {
+        RequireWindows();
+        var hanging = StoredAccount("anna");
+        var failing = StoredAccount("bob");
+        await _vault.SetAsync(hanging.Key, "t1");
+        await _vault.SetAsync(failing.Key, "t2");
+        var platform = NewPlatform(async (account, ct) =>
+        {
+            if (account.Key == hanging.Key) await Task.Delay(Timeout.Infinite, ct); // e.g. a server that never answers
+            throw new IOException("disk full");
+        });
+
+        platform.StartStoredAccounts();
+
+        var sessions = platform.Sessions;
+        Assert.Equal([hanging.Key, failing.Key], sessions.Select(s => s.Account.Key));
+        await Eventually(() => sessions[1].Runtime.Status.State == SyncState.Error);
+        var problem = Assert.Single(sessions[1].Runtime.Status.Problems);
+        Assert.Equal("start_failed", problem.Code);
+        Assert.Contains("disk full", problem.Message);
+        Assert.Equal(SyncState.Starting, sessions[0].Runtime.Status.State);
+    }
+
+    [Fact]
+    public async Task Quit_cancels_a_host_that_is_still_starting()
+    {
+        RequireWindows();
+        var account = StoredAccount("anna");
+        await _vault.SetAsync(account.Key, "t1");
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var platform = NewPlatform(async (_, ct) =>
+        {
+            started.TrySetResult();
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
+        });
+        platform.StartStoredAccounts();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await platform.DisposeAsync();
+
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(10), $"quit took {watch.Elapsed}");
+        Assert.True(_log.Contains("cancelled: the app quits"));
+    }
+
+    [Fact]
+    public async Task Corrupt_account_list_is_moved_aside_and_sign_ins_work_again()
+    {
+        RequireWindows();
+        Directory.CreateDirectory(_paths.DataDirectory);
+        var file = Path.Combine(_paths.DataDirectory, WindowsPlatformServices.AccountsFile);
+        await File.WriteAllTextAsync(file, "{ not json", Ct);
+        var platform = NewPlatform((_, _) => throw new InvalidOperationException("no accounts to start"));
+
+        platform.StartStoredAccounts();
+
+        Assert.Empty(platform.Sessions);
+        Assert.False(File.Exists(file));
+        var aside = Assert.Single(Directory.GetFiles(_paths.DataDirectory, "accounts.json.corrupt-*"));
+        Assert.Equal("{ not json", await File.ReadAllTextAsync(aside, Ct));
+        Assert.Contains(aside, Assert.Single(Notices()).Message);
+        // A new sign-in can store its account again.
+        var store = new AccountStore(_paths.DataDirectory);
+        store.Save(_account);
+        Assert.Single(store.Load());
+    }
+
+    [Fact]
+    public void Ui_queue_holds_work_until_the_ui_exists()
+    {
+        var ran = new List<string>();
+        var queue = new UiQueue(action => action());
+        queue.Run(() => ran.Add("activate"));
+        queue.Run(() => ran.Add("notice"));
+        Assert.Empty(ran);
+
+        queue.Open();
+        queue.Run(() => ran.Add("later"));
+
+        Assert.Equal(["activate", "notice", "later"], ran);
+    }
+
     // ------------------------------------------------------------ helpers
 
     private async Task<AccountSession> StartPlatformAsync()
     {
         await _vault.SetAsync(_account.Key, "device-token");
         new AccountStore(_paths.DataDirectory).Save(_account);
-        _platform = new WindowsPlatformServices(_paths, _vault, _log, new RunKeyAutostart("Synclet-Test-unused"),
-            (account, ct) => WindowsAccountHost.StartAsync(account, _vault, _paths, (db, host, _) =>
-            {
-                var runtime = new SyncAccountRuntime(account, _api, new FakeEventSource(), db, host, TimeProvider.System,
-                    new CultureInfo("de-DE"), account.DeviceName, WindowsAccountHost.FallbackDevice);
-                return (runtime, _api);
-            }, _log, ct),
-            (_, _, _) => throw new NotSupportedException("no browser in tests"),
-            _ => Task.CompletedTask,
-            () => Backup);
-        _platform.Notice += (title, message) =>
+        NewPlatform((account, ct) => WindowsAccountHost.StartAsync(account, _vault, _paths, (db, host, _) =>
         {
-            lock (_notices) _notices.Add((title, message));
-        };
-        _platform.StartStoredAccounts();
+            var runtime = new SyncAccountRuntime(account, _api, new FakeEventSource(), db, host, TimeProvider.System,
+                new CultureInfo("de-DE"), account.DeviceName, WindowsAccountHost.FallbackDevice);
+            return (runtime, _api);
+        }, _log, ct));
+        _platform!.StartStoredAccounts();
         var session = Assert.Single(_platform.Sessions);
         Assert.Equal(Root, session.RootPath);
         await Eventually(() => session.Runtime.Status.State == SyncState.Idle && ((AccountRuntimeView)session.Runtime).Host is not null);
         return session;
+    }
+
+    private WindowsPlatformServices NewPlatform(HostStarter starter)
+    {
+        _platform = new WindowsPlatformServices(_paths, _vault, _log, new RunKeyAutostart("Synclet-Test-unused"), starter,
+            (_, _, _) => throw new NotSupportedException("no browser in tests"),
+            _ => Task.CompletedTask,
+            (_, _) => Backup);
+        _platform.Notice += (title, message) =>
+        {
+            lock (_notices) _notices.Add((title, message));
+        };
+        return _platform;
+    }
+
+    private Account StoredAccount(string slug)
+    {
+        var account = new Account("srv1:" + Guid.NewGuid().ToString("N"), "", new Uri("https://sync.example"), slug, slug,
+            slug, "Test PC", DateTimeOffset.UtcNow);
+        account = account with { Key16 = AccountStore.Key16(account.Key) };
+        new AccountStore(_paths.DataDirectory).Save(account);
+        return account;
     }
 
     private List<(string Title, string Message)> Notices()

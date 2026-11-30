@@ -25,4 +25,12 @@
   <data name="SignOut_KeptNoReason" xml:space="preserve"><value>Der Ordner „{0}“ wurde nicht gelöscht. Die Dateien liegen dort weiterhin als normale Dateien.</value></data>
   <data name="SignOut_NotStarted" xml:space="preserve"><value>Das Konto lief nicht, daher konnte nicht geprüft werden, welche Dateien noch nicht hochgeladen sind.</value></data>
   <data name="Notice_Ok" xml:space="preserve"><value>OK</value></data>
+  <data name="SignOutReason_listing_failed" xml:space="preserve"><value>Es konnte nicht ermittelt werden, welche Dateien noch nicht hochgeladen sind.</value></data>
+  <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>Es gab nicht hochgeladene Dateien und keinen Sicherungsordner.</value></data>
+  <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Nicht alle nicht hochgeladenen Dateien konnten gesichert werden.</value></data>
+  <data name="SignOut_KeptFiles" xml:space="preserve"><value>Nicht hochgeladen: {0} Datei(en).</value></data>
+  <data name="LocalProblem_apply_failed" xml:space="preserve"><value>Eine Änderung vom Server konnte hier nicht übernommen werden (Datei geöffnet oder kein Zugriff) – sie wird beim nächsten Mal erneut versucht.</value></data>
+  <data name="LocalProblem_download_failed" xml:space="preserve"><value>Die Datei konnte nicht für die Offline-Nutzung heruntergeladen werden.</value></data>
+  <data name="Accounts_CorruptTitle" xml:space="preserve"><value>Synclet – Kontenliste beschädigt</value></data>
+  <data name="Accounts_Corrupt" xml:space="preserve"><value>Die Liste der Konten war beschädigt und wurde nach „{0}“ verschoben. Bitte melde deine Konten erneut an.</value></data>
 </root>

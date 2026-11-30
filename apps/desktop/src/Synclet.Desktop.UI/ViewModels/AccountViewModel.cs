@@ -145,7 +145,7 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         {
             reason = e.Message;
         }
-        SignOutPrompt = new SignOutViewModel(DisplayName, unsynced, SignOutViewModel.DefaultBackupFolder(DateTime.Now),
+        SignOutPrompt = new SignOutViewModel(DisplayName, unsynced, SignOutViewModel.DefaultBackupFolder(DateTime.Now, Address),
             ConfirmSignOutAsync, () => SignOutPrompt = null, reason);
     }
 
