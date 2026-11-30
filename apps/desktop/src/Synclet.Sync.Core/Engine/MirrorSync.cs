@@ -207,7 +207,15 @@ public sealed class MirrorSync
         // the next drain applies their journal entries (they come after the cursors stored now).
         long since;
         lock (_commitLock) since = _writeGen;
-        bool Stale(string id) => _written.TryGetValue(id, out var gen) && gen > since;
+        // Skipped ids are fetched again after the commit: the fetched entry may also hold a remote change made after
+        // the local write (coalesced into it), and the stored cursor is past it.
+        var skipped = new HashSet<string>(StringComparer.Ordinal);
+        bool Stale(string id)
+        {
+            if (!_written.TryGetValue(id, out var gen) || gen <= since) return false;
+            skipped.Add(id);
+            return true;
+        }
 
         // Fetch without the gate: listings (platform callbacks with timeouts) must not wait for the network.
         var spaces = _db.GetSpaces().ToDictionary(s => s.Id, StringComparer.Ordinal);
@@ -258,7 +266,70 @@ public sealed class MirrorSync
                 }
             }
         }
+        if (skipped.Count > 0)
+        {
+            var refetchFailure = await RefetchAsync(skipped, ct).ConfigureAwait(false);
+            failure ??= refetchFailure;
+        }
         failure?.Throw();
+    }
+
+    /// <summary>
+    /// Fetches the ids a drain skipped because of local writes (at most <see cref="MaxParallelFetches"/> at a time)
+    /// and applies their current server state like drain upserts; <c>404</c> deletes. The same generation rule
+    /// applies: an id written locally again after the refetch began keeps its local state. <c>503</c> leaves an id
+    /// as it is; another failure is returned (the other ids are still applied), auth failures throw.
+    /// </summary>
+    private async Task<ExceptionDispatchInfo?> RefetchAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    {
+        long since;
+        lock (_commitLock) since = _writeGen;
+        var fetched = new ConcurrentDictionary<string, SyncItem?>(StringComparer.Ordinal);
+        var errors = new ConcurrentQueue<SyncApiException>();
+        await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelFetches, CancellationToken = ct },
+            async (id, token) =>
+            {
+                try
+                {
+                    fetched[id] = await _api.GetItemAsync(id, token).ConfigureAwait(false);
+                }
+                catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
+                {
+                    fetched[id] = null;
+                }
+                catch (SyncApiException e) when (e.IsSpaceUnavailable)
+                {
+                }
+                catch (SyncApiException e) when (!e.IsAuthFailure)
+                {
+                    errors.Enqueue(e);
+                }
+            }).ConfigureAwait(false);
+
+        using (await _gate.WriteAsync(ct).ConfigureAwait(false))
+        {
+            lock (_commitLock)
+            {
+                var changes = new List<ItemChange>();
+                _db.RunInTransaction(() =>
+                {
+                    // Folders first, so a refetched child finds its refetched parent.
+                    foreach (var (id, item) in fetched.OrderBy(f => f.Value is { IsFolder: true } ? 0 : 1))
+                    {
+                        if (_written.TryGetValue(id, out var gen) && gen > since) continue;
+                        if (item is not null) ApplyUpsert(item, changes);
+                        else if (_db.GetItem(id) is { } old)
+                        {
+                            _db.DeleteSubtree(id);
+                            changes.Add(new ItemChange(old, null));
+                        }
+                    }
+                });
+                Enqueue(changes);
+                foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
+            }
+        }
+        return errors.TryPeek(out var first) ? ExceptionDispatchInfo.Capture(first) : null;
     }
 
     private async Task<SpaceRound> FetchRoundAsync(SyncSpace space, string cursor, CancellationToken ct)

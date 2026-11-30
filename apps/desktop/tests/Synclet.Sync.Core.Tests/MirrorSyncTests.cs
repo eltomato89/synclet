@@ -727,6 +727,49 @@ public sealed class MirrorSyncTests : IDisposable
         Assert.Empty(_host.Changes);
     }
 
+    [Fact]
+    public async Task Skipped_id_is_refetched_after_the_drain()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            // Inside the fetch window: a local rename reaches the server and the mirror, then a remote rename follows;
+            // both are coalesced into the page this call returns.
+            var local = await _server.PatchItemAsync(file.Id, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Rename(file.Id, "fern.txt");
+        };
+
+        await DrainAsync();
+
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+        Assert.Equal("fern.txt", _host.Changes.Last(c => c.New?.Id == file.Id).New!.Name);
+        Assert.Contains($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Skipped_id_deleted_meanwhile_is_removed()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            var local = await _server.PatchItemAsync(file.Id, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Delete(file.Id);
+        };
+
+        await DrainAsync();
+
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Contains(_host.Changes, c => c.Old?.Id == file.Id && c.New is null);
+    }
+
     /// <summary>Passes everything through but drops change entries the filter rejects.</summary>
     private sealed class FilteringApi(FakeSyncServer inner, Func<SyncChange, bool> keep) : ISyncApi
     {

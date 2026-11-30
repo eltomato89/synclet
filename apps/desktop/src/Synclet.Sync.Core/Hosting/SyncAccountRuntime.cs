@@ -95,7 +95,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     /// <summary>
     /// Raised after the status changed, one at a time on a dispatcher thread with no lock of the runtime held (a
     /// handler may marshal synchronously to a UI thread). Changes in quick succession are coalesced: the snapshot
-    /// is read when the handler runs, so the last one raised is always the current one.
+    /// is read when the handler runs, so the last one raised is always the current one. A handler must not wait for
+    /// <see cref="DisposeAsync"/> (or <see cref="StopAsync"/> followed by it): disposing waits for the dispatcher,
+    /// which waits for the handler. Status changes after <see cref="DisposeAsync"/> are dropped.
     /// </summary>
     public event Action<SyncStatus>? StatusChanged;
 
