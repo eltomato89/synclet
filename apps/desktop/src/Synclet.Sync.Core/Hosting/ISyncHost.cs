@@ -15,7 +15,9 @@ public sealed record SpaceView(SyncSpace Space, string DisplayName);
 /// move or rename, a delete, a finished upload or its conflict copy). The platform already holds that state on disk:
 /// it updates its placeholder metadata (id, etag, version) only and must not dehydrate, download or overwrite the
 /// local file. Exception: after an upload conflict the server's version of the target is reported with
-/// <see cref="Local"/> false, because the platform must fetch it (<c>UploadResult.ServerVersionOf</c>).
+/// <see cref="Local"/> false, because the platform must fetch it (<c>UploadResult.ServerVersionOf</c>). Before it
+/// reloads that server version, the platform must check that the local file is unchanged (mtime and size against
+/// what it uploaded); otherwise a newer local save would be overwritten.
 /// </param>
 public sealed record ItemChange(ItemRecord? Old, ItemRecord? New, bool Local = false);
 

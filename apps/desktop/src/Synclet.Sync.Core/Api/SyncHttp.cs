@@ -47,7 +47,9 @@ public static class SyncHttp
 /// <c>limit</c>. Each piece of progress restarts the limit, so a slow but moving transfer never times out. The failure
 /// is an <see cref="HttpRequestException"/> (waiting for headers) or <see cref="IOException"/> (body), both with a
 /// <see cref="TimeoutException"/> inside; the API clients report them as transport errors. Cancellation through the
-/// caller's token stays an <see cref="OperationCanceledException"/>.
+/// caller's token stays an <see cref="OperationCanceledException"/>. The limit also runs between the consumer's
+/// reads of a response body: a consumer that pauses longer than <c>limit</c> (e.g. waits on a slow destination)
+/// makes its next read fail, even though the server would have delivered.
 /// </summary>
 public sealed class InactivityTimeoutHandler : DelegatingHandler
 {

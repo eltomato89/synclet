@@ -298,6 +298,23 @@ public sealed class PinManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task Local_move_of_a_file_into_a_pin_needs_content()
+    {
+        var a = _server.AddFolder("root", "A");
+        var f = _server.AddFile("root", "f.txt", "x"); // not pinned: may be dehydrated locally
+        await StartAsync();
+        await _pins.PinAsync(a.Id, Ct);
+        _host.Clear();
+        var moved = await _server.PatchItemAsync(f.Id, null, a.Id, null, Ct);
+
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, moved, null)], Ct);
+
+        var change = Assert.Single(_host.Changes);
+        Assert.True(change.Local);
+        Assert.Equal([f.Id], _pins.FilesNeedingContent(_host.Changes));
+    }
+
+    [Fact]
     public async Task Expand_skips_a_folder_that_left_the_mirror_meanwhile()
     {
         var a = _server.AddFolder("root", "A");

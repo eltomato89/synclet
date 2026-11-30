@@ -94,9 +94,10 @@ public sealed class PinManager
     /// <summary>
     /// Ids of the files in <paramref name="changes"/> whose content the platform must fetch: new files, files with a
     /// new <c>version</c> and files moved into a pin from outside, each below a pin. Renames and moves within a pin
-    /// need nothing. Local changes (<see cref="ItemChange.Local"/>: this client's own writes, e.g. an uploaded file)
-    /// need nothing either: the platform holds that content already. Files of newly listed folders are not part of
-    /// the changes, see <see cref="ExpandPinsAsync"/>.
+    /// need nothing. New content from a local change (<see cref="ItemChange.Local"/>: this client's own write, e.g. an
+    /// uploaded file) needs nothing either: the platform holds it already; a local move of a file into a pin from
+    /// outside does (the file may be dehydrated). Files of newly listed folders are not part of the changes, see
+    /// <see cref="ExpandPinsAsync"/>.
     /// </summary>
     public IReadOnlyList<string> FilesNeedingContent(IReadOnlyList<ItemChange> changes)
     {
@@ -104,8 +105,11 @@ public sealed class PinManager
         var pins = LoadPins();
         foreach (var c in changes)
         {
-            if (c.Local || c.New is not { IsFolder: false } file || !IsPinned(file.Id, pins)) continue;
-            if (c.Old is null || ContentChanged(c.Old, file) || !WasPinned(c.Old, pins)) result.Add(file.Id);
+            if (c.New is not { IsFolder: false } file || !IsPinned(file.Id, pins)) continue;
+            var newContent = c.Old is null || ContentChanged(c.Old, file);
+            // A local write's new content is on disk already; a local move into the pin may still be dehydrated.
+            if (c.Local && newContent) continue;
+            if (newContent || !WasPinned(c.Old!, pins)) result.Add(file.Id);
         }
         return result;
     }

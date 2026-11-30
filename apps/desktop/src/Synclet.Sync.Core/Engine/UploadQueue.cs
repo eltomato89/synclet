@@ -22,7 +22,9 @@ public sealed record UploadRequest(string Key, string? ItemId, string? ParentId,
 /// <see cref="ServerVersionOf"/> is the target's id: the platform reloads the server version into the local file.
 /// <see cref="ServerVersionOf"/> stays null after a conflict when the local file was saved again meanwhile (a newer
 /// request of the same key is queued): the platform must not reload then, or it would overwrite that newer save;
-/// the newer request runs against the old base and produces its own conflict copy.
+/// the newer request runs against the old base and produces its own conflict copy. Before reloading, the platform
+/// must still check that the local file is unchanged (mtime and size against what was uploaded): a save after this
+/// result was built is not covered by that check.
 /// </summary>
 public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem? ConflictCopy, string? ServerVersionOf);
 

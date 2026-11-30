@@ -62,7 +62,10 @@ event stream, mirror, pins and upload queue together.
 - **Own writes.** Changes the client applies from its own requests (`MirrorSync.ApplyAsync`: created folders, moves,
   deletes, finished uploads, conflict copies) reach `ISyncHost` with `ItemChange.Local = true`. The platform updates only
   metadata for them and never dehydrates or overwrites the local file; pins request no content for them. The server
-  version after an upload conflict is the exception (`Local = false`): the platform fetches it.
+  version after an upload conflict is the exception (`Local = false`): the platform fetches it, but before reloading it
+  (`ServerVersionOf` or that non-local change) checks that the local file is unchanged (mtime and size against what it
+  uploaded), so a save made meanwhile is not overwritten. A local move of a file into a pinned folder still requests
+  its content (it may be dehydrated).
 - **Structure changes with If-Match.** `MoveAsync` and `DeleteAsync` send the stored etag as `If-Match`. On `412` the
   server's current item is applied to the mirror (a remote change, so the platform restores the placeholder) and the
   error is rethrown.
