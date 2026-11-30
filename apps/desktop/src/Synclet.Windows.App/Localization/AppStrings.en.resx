@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <data name="LocalProblem_account_level" xml:space="preserve"><value>Files and folders cannot be created at the top level – only inside the space folders.</value></data>
+  <data name="LocalProblem_space_folder" xml:space="preserve"><value>Space folders cannot be renamed, moved or deleted.</value></data>
+  <data name="LocalProblem_read_only" xml:space="preserve"><value>The space is read-only – the change stays on this device only.</value></data>
+  <data name="LocalProblem_name_conflict" xml:space="preserve"><value>An item with this name already exists at the destination – the change was undone.</value></data>
+  <data name="LocalProblem_move_failed" xml:space="preserve"><value>The server refused the rename or move – it was undone.</value></data>
+  <data name="LocalProblem_delete_failed" xml:space="preserve"><value>The server refused the delete – the item was restored.</value></data>
+  <data name="LocalProblem_uploaded_before_move" xml:space="preserve"><value>The file had already been uploaded at its old place; the moved file stays on this device only.</value></data>
+  <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Files with this name are not synced – the file stays on this device only.</value></data>
+  <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: The item was renamed or moved on the server. The name and place on this device win and are sent to the server.</value></data>
+  <data name="LocalProblem_create_failed" xml:space="preserve"><value>The server refused to create the folder – it stays on this device only.</value></data>
+  <data name="LocalProblem_Other" xml:space="preserve"><value>The change was not synced ({0}).</value></data>
+  <data name="Start_Failed" xml:space="preserve"><value>The account could not be started: {0}</value></data>
+  <data name="Start_NotReady" xml:space="preserve"><value>The account is still starting.</value></data>
+  <data name="Revoked_Title" xml:space="preserve"><value>Synclet – device signed out</value></data>
+  <data name="Revoked_Message" xml:space="preserve"><value>This device was signed out of {0} on the server. The Synclet folder was removed.</value></data>
+  <data name="Revoked_Rescued" xml:space="preserve"><value>Files that were not uploaded yet were saved to “{0}”.</value></data>
+  <data name="SignOut_Title" xml:space="preserve"><value>Synclet – sign out</value></data>
+  <data name="SignOut_Kept" xml:space="preserve"><value>The folder “{0}” was not deleted: {1} The files stay there as normal files.</value></data>
+  <data name="SignOut_KeptNoReason" xml:space="preserve"><value>The folder “{0}” was not deleted. The files stay there as normal files.</value></data>
+  <data name="SignOut_NotStarted" xml:space="preserve"><value>The account was not running, so it could not be checked which files were not uploaded yet.</value></data>
+  <data name="Notice_Ok" xml:space="preserve"><value>OK</value></data>
+  <data name="SignOutReason_listing_failed" xml:space="preserve"><value>It could not be determined which files were not uploaded yet.</value></data>
+  <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>There were files that were not uploaded and no backup folder.</value></data>
+  <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Not all files that were not uploaded could be saved.</value></data>
+  <data name="SignOut_KeptFiles" xml:space="preserve"><value>Not uploaded: {0} file(s).</value></data>
+  <data name="LocalProblem_apply_failed" xml:space="preserve"><value>A change from the server could not be applied here (file open or access denied) – it is tried again next time.</value></data>
+  <data name="LocalProblem_download_failed" xml:space="preserve"><value>The file could not be downloaded for offline use.</value></data>
+  <data name="Accounts_CorruptTitle" xml:space="preserve"><value>Synclet – account list damaged</value></data>
+  <data name="Accounts_Corrupt" xml:space="preserve"><value>The account list was damaged and was moved to “{0}”. Please sign in to your accounts again.</value></data>
+</root>

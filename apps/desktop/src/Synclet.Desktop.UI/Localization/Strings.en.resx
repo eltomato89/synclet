@@ -54,7 +54,7 @@
   <data name="SignOut_AcceptRisk" xml:space="preserve"><value>Sign out anyway – changes that have not been uploaded may be lost.</value></data>
   <data name="A11y_Working" xml:space="preserve"><value>Working</value></data>
   <data name="SignOut_Confirm" xml:space="preserve"><value>Sign Out</value></data>
-  <data name="SignOut_BackupFolderName" xml:space="preserve"><value>Synclet – files not uploaded {0}</value></data>
+  <data name="SignOut_BackupFolderName" xml:space="preserve"><value>Synclet – Saved {0}</value></data>
   <data name="Offline_Explanation" xml:space="preserve"><value>Selected folders stay downloaded on this device, including new files. Everything else is downloaded when you open it.</value></data>
   <data name="Offline_Loading" xml:space="preserve"><value>Loading…</value></data>
   <data name="Offline_LoadFailed" xml:space="preserve"><value>The folders could not be loaded: {0}</value></data>

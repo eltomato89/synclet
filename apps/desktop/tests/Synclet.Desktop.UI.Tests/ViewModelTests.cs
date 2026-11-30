@@ -13,6 +13,44 @@ public class ViewModelTests
     private static readonly Uri Origin = new("https://files.example.com/");
 
     [Fact]
+    public void Backup_folder_is_never_shared_by_two_rescues()
+    {
+        var profile = Path.Combine(Path.GetTempPath(), "synclet-backup-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(profile);
+        var saved = Strings.Culture;
+        try
+        {
+            Strings.Culture = new System.Globalization.CultureInfo("de-DE");
+            var now = new DateTime(2026, 11, 30, 14, 5, 59);
+            var reserved = new HashSet<string>();
+            string Pick(string account)
+            {
+                var folder = SignOutViewModel.DefaultBackupFolder(now, account, reserved.Contains, profile);
+                reserved.Add(folder);
+                return folder;
+            }
+
+            var first = Pick("anna@files.example.com");
+            var second = Pick("bob@files.example.com:8443");
+            var third = Pick("bob@files.example.com:8443");
+
+            Assert.Equal(Path.Combine(profile, "Synclet – Gesichert 2026-11-30 14-05"), first);
+            Assert.Equal(first + " – bob@files.example.com-8443", second);
+            Assert.Equal(second + " (2)", third);
+
+            // An existing folder counts as taken even without a reservation.
+            Directory.CreateDirectory(first);
+            Assert.Equal(first + " – anna@files.example.com",
+                SignOutViewModel.DefaultBackupFolder(now, "anna@files.example.com", profile: profile));
+        }
+        finally
+        {
+            Strings.Culture = saved;
+            Directory.Delete(profile, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Add_account_normalizes_url_and_shows_errors()
     {
         var platform = new FakePlatform();

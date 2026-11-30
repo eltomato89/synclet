@@ -80,12 +80,36 @@ public sealed partial class SignOutViewModel : ObservableObject
     [RelayCommand]
     private void Cancel() => _cancel();
 
-    /// <summary>"Dokumente/Synclet – nicht hochgeladene Dateien 2026-11-30 14-05".</summary>
-    public static string DefaultBackupFolder(DateTime now)
+    /// <summary>
+    /// A rescue folder that no other rescue uses: <c>%USERPROFILE%\Synclet – Gesichert 2026-11-30 14-05</c>; when that
+    /// is taken (it exists, or <paramref name="taken"/> says so, e.g. another account is rescued in the same minute),
+    /// <c>… – anna@files.example.com</c>, then <c>… – anna@files.example.com (2)</c>, <c>(3)</c>, ….
+    /// </summary>
+    /// <param name="account">The account (<c>slug@host</c>); characters not allowed in a folder name become <c>-</c>.</param>
+    /// <param name="taken">Extra check for names reserved but not created yet; existing files and folders always count.</param>
+    /// <param name="profile">The parent folder (tests); default <c>%USERPROFILE%</c>.</param>
+    public static string DefaultBackupFolder(DateTime now, string? account = null, Func<string, bool>? taken = null,
+        string? profile = null)
     {
-        var documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
-        if (string.IsNullOrEmpty(documents)) documents = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(documents, Strings.Format("SignOut_BackupFolderName", now.ToString("yyyy-MM-dd HH-mm",
-            System.Globalization.CultureInfo.InvariantCulture)));
+        profile ??= Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        if (string.IsNullOrEmpty(profile)) profile = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+        bool Taken(string path) => Directory.Exists(path) || File.Exists(path) || (taken?.Invoke(path) ?? false);
+
+        var stamp = now.ToString("yyyy-MM-dd HH-mm", System.Globalization.CultureInfo.InvariantCulture);
+        var first = Path.Combine(profile, Strings.Format("SignOut_BackupFolderName", stamp));
+        if (!Taken(first)) return first;
+        var named = account is { Length: > 0 } ? first + " – " + SafeName(account) : first;
+        if (named != first && !Taken(named)) return named;
+        for (var i = 2; ; i++)
+        {
+            var numbered = $"{named} ({i})";
+            if (!Taken(numbered)) return numbered;
+        }
+    }
+
+    private static string SafeName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars().Concat([':', '\\', '/', '*', '?', '"', '<', '>', '|']).ToHashSet();
+        return new string(name.Select(c => invalid.Contains(c) || char.IsControl(c) ? '-' : c).ToArray()).Trim(' ', '.');
     }
 }

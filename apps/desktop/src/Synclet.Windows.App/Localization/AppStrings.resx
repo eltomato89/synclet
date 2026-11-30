@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <data name="LocalProblem_account_level" xml:space="preserve"><value>Auf der obersten Ebene können keine Dateien oder Ordner angelegt werden – nur in den Bereichsordnern.</value></data>
+  <data name="LocalProblem_space_folder" xml:space="preserve"><value>Bereichsordner können nicht umbenannt, verschoben oder gelöscht werden.</value></data>
+  <data name="LocalProblem_read_only" xml:space="preserve"><value>Der Bereich ist schreibgeschützt – die Änderung bleibt nur auf diesem Gerät.</value></data>
+  <data name="LocalProblem_name_conflict" xml:space="preserve"><value>Am Zielort gibt es bereits ein Element mit diesem Namen – die Änderung wurde zurückgenommen.</value></data>
+  <data name="LocalProblem_move_failed" xml:space="preserve"><value>Der Server hat das Umbenennen oder Verschieben abgelehnt – es wurde zurückgenommen.</value></data>
+  <data name="LocalProblem_delete_failed" xml:space="preserve"><value>Der Server hat das Löschen abgelehnt – das Element wurde wiederhergestellt.</value></data>
+  <data name="LocalProblem_uploaded_before_move" xml:space="preserve"><value>Die Datei war am alten Ort schon hochgeladen; die verschobene Datei bleibt nur auf diesem Gerät.</value></data>
+  <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Dateien mit diesem Namen werden nicht synchronisiert – die Datei bleibt nur auf diesem Gerät.</value></data>
+  <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: Das Element wurde auf dem Server umbenannt oder verschoben. Der Name und Ort auf diesem Gerät gelten und werden übertragen.</value></data>
+  <data name="LocalProblem_create_failed" xml:space="preserve"><value>Der Server hat das Anlegen des Ordners abgelehnt – er bleibt nur auf diesem Gerät.</value></data>
+  <data name="LocalProblem_Other" xml:space="preserve"><value>Die Änderung wurde nicht synchronisiert ({0}).</value></data>
+  <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden: {0}</value></data>
+  <data name="Start_NotReady" xml:space="preserve"><value>Das Konto wird noch gestartet.</value></data>
+  <data name="Revoked_Title" xml:space="preserve"><value>Synclet – Gerät abgemeldet</value></data>
+  <data name="Revoked_Message" xml:space="preserve"><value>Dieses Gerät wurde für {0} auf dem Server abgemeldet. Der Synclet-Ordner wurde entfernt.</value></data>
+  <data name="Revoked_Rescued" xml:space="preserve"><value>Nicht hochgeladene Dateien wurden nach „{0}“ gesichert.</value></data>
+  <data name="SignOut_Title" xml:space="preserve"><value>Synclet – Abmeldung</value></data>
+  <data name="SignOut_Kept" xml:space="preserve"><value>Der Ordner „{0}“ wurde nicht gelöscht: {1} Die Dateien liegen dort weiterhin als normale Dateien.</value></data>
+  <data name="SignOut_KeptNoReason" xml:space="preserve"><value>Der Ordner „{0}“ wurde nicht gelöscht. Die Dateien liegen dort weiterhin als normale Dateien.</value></data>
+  <data name="SignOut_NotStarted" xml:space="preserve"><value>Das Konto lief nicht, daher konnte nicht geprüft werden, welche Dateien noch nicht hochgeladen sind.</value></data>
+  <data name="Notice_Ok" xml:space="preserve"><value>OK</value></data>
+  <data name="SignOutReason_listing_failed" xml:space="preserve"><value>Es konnte nicht ermittelt werden, welche Dateien noch nicht hochgeladen sind.</value></data>
+  <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>Es gab nicht hochgeladene Dateien und keinen Sicherungsordner.</value></data>
+  <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Nicht alle nicht hochgeladenen Dateien konnten gesichert werden.</value></data>
+  <data name="SignOut_KeptFiles" xml:space="preserve"><value>Nicht hochgeladen: {0} Datei(en).</value></data>
+  <data name="LocalProblem_apply_failed" xml:space="preserve"><value>Eine Änderung vom Server konnte hier nicht übernommen werden (Datei geöffnet oder kein Zugriff) – sie wird beim nächsten Mal erneut versucht.</value></data>
+  <data name="LocalProblem_download_failed" xml:space="preserve"><value>Die Datei konnte nicht für die Offline-Nutzung heruntergeladen werden.</value></data>
+  <data name="Accounts_CorruptTitle" xml:space="preserve"><value>Synclet – Kontenliste beschädigt</value></data>
+  <data name="Accounts_Corrupt" xml:space="preserve"><value>Die Liste der Konten war beschädigt und wurde nach „{0}“ verschoben. Bitte melde deine Konten erneut an.</value></data>
+</root>
