@@ -1,0 +1,53 @@
+namespace Synclet.Sync.Placeholders;
+
+/// <summary>What the file system watcher saw.</summary>
+public enum LocalChangeKind
+{
+    Created,
+    Changed,
+    Deleted,
+    /// <summary><see cref="LocalChange.Path"/> is the new path, <see cref="LocalChange.OldPath"/> the old one.</summary>
+    Renamed,
+    /// <summary>The pin state attribute of a file or folder changed (Explorer "Always keep on this device").</summary>
+    PinChanged,
+}
+
+/// <summary>One local file system event below the sync root. Paths are <see cref="RelPath"/> paths.</summary>
+public sealed record LocalChange(LocalChangeKind Kind, string Path, string? OldPath = null);
+
+/// <summary>
+/// A local change that is not (or not yet) synced and that the user should see (the runtime's <c>SyncProblem</c>).
+/// <see cref="Code"/> is one of <see cref="LocalProblemCodes"/>; the UI turns it into a text.
+/// </summary>
+public sealed record LocalProblem(string Path, string Code);
+
+/// <summary>Stable codes of <see cref="LocalProblem"/> and <see cref="LocalActionDecision.Reason"/>.</summary>
+public static class LocalProblemCodes
+{
+    /// <summary>Files and folders cannot be created at the account level (next to the space folders).</summary>
+    public const string AccountLevel = "account_level";
+    /// <summary>A space folder cannot be renamed, moved or deleted.</summary>
+    public const string SpaceFolder = "space_folder";
+    /// <summary>The space is read-only: the change stays local.</summary>
+    public const string ReadOnly = "read_only";
+    /// <summary>The target name is taken on the server; the local rename/move was undone.</summary>
+    public const string NameConflict = "name_conflict";
+    /// <summary>The server refused a rename/move; it was undone locally.</summary>
+    public const string MoveFailed = "move_failed";
+    /// <summary>The server refused a delete; the item was restored.</summary>
+    public const string DeleteFailed = "delete_failed";
+    /// <summary>
+    /// The file was uploaded at its old place before it was moved where it cannot sync (e.g. a read-only space): the
+    /// server copy stays at the old place, the moved file stays local.
+    /// </summary>
+    public const string UploadedBeforeMove = "uploaded_before_move";
+    /// <summary>A tracked file was renamed to a name the server never accepts (e.g. <c>Thumbs.db</c>); it stays local.</summary>
+    public const string IgnoredName = "ignored_name";
+    /// <summary>
+    /// Info: the item was renamed or moved on the server while its local rename/move (made during its upload) was not
+    /// sent yet; the local name and place win and are sent to the server.
+    /// </summary>
+    public const string LocalMoveWins = "local_move_wins";
+    /// <summary>The server refused to create a folder; it stays local.</summary>
+    public const string CreateFailed = "create_failed";
+}

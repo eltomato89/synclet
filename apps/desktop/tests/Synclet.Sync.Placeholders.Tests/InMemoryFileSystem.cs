@@ -62,6 +62,21 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     /// <summary>Renames on disk only (e.g. a case change not yet seen by the engine); times stay.</summary>
     public void UserRename(string from, string to) => Move(from, to);
 
+    /// <summary>Renames onto an existing file, replacing it (an atomic save: <c>rename(tmp, original)</c>).</summary>
+    public void UserReplace(string from, string to)
+    {
+        if (Find(to) is { IsFolder: false } existing) _nodes.Remove(existing.Path);
+        Move(from, to);
+    }
+
+    /// <summary>Deletes a file or a folder with everything below it.</summary>
+    public void UserDelete(string path)
+    {
+        var n = Find(path) ?? throw new FileNotFoundException(path);
+        foreach (var key in _nodes.Keys.Where(k => k.Length > 0 && RelPath.IsSameOrDescendant(k, n.Path, StringComparison.OrdinalIgnoreCase)).ToList())
+            _nodes.Remove(key);
+    }
+
     /// <summary>Opens the file (hydrates a placeholder) and returns its text.</summary>
     public string ReadText(string path)
     {

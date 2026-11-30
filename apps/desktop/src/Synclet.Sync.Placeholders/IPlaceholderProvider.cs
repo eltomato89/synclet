@@ -26,7 +26,10 @@ public interface IPlaceholderProvider
     /// <summary>Creates a dehydrated, in-sync placeholder named <c>info.Name</c> in <paramref name="parentPath"/>.</summary>
     void Create(string parentPath, PlaceholderInfo info);
 
-    /// <summary>Updates size, times and read-only state, marks it in sync; <paramref name="dehydrate"/> also drops the local content.</summary>
+    /// <summary>
+    /// Updates size, times and read-only state, marks it in sync; <paramref name="dehydrate"/> also drops the local
+    /// content. It sets the file's times from <paramref name="info"/>: callers re-read the stamps afterwards.
+    /// </summary>
     void Update(string path, PlaceholderInfo info, bool dehydrate);
 
     /// <summary>Moves or renames a file or folder (content and placeholder state stay); the target does not exist.</summary>
@@ -38,7 +41,12 @@ public interface IPlaceholderProvider
     /// <summary>Turns a placeholder back into a regular file or folder (content stays, no longer synced).</summary>
     void Revert(string path);
 
-    /// <summary>Turns a regular file or folder into an in-sync placeholder with the given identity (after an upload).</summary>
+    /// <summary>
+    /// Turns a regular file or folder into an in-sync placeholder with the given identity (after an upload; content
+    /// stays). On a path that already is a placeholder it sets that identity and marks it in sync (a file replaced
+    /// by a save pattern is a regular file, an edited one still a placeholder: the caller cannot tell). It must not
+    /// change the file's times or size: callers keep the stamps they recorded before.
+    /// </summary>
     void ConvertToPlaceholder(string path, PlaceholderInfo info);
 
     /// <summary>Sets or clears the read-only state of a file or folder.</summary>
