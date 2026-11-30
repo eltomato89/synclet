@@ -1,0 +1,49 @@
+namespace Synclet.Sync.Placeholders;
+
+/// <summary>
+/// Metadata of a placeholder. <see cref="Id"/> is the server id (the placeholder identity), <see cref="Name"/> the
+/// local (Windows) name.
+/// </summary>
+public sealed record PlaceholderInfo(
+    string Id,
+    string Name,
+    bool IsFolder,
+    long Size,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset ModifiedAt,
+    bool ReadOnly);
+
+/// <summary>
+/// Placeholder operations (files on demand). Windows: Cloud Files API; tests: an in-memory simulation. Paths are
+/// <see cref="RelPath"/> paths. The engine's own operations must not be reported back as local changes.
+/// </summary>
+/// <remarks>
+/// Contract: every call is made while the engine holds its lock. A FETCH_PLACEHOLDERS caused by an engine operation
+/// must not call into the engine synchronously (it would wait for that lock); it may queue the work for later.
+/// </remarks>
+public interface IPlaceholderProvider
+{
+    /// <summary>Creates a dehydrated, in-sync placeholder named <c>info.Name</c> in <paramref name="parentPath"/>.</summary>
+    void Create(string parentPath, PlaceholderInfo info);
+
+    /// <summary>Updates size, times and read-only state, marks it in sync; <paramref name="dehydrate"/> also drops the local content.</summary>
+    void Update(string path, PlaceholderInfo info, bool dehydrate);
+
+    /// <summary>Moves or renames a file or folder (content and placeholder state stay); the target does not exist.</summary>
+    void Move(string fromPath, string toPath);
+
+    /// <summary>Deletes a file or an empty folder.</summary>
+    void Delete(string path);
+
+    /// <summary>Turns a placeholder back into a regular file or folder (content stays, no longer synced).</summary>
+    void Revert(string path);
+
+    /// <summary>Turns a regular file or folder into an in-sync placeholder with the given identity (after an upload).</summary>
+    void ConvertToPlaceholder(string path, PlaceholderInfo info);
+
+    /// <summary>Sets or clears the read-only state of a file or folder.</summary>
+    void SetReadOnly(string path, bool readOnly);
+
+    /// <summary>Sets only the in-sync state (Explorer status icon).</summary>
+    void SetInSync(string path, bool inSync);
+}
