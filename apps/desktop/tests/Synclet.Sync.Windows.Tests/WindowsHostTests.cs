@@ -378,15 +378,17 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
         try
         {
-            Assert.Equal(1, result.OnlineOnlyFiles); // only stub.txt
-        Assert.False(File.Exists(Local(Personal, "stub.txt")));
-        Assert.True(Directory.Exists(junction)); // the junction itself stays
-        Assert.Equal("not ours", await File.ReadAllTextAsync(Path.Combine(outside, "theirs.txt"), Ct));
-        Assert.True(Directory.Exists(Path.Combine(outside, "empty")));
+            Assert.Equal(new SyncRootCleanupResult(1, 0, 0, 0), result); // only stub.txt; nothing found behind the junction
+            Assert.False(File.Exists(Local(Personal, "stub.txt")));
+            Assert.True(_log.Contains($"Not entering {junction}"));
+            Assert.True(Directory.Exists(junction)); // the junction itself stays
+            Assert.Equal("not ours", await File.ReadAllTextAsync(Path.Combine(outside, "theirs.txt"), Ct));
+            Assert.True(Directory.Exists(Path.Combine(outside, "empty")));
         }
         finally
         {
-            if (Directory.Exists(junction)) Directory.Delete(junction); // only the link; the sync root cleanup in teardown needs it gone
+            // Only the link; the teardown of the sync root must not meet it.
+            if (Directory.Exists(junction)) Directory.Delete(junction);
         }
     }
 

@@ -11,6 +11,7 @@ internal static class NativeMethods
     private const uint FileReadAttributes = 0x0080;
     private const uint FileWriteAttributes = 0x0100;
     private const uint WriteDac = 0x00040000;
+    private const uint FileShareWrite = 0x2;
     private const uint FileShareAll = 0x1 | 0x2 | 0x4; // READ | WRITE | DELETE
     private const uint OpenExisting = 3;
     private const uint FileFlagBackupSemantics = 0x02000000;
@@ -71,9 +72,10 @@ internal static class NativeMethods
     /// Opens the item itself, never what a junction or symbolic link points to (FILE_FLAG_OPEN_REPARSE_POINT), without
     /// hydrating it; with <paramref name="forDelete"/> also with DELETE access. For the cleanup before unregistering.
     /// </summary>
-    public static SafeFileHandle OpenNoFollow(string fullPath, bool forDelete = false)
+    public static SafeFileHandle OpenNoFollow(string fullPath, bool forDelete = false, bool shareWrite = true)
     {
-        var handle = CreateFile(@"\\?\" + fullPath, FileReadAttributes | (forDelete ? Delete : 0), FileShareAll,
+        var handle = CreateFile(@"\\?\" + fullPath, FileReadAttributes | (forDelete ? Delete : 0),
+            shareWrite ? FileShareAll : FileShareAll & ~FileShareWrite,
             IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid)
         {
@@ -102,13 +104,18 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetFileInformationByHandle(SafeFileHandle handle, out ByHandleFileInformation info);
 
-    /// <summary>The NTFS file ID of an open item (what a placeholder reports as its sync root's ID).</summary>
-    public static long GetFileId(SafeFileHandle handle)
+    /// <summary>
+    /// The attributes and NTFS file ID (what a placeholder reports as its sync root's ID) of an open item, read from the
+    /// handle itself.
+    /// </summary>
+    public static (FileAttributes Attributes, long FileId) GetFileInfo(SafeFileHandle handle)
     {
         if (!GetFileInformationByHandle(handle, out var info))
             throw new IOException("GetFileInformationByHandle failed.", HResultFromWin32(Marshal.GetLastWin32Error()));
-        return ((long)info.FileIndexHigh << 32) | info.FileIndexLow;
+        return ((FileAttributes)info.FileAttributes, ((long)info.FileIndexHigh << 32) | info.FileIndexLow);
     }
+
+    public static long GetFileId(SafeFileHandle handle) => GetFileInfo(handle).FileId;
 
     private const int FileDispositionInfoEx = 21;
     private const uint DispositionDelete = 0x1;

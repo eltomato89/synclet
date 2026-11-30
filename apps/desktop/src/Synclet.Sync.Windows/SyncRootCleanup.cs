@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using static Vanara.PInvoke.CldApi;
 
 namespace Synclet.Sync.Windows;
@@ -92,17 +93,13 @@ public static class SyncRootCleanup
                     if (!gone) allGone = false;
                     continue;
                 }
-                if (!IsOnlineOnly(entry, rootId))
+                // One handle decides and deletes: a file written or hydrated meanwhile cannot slip in between.
+                if (!RemoveIfOnlineOnly(entry, rootId, dryRun))
                 {
                     log?.Info($"Keeping {entry}: {Describe(entry, rootId)}");
                     local++;
                     allGone = false;
                     continue;
-                }
-                if (!dryRun)
-                {
-                    if (!IsOnlineOnly(entry, rootId)) throw new IOException("the file changed meanwhile");
-                    Delete(entry);
                 }
                 online++;
             }
@@ -123,7 +120,7 @@ public static class SyncRootCleanup
             {
                 if (!dryRun)
                 {
-                    Delete(dir); // fails while it is not empty
+                    DeleteFolder(dir, rootId); // fails while it is not empty
                 }
                 folders++;
             }
@@ -168,11 +165,21 @@ public static class SyncRootCleanup
     private static bool IsPlaceholderOfRoot(string path, long rootId) =>
         ReadInfo(path) is { } info && info.SyncRootId == rootId;
 
-    /// <summary>Placeholder of this root with no data on disk and nothing modified, in sync: its content exists only on the server.</summary>
-    private static bool IsOnlineOnly(string file, long rootId)
+    /// <summary>
+    /// Opens the file once (no follow, DELETE access, nobody else may write while it is open), checks on that handle that it
+    /// is a placeholder of this root with no data on disk, nothing modified and in sync (its content exists only on the
+    /// server), and only then deletes it through the same handle. False when anything does not match: the file stays. A dry
+    /// run does everything but the delete.
+    /// </summary>
+    private static bool RemoveIfOnlineOnly(string file, long rootId, bool dryRun)
     {
-        if ((File.GetAttributes(file) & NativeMethods.RecallOnDataAccess) == 0) return false;
-        return ReadInfo(file) is { } info && info.SyncRootId == rootId && info.OnDisk == 0 && info.Modified == 0 && info.InSync;
+        using var handle = NativeMethods.OpenNoFollow(file, forDelete: true, shareWrite: false);
+        var (attrs, _) = NativeMethods.GetFileInfo(handle);
+        if ((attrs & NativeMethods.RecallOnDataAccess) == 0 || (attrs & FileAttributes.Directory) != 0) return false;
+        if (ReadInfo(handle) is not { } info || info.SyncRootId != rootId || info.OnDisk != 0 || info.Modified != 0 || !info.InSync)
+            return false;
+        if (!dryRun) NativeMethods.DeleteIgnoringReadOnly(handle, file);
+        return true;
     }
 
     private static string Describe(string path, long rootId)
@@ -190,10 +197,11 @@ public static class SyncRootCleanup
         }
     }
 
-    private static void Delete(string path)
+    private static void DeleteFolder(string dir, long rootId)
     {
-        using var handle = NativeMethods.OpenNoFollow(path, forDelete: true);
-        NativeMethods.DeleteIgnoringReadOnly(handle, path);
+        using var handle = NativeMethods.OpenNoFollow(dir, forDelete: true, shareWrite: false);
+        if (ReadInfo(handle) is not { } info || info.SyncRootId != rootId) throw new IOException($"{dir} is not a placeholder of this sync root.");
+        NativeMethods.DeleteIgnoringReadOnly(handle, dir);
     }
 
     private readonly record struct Info(long OnDisk, long Modified, bool InSync, long SyncRootId);
@@ -203,6 +211,11 @@ public static class SyncRootCleanup
     private static Info? ReadInfo(string path)
     {
         using var handle = NativeMethods.OpenNoFollow(path);
+        return ReadInfo(handle);
+    }
+
+    private static Info? ReadInfo(SafeFileHandle handle)
+    {
         const int size = 4096;
         var buffer = Marshal.AllocHGlobal(size);
         try
