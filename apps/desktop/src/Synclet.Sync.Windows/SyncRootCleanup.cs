@@ -21,6 +21,16 @@ public sealed record SyncRootCleanupResult(int OnlineOnlyFiles, int LocalFiles, 
 /// nothing on disk, nothing modified, in sync" is kept; whatever fails is kept and logged. The sync root folder itself stays.
 /// Run it while the root is still registered and the app is not running.
 /// </summary>
+/// <remarks>
+/// <para>Never leaves the sync root: a directory with the reparse point attribute (junction, symbolic link, another
+/// provider's placeholder) is entered only when it is a Cloud Files placeholder of THIS sync root (its SyncRootFileId is the
+/// root's file ID). Every item is opened with FILE_FLAG_OPEN_REPARSE_POINT, so nothing is followed; symbolic links to
+/// files are not placeholders and stay.</para>
+/// <para>A stub that is pinned ("Always keep on this device") but not downloaded (the pin is only an attribute) is
+/// removed like any other stub: nothing local is lost, the content is on the server.</para>
+/// <para>Deleting uses FileDispositionInfoEx with IGNORE_READONLY_ATTRIBUTE: read-only stubs (read-only spaces) are removed
+/// without changing their attributes, which would clear their in-sync state.</para>
+/// </remarks>
 public static class SyncRootCleanup
 {
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000; // an unpopulated folder
@@ -29,12 +39,14 @@ public static class SyncRootCleanup
     public static SyncRootCleanupResult Run(string rootPath, bool dryRun, ISyncLog? log = null)
     {
         if (!Directory.Exists(rootPath)) return new(0, 0, 0, 0);
-        Walk(rootPath, isRoot: true, dryRun, log, out var result);
+        long rootId;
+        using (var handle = NativeMethods.OpenNoFollow(rootPath)) rootId = NativeMethods.GetFileId(handle);
+        Walk(rootPath, rootId, isRoot: true, dryRun, log, out var result);
         return result;
     }
 
     /// <summary>Handles one folder; true when it is (or, in a dry run, would be) gone.</summary>
-    private static bool Walk(string dir, bool isRoot, bool dryRun, ISyncLog? log, out SyncRootCleanupResult result)
+    private static bool Walk(string dir, long rootId, bool isRoot, bool dryRun, ISyncLog? log, out SyncRootCleanupResult result)
     {
         var online = 0;
         var local = 0;
@@ -42,7 +54,7 @@ public static class SyncRootCleanup
         var failed = 0;
         var allGone = true;
         // Judged before its children are removed: that must not count as a local change of the folder.
-        var inSyncPlaceholder = !isRoot && SafeInSyncPlaceholder(dir, log);
+        var inSyncPlaceholder = !isRoot && SafeInSyncPlaceholder(dir, rootId, log);
         var unpopulated = !isRoot && SafeAttributes(dir, log) is { } a && (a & RecallOnOpen) != 0;
 
         IReadOnlyList<string> entries;
@@ -66,7 +78,13 @@ public static class SyncRootCleanup
                 var attrs = File.GetAttributes(entry);
                 if ((attrs & FileAttributes.Directory) != 0)
                 {
-                    var gone = Walk(entry, isRoot: false, dryRun, log, out var sub);
+                    if ((attrs & FileAttributes.ReparsePoint) != 0 && !IsPlaceholderOfRoot(entry, rootId))
+                    {
+                        log?.Info($"Not entering {entry}: a reparse point that is not part of this sync root.");
+                        allGone = false;
+                        continue;
+                    }
+                    var gone = Walk(entry, rootId, isRoot: false, dryRun, log, out var sub);
                     online += sub.OnlineOnlyFiles;
                     local += sub.LocalFiles;
                     folders += sub.Folders;
@@ -74,18 +92,17 @@ public static class SyncRootCleanup
                     if (!gone) allGone = false;
                     continue;
                 }
-                if (!IsOnlineOnly(entry))
+                if (!IsOnlineOnly(entry, rootId))
                 {
+                    log?.Info($"Keeping {entry}: {Describe(entry, rootId)}");
                     local++;
                     allGone = false;
                     continue;
                 }
                 if (!dryRun)
                 {
-                    // Read-only stubs (read-only spaces) first lose that attribute; the content is not touched.
-                    if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(entry, attrs & ~FileAttributes.ReadOnly);
-                    if (!IsOnlineOnly(entry)) throw new IOException("the file changed meanwhile");
-                    File.Delete(entry);
+                    if (!IsOnlineOnly(entry, rootId)) throw new IOException("the file changed meanwhile");
+                    Delete(entry);
                 }
                 online++;
             }
@@ -106,9 +123,7 @@ public static class SyncRootCleanup
             {
                 if (!dryRun)
                 {
-                    var attrs = File.GetAttributes(dir);
-                    if ((attrs & FileAttributes.ReadOnly) != 0) File.SetAttributes(dir, attrs & ~FileAttributes.ReadOnly);
-                    Directory.Delete(dir, recursive: false);
+                    Delete(dir); // fails while it is not empty
                 }
                 folders++;
             }
@@ -136,18 +151,11 @@ public static class SyncRootCleanup
         }
     }
 
-    /// <summary>Placeholder with no data on disk and nothing modified, in sync: its content exists only on the server.</summary>
-    private static bool IsOnlineOnly(string file)
-    {
-        if ((File.GetAttributes(file) & NativeMethods.RecallOnDataAccess) == 0) return false;
-        return ReadStandardInfo(file, out var onDisk, out var modified, out var inSync) && onDisk == 0 && modified == 0 && inSync;
-    }
-
-    private static bool SafeInSyncPlaceholder(string dir, ISyncLog? log)
+    private static bool SafeInSyncPlaceholder(string dir, long rootId, ISyncLog? log)
     {
         try
         {
-            return ReadStandardInfo(dir, out _, out _, out var inSync) && inSync;
+            return ReadInfo(dir) is { } info && info.InSync && info.SyncRootId == rootId;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -156,23 +164,53 @@ public static class SyncRootCleanup
         }
     }
 
-    // CF_PLACEHOLDER_STANDARD_INFO: OnDiskDataSize, ValidatedDataSize, ModifiedDataSize, PropertiesSize (8 bytes each),
-    // PinState (4), InSyncState (4), ...
-    private static bool ReadStandardInfo(string path, out long onDisk, out long modified, out bool inSync)
+    /// <summary>A placeholder (file or folder) of the sync root with the file ID <paramref name="rootId"/>.</summary>
+    private static bool IsPlaceholderOfRoot(string path, long rootId) =>
+        ReadInfo(path) is { } info && info.SyncRootId == rootId;
+
+    /// <summary>Placeholder of this root with no data on disk and nothing modified, in sync: its content exists only on the server.</summary>
+    private static bool IsOnlineOnly(string file, long rootId)
     {
-        onDisk = modified = 0;
-        inSync = false;
-        using var handle = NativeMethods.OpenForPlaceholderUpdate(path);
+        if ((File.GetAttributes(file) & NativeMethods.RecallOnDataAccess) == 0) return false;
+        return ReadInfo(file) is { } info && info.SyncRootId == rootId && info.OnDisk == 0 && info.Modified == 0 && info.InSync;
+    }
+
+    private static string Describe(string path, long rootId)
+    {
+        try
+        {
+            var attrs = File.GetAttributes(path);
+            return ReadInfo(path) is { } i
+                ? $"attributes {attrs}, on disk {i.OnDisk}, modified {i.Modified}, in sync {i.InSync}, sync root {i.SyncRootId} (this root: {rootId})"
+                : $"attributes {attrs}, not a placeholder";
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return e.Message;
+        }
+    }
+
+    private static void Delete(string path)
+    {
+        using var handle = NativeMethods.OpenNoFollow(path, forDelete: true);
+        NativeMethods.DeleteIgnoringReadOnly(handle, path);
+    }
+
+    private readonly record struct Info(long OnDisk, long Modified, bool InSync, long SyncRootId);
+
+    // CF_PLACEHOLDER_STANDARD_INFO: OnDiskDataSize, ValidatedDataSize, ModifiedDataSize, PropertiesSize (8 bytes each),
+    // PinState (4), InSyncState (4), FileId (8), SyncRootFileId (8), ...; null for a normal item.
+    private static Info? ReadInfo(string path)
+    {
+        using var handle = NativeMethods.OpenNoFollow(path);
         const int size = 4096;
         var buffer = Marshal.AllocHGlobal(size);
         try
         {
             if (CfGetPlaceholderInfo(NativeMethods.ToHFile(handle), CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_STANDARD, buffer, size, out _).Failed)
-                return false; // not a placeholder (or too large to read): a normal item
-            onDisk = Marshal.ReadInt64(buffer, 0);
-            modified = Marshal.ReadInt64(buffer, 16);
-            inSync = Marshal.ReadInt32(buffer, 36) == InSyncState;
-            return true;
+                return null; // not a placeholder (or too large to read): a normal item
+            return new(Marshal.ReadInt64(buffer, 0), Marshal.ReadInt64(buffer, 16), Marshal.ReadInt32(buffer, 36) == InSyncState,
+                Marshal.ReadInt64(buffer, 48));
         }
         finally
         {
