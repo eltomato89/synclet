@@ -609,8 +609,18 @@ public sealed class WindowsHostTests : IAsyncLifetime
             }
         }
 
-        // Closed again: now it can be freed.
-        Assert.True(_host!.Placeholders.Dehydrate(rel, stamp.LastWriteTimeUtc.Ticks, stamp.Length));
+        // Closed again: now it can be freed (the handle may outlive the killed process for a moment, as can a scanner's).
+        await Eventually(() =>
+        {
+            try
+            {
+                return _host!.Placeholders.Dehydrate(rel, stamp.LastWriteTimeUtc.Ticks, stamp.Length);
+            }
+            catch (IOException)
+            {
+                return false;
+            }
+        });
         Assert.True(IsDehydrated(path));
     }
 

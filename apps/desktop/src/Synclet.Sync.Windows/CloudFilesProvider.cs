@@ -59,6 +59,12 @@ public sealed class CloudFilesProvider : IDisposable
     private CF_CONNECTION_KEY _key;
     private CancellationTokenSource _shutdown = new();
     private volatile bool _connected;
+    /// <summary>New requests are served (false from the start of <see cref="Disconnect"/>).</summary>
+    private volatile bool _accepting;
+    /// <summary>Callbacks running right now (Disconnect waits for them).</summary>
+    private int _inCallbacks;
+    /// <summary>True on a thread while it runs a callback: answering it is valid while the connection exists.</summary>
+    [ThreadStatic] private static bool t_inCallback;
 
     /// <param name="guard">Decides NOTIFY_DELETE/NOTIFY_RENAME; null: those callbacks are not registered (Windows
     /// then deletes and renames without asking).</param>
@@ -111,6 +117,7 @@ public sealed class CloudFilesProvider : IDisposable
         _table = [.. table];
         _shutdown = new CancellationTokenSource();
         _connected = true;
+        _accepting = true;
         var hr = CfConnectSyncRoot(_rootPath, _table, IntPtr.Zero,
             CF_CONNECT_FLAGS.CF_CONNECT_FLAG_REQUIRE_FULL_FILE_PATH, out _key);
         if (hr.Failed)
@@ -128,16 +135,30 @@ public sealed class CloudFilesProvider : IDisposable
     public void Disconnect()
     {
         if (!_connected) return;
+        // Requests arriving from now on are answered as cancelled right in their callback (Windows may send another
+        // FETCH_DATA for a read whose first request was just cancelled); work that started is cancelled and drained
+        // until nothing runs any more, so no answer comes too late.
+        _accepting = false;
         _shutdown.Cancel();
-        var running = _work.Keys.ToArray();
-        try
+        var deadline = DateTime.UtcNow + DrainTimeout;
+        while (true)
         {
-            if (!Task.WhenAll(running).Wait(DrainTimeout))
+            var running = _work.Keys.ToArray();
+            if (running.Length == 0 && Volatile.Read(ref _inCallbacks) == 0) break;
+            var left = deadline - DateTime.UtcNow;
+            if (left <= TimeSpan.Zero)
+            {
                 _log.Warn($"{running.Count(t => !t.IsCompleted)} Cloud Files request(s) still running at disconnect.");
-        }
-        catch (AggregateException)
-        {
-            // The tasks log their own failures.
+                break;
+            }
+            try
+            {
+                Task.WhenAll(running).Wait(left < TimeSpan.FromMilliseconds(50) ? left : TimeSpan.FromMilliseconds(50));
+            }
+            catch (AggregateException)
+            {
+                // The tasks log their own failures.
+            }
         }
         _connected = false;
         var hr = CfDisconnectSyncRoot(_key);
@@ -160,7 +181,7 @@ public sealed class CloudFilesProvider : IDisposable
     /// <summary>All CfExecute calls go through here: never after disconnect, and observable by the tests.</summary>
     private HRESULT Execute(CF_OPERATION_INFO op, ref CF_OPERATION_PARAMETERS parameters, int status)
     {
-        if (!_connected)
+        if (!_connected && !t_inCallback)
         {
             Interlocked.Increment(ref _lateExecutes);
             return new HRESULT(unchecked((int)0x80004004)); // E_ABORT
@@ -176,6 +197,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnFetchPlaceholders(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnFetchPlaceholdersCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnFetchPlaceholdersCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         // Nothing may escape into native code. CF_CALLBACK_INFO is only valid during the callback: copy what is
         // needed and answer asynchronously.
         CF_OPERATION_INFO? answer = null;
@@ -186,6 +222,11 @@ public sealed class CloudFilesProvider : IDisposable
             answer = op;
             path = ToFullPath(info, info.NormalizedPath);
             var folderId = info.FileId == info.SyncRootFileId ? RootId : ReadIdentity(info);
+            if (!_accepting)
+            {
+                FailPlaceholders(op, StatusCloudFileRequestCanceled);
+                return;
+            }
             var shutdown = _shutdown.Token;
             Track(async () =>
             {
@@ -313,6 +354,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnFetchDataCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnFetchDataCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         var connectionKey = info.ConnectionKey;
         var transferKey = info.TransferKey;
         var requestKey = info.RequestKey;
@@ -325,6 +381,13 @@ public sealed class CloudFilesProvider : IDisposable
             var serverId = ReadIdentity(info);
             var fetchData = parameters.FetchData;
             (offset, length) = ChunkingStream.AlignRange(fetchData.RequiredFileOffset, fetchData.RequiredLength, info.FileSize);
+            if (!_accepting)
+            {
+                _log.Info($"Fetching data cancelled (disconnecting): {path}");
+                TryFail(connectionKey, transferKey, requestKey, offset, length, StatusCloudFileRequestCanceled);
+                FetchDataCompleted?.Invoke(serverId ?? "", StatusCloudFileRequestCanceled);
+                return;
+            }
             var fetch = new Fetch(fileId, offset, length, CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token));
             fetch.Cancel.CancelAfter(FetchTimeout);
             var handle = Interlocked.Increment(ref _nextFetch);
@@ -408,6 +471,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnCancelFetchData(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnCancelFetchDataCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnCancelFetchDataCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         try
         {
             var fileId = info.FileId;
@@ -474,6 +552,21 @@ public sealed class CloudFilesProvider : IDisposable
 
     private void OnNotifyDelete(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnNotifyDeleteCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnNotifyDeleteCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
         var path = "";
         var decision = LocalActionDecision.Allow;
         try
@@ -499,6 +592,21 @@ public sealed class CloudFilesProvider : IDisposable
     }
 
     private void OnNotifyRename(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
+    {
+        Interlocked.Increment(ref _inCallbacks);
+        t_inCallback = true;
+        try
+        {
+            OnNotifyRenameCore(info, parameters);
+        }
+        finally
+        {
+            t_inCallback = false;
+            Interlocked.Decrement(ref _inCallbacks);
+        }
+    }
+
+    private void OnNotifyRenameCore(in CF_CALLBACK_INFO info, in CF_CALLBACK_PARAMETERS parameters)
     {
         var path = "";
         var decision = LocalActionDecision.Allow;
