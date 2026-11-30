@@ -1095,6 +1095,8 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private void Report(string path, string code)
     {
+        // What a removed space left behind was reported as such already.
+        if (code == LocalProblemCodes.AccountLevel && _engine.IsInRemovedSpaceFolder(path)) return;
         try
         {
             Problem?.Invoke(new LocalProblem(path, code));

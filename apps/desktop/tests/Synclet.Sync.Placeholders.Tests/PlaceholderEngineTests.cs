@@ -822,6 +822,102 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Item_renamed_aside_before_a_stop_gets_its_name_back_at_the_start()
+    {
+        Add(File("id-aaaaaa", Root, "a.txt"));
+        Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _engine.Dispose();
+        // Stopped after the temporary rename on disk, before the entry followed.
+        _state.MarkRetry("id-bbbbbb");
+        _fs.UserRename($"{Top}/b.txt", $"{Top}/.synclet-tmp-swap-bbbbbb");
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+
+        Assert.Equal("id-bbbbbb", _fs.Find($"{Top}/b.txt")!.PlaceholderId);
+        Assert.Null(_fs.Find($"{Top}/.synclet-tmp-swap-bbbbbb"));
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-bbbbbb")!.Path);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Empty(_state.Retries());
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-bbbbbb")!.Path);
+    }
+
+    [Fact]
+    public void Item_renamed_aside_before_a_stop_whose_name_was_taken_is_moved_on_by_its_retry()
+    {
+        Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _engine.Dispose();
+        _state.MarkRetry("id-bbbbbb");
+        _fs.UserRename($"{Top}/b.txt", $"{Top}/.synclet-tmp-swap-bbbbbb");
+        _fs.UserWrite($"{Top}/b.txt", "neu"); // a new file of the user's took the name
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+        Assert.Equal($"{Top}/.synclet-tmp-swap-bbbbbb", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Null(_state.Get($"{Top}/b.txt")); // untracked: the scan uploads it as a new file
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal($"{Top}/b (bbbbbb).txt", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Equal("id-bbbbbb", _fs.Find($"{Top}/b (bbbbbb).txt")!.PlaceholderId);
+        Assert.Equal("neu", _fs.ReadText($"{Top}/b.txt"));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Entry_at_a_temporary_name_is_never_given_up()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _expectApplyFailures = true;
+        var stuck = true;
+        _ph.FailCall = call => stuck && call.StartsWith($"Move {Top}/.synclet-tmp-swap-", StringComparison.Ordinal)
+            ? new IOException("open in another program") : null;
+
+        _engine.OnRemoteChanged([
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { Name = "a.txt" }))]);
+        for (var i = 0; i < 600; i++) _time.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("id-bbbbbb", Assert.Single(_applyFailures).ItemId); // told once
+        Assert.Equal(["id-bbbbbb"], _state.Retries());
+        stuck = false;
+        _time.Advance(TimeSpan.FromSeconds(60));
+
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Cross_space_move_retried_after_a_restart_gets_the_read_only_state()
+    {
+        _view.Spaces.Add(Space("r_team", "tr", "Team", canWrite: false));
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        var failed = false;
+        _ph.FailCall = call =>
+        {
+            if (failed || !call.StartsWith("Move ", StringComparison.Ordinal)) return null;
+            failed = true;
+            return new IOException("open in another program");
+        };
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { ParentId = "tr", SpaceId = "r_team" }))]);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f1")!.Path);
+        _engine.Dispose();
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("Team/a.txt", _state.GetByItem("f1")!.Path);
+        Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
     public void Name_taken_by_an_item_that_stays_still_gets_a_suffix()
     {
         var a = Add(File("id-aaaaaa", Root, "a.txt"));

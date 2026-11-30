@@ -14,7 +14,7 @@
   <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Dateien mit diesem Namen werden nicht synchronisiert – die Datei bleibt nur auf diesem Gerät.</value></data>
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: Das Element wurde auf dem Server umbenannt oder verschoben. Der Name und Ort auf diesem Gerät gelten und werden übertragen.</value></data>
   <data name="LocalProblem_create_failed" xml:space="preserve"><value>Der Server hat das Anlegen des Ordners abgelehnt – er bleibt nur auf diesem Gerät.</value></data>
-  <data name="LocalProblem_space_removed_local_files" xml:space="preserve"><value>Der Bereich ist nicht mehr verfügbar. Diese Datei wurde auf diesem Gerät geändert oder neu angelegt und bleibt erhalten, wird aber nicht mehr synchronisiert.</value></data>
+  <data name="LocalProblem_space_removed_local_files" xml:space="preserve"><value>Der Bereich ist nicht mehr verfügbar. Dieses Element wurde auf diesem Gerät geändert oder neu angelegt und bleibt erhalten, wird aber nicht mehr synchronisiert.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>Die Änderung wurde nicht synchronisiert ({0}).</value></data>
   <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden. Details stehen im Protokoll.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>Das Konto wird noch gestartet.</value></data>

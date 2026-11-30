@@ -78,6 +78,51 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Failed_adoption_never_adds_a_second_copy()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        var failed = false;
+        _ph.FailCall = call =>
+        {
+            if (failed || call != $"Convert {Top}/neu.txt") return null;
+            failed = true;
+            return new IOException("access denied");
+        };
+
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        await Settle(180); // past every retry delay
+
+        Assert.True(failed);
+        Assert.Equal([$"{Top}/neu.txt"], _fs.All.Select(n => n.Path).Where(p => p != Top));
+        Assert.Equal("hallo", _fs.ReadText($"{Top}/neu.txt"));
+        Assert.Single(_view.Items.Values, i => i.Name == "neu.txt");
+        Assert.DoesNotContain(_fs.All, n => n.Path.Contains('('));
+        Assert.Equal(["apply u1"], _failures.Select(f => f[..f.IndexOf(':')]));
+        _failures.Clear();
+    }
+
+    [Fact]
+    public async Task Kept_files_of_a_removed_space_are_not_reported_as_account_level()
+    {
+        _view.Spaces.Add(Space("r_t", TeamRoot, Team));
+        Start();
+        Write($"{Team}/neu.txt", "nie hochgeladen");
+        _view.Spaces.RemoveAt(1);
+        _engine.OnSpacesChanged(_view.Spaces);
+
+        _processor.Add(new LocalChange(LocalChangeKind.Changed, $"{Team}/neu.txt"));
+        await Settle(5);
+
+        Assert.Empty(_actions.Uploads);
+        Assert.DoesNotContain(_problems, p => p.Code == LocalProblemCodes.AccountLevel);
+        Assert.Equal("nie hochgeladen", _fs.ReadText($"{Team}/neu.txt"));
+    }
+
+    [Fact]
     public async Task New_folder_with_content_uploads_tree()
     {
         Start();

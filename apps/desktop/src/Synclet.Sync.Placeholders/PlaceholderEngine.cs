@@ -57,6 +57,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// <summary>Items whose last apply failed → their pending retry (under the lock).</summary>
     private readonly Dictionary<string, PendingRetry> _retries = new(StringComparer.Ordinal);
     private bool _disposed;
+    /// <summary>Folders of removed spaces whose kept content was reported (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>).</summary>
+    private readonly HashSet<string> _keptSpaceFolders = new(StringComparer.Ordinal);
     /// <summary>Claimed local paths (new local items being uploaded) → ids of remote items skipped for them.</summary>
     private readonly Dictionary<string, List<string>> _claims = new(StringComparer.Ordinal);
 
@@ -114,12 +116,53 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// </summary>
     public void RefreshSpaces()
     {
+        Run(RecoverAside); // before anything compares disk and state (the processor's scan)
         OnSpacesChanged(_runtime.GetSpaceViews());
         lock (_lock)
         {
             if (_disposed) return;
+            // Entries at a temporary name are always tried again, marked or not.
+            foreach (var aside in _state.EntriesNamedLike(AsidePrefix))
+                if (aside.ItemId is { } id) _state.MarkRetry(id);
             foreach (var id in _state.Retries())
                 if (!_retries.ContainsKey(id)) Arm(id, _retries[id] = new PendingRetry(null));
+        }
+    }
+
+    /// <summary>
+    /// A stop right after <see cref="MoveAside"/> renamed an item on disk, before its entry followed: the entry's path
+    /// is missing on disk, which a scan would take for a local delete (sent to the server). The item goes back to its
+    /// name when that is free; otherwise its entry follows it to the temporary name. Its retry (marked before the
+    /// rename) moves it on.
+    /// </summary>
+    private void RecoverAside(Batch batch)
+    {
+        foreach (var id in _state.Retries())
+        {
+            if (_state.GetByItem(id) is not { } entry || IsAsideName(entry.LocalName)) continue;
+            var parent = RelPath.Parent(entry.Path);
+            var prefix = AsidePrefix + Tag(id);
+            var aside = _fs.GetChildren(parent).FirstOrDefault(c =>
+            {
+                var name = RelPath.Name(c.Path);
+                return c.IsFolder == entry.IsFolder && (name == prefix
+                    || (name.StartsWith(prefix + "-", StringComparison.Ordinal) && name[(prefix.Length + 1)..].All(char.IsAsciiDigit)));
+            });
+            if (aside is null || _state.Get(aside.Path) is not null) continue;
+            Guard(id, batch, () =>
+            {
+                // Taken meanwhile (e.g. a new file of the user's) or by another entry: it stays aside.
+                var key = NameKey.Of(entry.LocalName);
+                var free = !_fs.GetChildren(parent).Any(c => NameKey.Of(RelPath.Name(c.Path)) == key)
+                    && !_state.Children(parent).Any(o => o.Path != entry.Path && NameKey.Of(o.LocalName) == key);
+                if (free)
+                {
+                    _ph.Move(aside.Path, entry.Path);
+                    return;
+                }
+                _state.Rebase(entry.Path, aside.Path);
+                _state.Upsert(_state.Get(aside.Path)! with { LocalName = RelPath.Name(aside.Path) });
+            });
         }
     }
 
@@ -275,7 +318,9 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 Guard(top.ItemId, batch, () =>
                 {
                     // What stays is local only from now on (not tracked as the space any more): reported this once.
-                    if (!RemoveLocal(top.Path, batch)) ReportKept(top.Path, batch);
+                    if (RemoveLocal(top.Path, batch)) return;
+                    _keptSpaceFolders.Add(top.Path);
+                    ReportKept(top.Path, batch);
                 });
 
         foreach (var view in spaces)
@@ -342,7 +387,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             // Told once per remote rename/move; the processor's own move (to the target) is no override.
             var toTarget = _state.Get(RelPath.Parent(target))?.ItemId == item.ParentId
                 && WindowsNames.ToServer(RelPath.Name(target)) == item.Name;
-            if (old is not null && (old.ParentId != item.ParentId || old.Name != item.Name) && !toTarget)
+            if (old is not null && (old.ParentId != item.ParentId || old.Name != item.Name) && !toTarget
+                && batch.Retrying != item.Id) // told when the change came, not again by its retry
                 batch.LocalMoveWins.Add(entry.Path);
         }
         else
@@ -544,7 +590,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     {
         var parent = RelPath.Parent(entry.Path);
         var id = entry.ItemId!;
-        var tag = WindowsNames.ToLocal(id.Length <= TagLength ? id : id[^TagLength..]);
+        var tag = Tag(id);
         var children = _state.Children(parent);
         string name;
         for (var n = 1; ; n++)
@@ -565,6 +611,10 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     private const string AsidePrefix = ".synclet-tmp-swap-";
 
     private static bool IsAsideName(string name) => name.StartsWith(AsidePrefix, StringComparison.Ordinal);
+
+    /// <summary>The last characters of an item id, as used in names (suffixes, temporary names).</summary>
+    private static string Tag(string itemId) =>
+        WindowsNames.ToLocal(itemId.Length <= TagLength ? itemId : itemId[^TagLength..]);
 
     /// <summary>
     /// An entry at a temporary name that is about to be removed goes back to its server name first: what is kept of
@@ -613,6 +663,15 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         lock (_lock) return work();
     }
 
+    /// <summary>
+    /// Is <paramref name="path"/> (in) the kept folder of a space removed while this engine ran? Its content was
+    /// reported already (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>).
+    /// </summary>
+    internal bool IsInRemovedSpaceFolder(string path)
+    {
+        lock (_lock) return _keptSpaceFolders.Any(folder => RelPath.IsSameOrDescendant(path, folder));
+    }
+
     /// <summary>A new local item at <paramref name="path"/> is being uploaded: no placeholder may take its name.</summary>
     internal void Claim(string path)
     {
@@ -654,8 +713,17 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         Run(batch =>
         {
             _claims.Remove(path, out var skipped);
+            var failures = batch.Failures.Count;
             Guard(item.Id, batch, () =>
                 result = AdoptLocked(path, item, mtime, size, stampsKnown || item.IsFolder, keepLocalName, batch));
+            if (batch.Failures.Count > failures)
+            {
+                // The local item stays the processor's (claimed again): no engine retry, which would take the server
+                // item for a new one and give it a second placeholder next to the file.
+                _claims[path] = skipped ?? [];
+                batch.NoRetry.Add(item.Id);
+                return;
+            }
             ReapplySkipped(skipped, item.Id, batch);
         });
         return result;
@@ -831,6 +899,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var (id, (error, old)) in failed)
         {
             if (id == batch.Retrying) continue;
+            if (batch.NoRetry.Contains(id))
+            {
+                batch.GivenUp.Add((id, error));
+                continue;
+            }
             if (_retries.TryGetValue(id, out var pending))
             {
                 pending.Old ??= old;
@@ -860,6 +933,15 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         }
         else if (++current.Attempt >= _retryDelays.Count)
         {
+            if (_state.GetByItem(retried) is { } aside && IsAsideName(aside.LocalName))
+            {
+                // Never left at a temporary name: told once, then tried again at the longest delay for good.
+                if (!current.Reported) batch.GivenUp.Add((retried, failure.Error));
+                current.Reported = true;
+                current.Attempt = _retryDelays.Count - 1;
+                Arm(retried, current);
+                return;
+            }
             _retries.Remove(retried);
             _state.ClearRetry(retried);
             batch.GivenUp.Add((retried, failure.Error));
@@ -891,13 +973,22 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 Reapply(itemId, retry.Old, batch);
             });
         }
-        catch (Exception)
+        catch (Exception e)
         {
             // A timer thread must not throw (e.g. the state was closed while stopping); the mark stays for the next start.
+            try
+            {
+                if (!_disposed) ApplyFailed?.Invoke(itemId, e);
+            }
+            catch (Exception)
+            {
+                // A faulty handler must not end the process either.
+            }
         }
     }
 
-    private void Reapply(string itemId, ItemRecord? old, Batch batch)
+    /// <summary>Applies the mirror's current state of <paramref name="itemId"/>; any error counts as a failure of it.</summary>
+    private void Reapply(string itemId, ItemRecord? old, Batch batch) => Guard(itemId, batch, () =>
     {
         var views = _runtime.GetSpaceViews();
         // A space folder (added, renamed, read-only changed or removed) follows the space list.
@@ -906,10 +997,26 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             ApplySpaces(views, batch);
             return;
         }
-        if (_runtime.GetItem(itemId) is { } item)
-            Guard(itemId, batch, () => ApplyUpsert(old, item, ReadOnlySpaces(), batch), old);
-        else
-            Guard(itemId, batch, () => RemoveItem(itemId, batch));
+        if (_runtime.GetItem(itemId) is not { } item)
+        {
+            RemoveItem(itemId, batch);
+            return;
+        }
+        // Not shown yet and an untracked local item has its name: that is the local file it was uploaded from (its
+        // adoption failed); the processor owns it, a placeholder would be a second copy next to it.
+        if (_state.GetByItem(itemId) is null && UntrackedAt(item)) return;
+        var readOnlySpaces = ReadOnlySpaces();
+        ApplyUpsert(old, item, readOnlySpaces, batch);
+        // The old record is unknown after a restart: a move between spaces may have changed the read-only state.
+        if (old is null && item.ParentId is not null && _state.GetByItem(itemId) is { } entry && _fs.GetEntry(entry.Path) is not null)
+            SetReadOnlyTree(entry.Path, readOnlySpaces.Contains(item.SpaceId));
+    }, old);
+
+    private bool UntrackedAt(ItemRecord item)
+    {
+        if (item.ParentId is null || _state.GetByItem(item.ParentId) is not { IsFolder: true, Populated: true } parent) return false;
+        var key = NameKey.Of(WindowsNames.ToLocal(item.Name));
+        return MatchChildren(parent.Path).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key);
     }
 
     private sealed class PendingRetry(ItemRecord? old)
@@ -919,6 +1026,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         /// <summary>Retries that failed so far; the next one waits <c>_retryDelays[Attempt]</c>.</summary>
         public int Attempt { get; set; }
         public ITimer? Timer { get; set; }
+        /// <summary>Its giving up was reported (an entry at a temporary name is tried again anyway).</summary>
+        public bool Reported { get; set; }
     }
 
     // ----- helpers -----
@@ -975,6 +1084,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public HashSet<string> Vacating { get; } = new(StringComparer.Ordinal);
         /// <summary>Items moved to a temporary name (<see cref="MoveAside"/>).</summary>
         public List<string> MovedAside { get; } = [];
+        /// <summary>Failed items that get no retry (reported right away).</summary>
+        public HashSet<string> NoRetry { get; } = new(StringComparer.Ordinal);
         /// <summary>The item this batch retries, or null.</summary>
         public string? Retrying { get; set; }
         public List<(string ItemId, Exception Error, TimeSpan Delay)> Deferred { get; } = [];

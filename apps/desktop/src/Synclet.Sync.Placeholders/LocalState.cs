@@ -146,6 +146,10 @@ public sealed class LocalState : IDisposable
         Query($"SELECT {Columns} FROM entries WHERE path=$p OR (path > $lo AND path < $hi) ORDER BY path",
             ("$p", path), ("$lo", path + "/"), ("$hi", path + "0"));
 
+    /// <summary>The entries whose local name starts with <paramref name="prefix"/>, ordered by path.</summary>
+    public IReadOnlyList<StateEntry> EntriesNamedLike(string prefix) =>
+        Query($"SELECT {Columns} FROM entries WHERE substr(local_name, 1, length($p))=$p ORDER BY path", ("$p", prefix));
+
     /// <summary>Paths of the local-only entries (no server item), ordered by path.</summary>
     public IReadOnlyList<string> UnsyncedPaths() =>
         Query($"SELECT {Columns} FROM entries WHERE item_id IS NULL ORDER BY path").Select(e => e.Path).ToList();
