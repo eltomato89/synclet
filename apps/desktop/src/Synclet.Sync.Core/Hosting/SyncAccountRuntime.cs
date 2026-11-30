@@ -307,7 +307,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>
     /// <c>POST /items</c> (<c>onConflict: fail</c>, a taken name throws <c>409 name_conflict</c>). The new folder is
-    /// in the mirror (and reported to the host) on return.
+    /// in the mirror on return and reported to the host before or shortly after it (another thread may be delivering
+    /// concurrently).
     /// </summary>
     public async Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default)
     {

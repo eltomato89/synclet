@@ -36,5 +36,5 @@ public interface IAccountActions
     /// newer request of the same key had replaced the entry before. <see cref="LocalChangeProcessor"/> forgets the
     /// request, releases its claim and reports it; the local file is never changed.
     /// </summary>
-    event Action<UploadRequest, SyncApiException>? UploadFailed;
+    event Action<UploadRequest, SyncApiException>? UploadFailed { add { } remove { } }
 }

@@ -366,6 +366,31 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Reported_failing_adoption_is_resolved_when_the_user_deletes_the_file()
+    {
+        Start();
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        var request = _actions.Uploads.Single();
+        _ph.FailCall = c => c == $"Convert {Top}/neu.txt" ? new IOException("access denied") : null;
+        var resolved = new List<LocalProblem>();
+        _processor.ProblemResolved += resolved.Add;
+        _actions.Complete(request, File("u1", Root, "neu.txt", size: 5));
+        await _processor.WhenIdleAsync();
+        await Settle(2 + 4 + 8 + 30 + 15);
+        Assert.Equal([new LocalProblem($"{Top}/neu.txt", LocalProblemCodes.AdoptFailed)], _problems);
+        Assert.Single(_state.PendingAdoptions());
+
+        Delete($"{Top}/neu.txt");
+        await Settle(70);
+
+        Assert.Equal([new LocalProblem($"{Top}/neu.txt", LocalProblemCodes.AdoptFailed)], resolved);
+        Assert.Empty(_state.PendingAdoptions());
+        _ph.FailCall = null;
+        _failures.RemoveAll(f => f.Contains("access denied", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public async Task Pending_adoption_waits_while_its_item_is_missing_from_the_mirror()
     {
         await PendingAdoptionAsync();

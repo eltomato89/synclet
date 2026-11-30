@@ -587,8 +587,7 @@ public sealed class LocalChangeProcessor : IDisposable
                      && round.Touched.Any(t => RelPath.IsSameOrDescendant(a.Path, t))
                      && _engine.Locked(() => _fs.GetEntry(a.Path)) is null).ToList())
         {
-            DropAdoption(a.Path);
-            _engine.ReleaseClaim(a.Path);
+            EndAdoption(a, release: true);
         }
 
         var candidates = _engine.Locked(() => round.Touched
@@ -979,9 +978,7 @@ public sealed class LocalChangeProcessor : IDisposable
             var local = _engine.Locked(() => _fs.GetEntry(a.Path));
             if (local is null)
             {
-                DropAdoption(a.Path);
-                _adoptDue.Remove(a.ItemId);
-                if (!a.DeletedOnServer) ReleaseClaim(a.Path);
+                EndAdoption(a, release: !a.DeletedOnServer);
                 continue;
             }
             if (a.DeletedOnServer)
@@ -1045,6 +1042,18 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         return Task.CompletedTask;
     });
+
+    /// <summary>
+    /// Ends a pending adoption whose file is gone: forgets it (memory and state), its retry schedule and a reported
+    /// <see cref="LocalProblemCodes.AdoptFailed"/> (resolved), then releases the claim if <paramref name="release"/>.
+    /// </summary>
+    private void EndAdoption(PendingAdoption adoption, bool release)
+    {
+        DropAdoption(adoption.Path);
+        if (_adoptDue.Remove(adoption.ItemId, out var due) && due.Reported is { } reported)
+            Resolve(new LocalProblem(reported, LocalProblemCodes.AdoptFailed));
+        if (release) ReleaseClaim(adoption.Path);
+    }
 
     /// <summary>Releases the claim of <paramref name="path"/>, unless a pending adoption holds it.</summary>
     private void ReleaseClaim(string path)

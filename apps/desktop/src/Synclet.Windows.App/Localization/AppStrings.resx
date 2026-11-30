@@ -17,7 +17,7 @@
   <data name="LocalProblem_space_removed_local_files" xml:space="preserve"><value>Der Bereich ist nicht mehr verfügbar. Dieses Element wurde auf diesem Gerät geändert oder neu angelegt und bleibt erhalten, wird aber nicht mehr synchronisiert.</value></data>
   <data name="LocalProblem_upload_forbidden" xml:space="preserve"><value>Der Server hat das Hochladen abgelehnt (keine Berechtigung) – die Datei bleibt nur auf diesem Gerät. Erneutes Speichern versucht es noch einmal.</value></data>
   <data name="LocalProblem_upload_failed" xml:space="preserve"><value>Das Hochladen ist fehlgeschlagen – die Datei bleibt nur auf diesem Gerät. Erneutes Speichern versucht es noch einmal.</value></data>
-  <data name="LocalProblem_deleted_on_server_kept_local" xml:space="preserve"><value>Das Element wurde auf dem Server gelöscht, kurz nachdem es von hier hochgeladen wurde. Die Datei bleibt auf diesem Gerät; sie wird erst wieder hochgeladen, wenn Sie sie ändern.</value></data>
+  <data name="LocalProblem_deleted_on_server_kept_local" xml:space="preserve"><value>Das Element wurde auf dem Server gelöscht, kurz nachdem es von hier hochgeladen wurde. Die Datei bleibt auf diesem Gerät; sie wird erst wieder hochgeladen, wenn du sie änderst.</value></data>
   <data name="LocalProblem_adopt_failed" xml:space="preserve"><value>Die Datei ist auf dem Server, konnte hier aber nicht mit ihm verknüpft werden (Datei geöffnet oder kein Zugriff) – es wird jede Minute erneut versucht.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>Die Änderung wurde nicht synchronisiert ({0}).</value></data>
   <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden. Details stehen im Protokoll.</value></data>
