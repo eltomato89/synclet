@@ -42,8 +42,24 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
         Record($"Move {id} {newParentId ?? "-"} {newName ?? "-"}");
         var old = view.Items[id];
         var moved = old with { ParentId = newParentId ?? old.ParentId, Name = newName ?? old.Name, SpaceId = SpaceOf(newParentId ?? old.ParentId!) };
-        view.Items[id] = moved;
-        Host?.OnRemoteChanged([new ItemChange(old, moved)]);
+        if (moved.SpaceId == old.SpaceId)
+        {
+            view.Items[id] = moved;
+            Host?.OnRemoteChanged([new ItemChange(old, moved)]);
+            return Task.FromResult(moved);
+        }
+        // Another space: the server reports a delete of the subtree in the old space and upserts in the new one.
+        var subtree = new List<ItemRecord> { old };
+        for (var i = 0; i < subtree.Count; i++)
+            subtree.AddRange(view.Items.Values.Where(c => c.ParentId == subtree[i].Id));
+        var changes = subtree.Select(o => new ItemChange(o, null)).ToList();
+        foreach (var o in subtree)
+        {
+            var now = o.Id == id ? moved : o with { SpaceId = moved.SpaceId };
+            view.Items[o.Id] = now;
+            changes.Add(new ItemChange(null, now));
+        }
+        Host?.OnRemoteChanged(changes);
         return Task.FromResult(moved);
     }
 

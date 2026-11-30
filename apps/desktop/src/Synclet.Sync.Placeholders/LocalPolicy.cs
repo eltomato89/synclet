@@ -1,3 +1,5 @@
+using Synclet.Sync.Core.Hosting;
+
 namespace Synclet.Sync.Placeholders;
 
 /// <summary>Whether a local action may happen; <see cref="Reason"/> is a <see cref="LocalProblemCodes"/> code when not.</summary>
@@ -16,16 +18,37 @@ public sealed record LocalActionDecision(bool Allowed, string? Reason)
 /// </summary>
 /// <remarks>
 /// Pure and fast (Cloud Files NOTIFY_DELETE/NOTIFY_RENAME call it on their callback thread): it only reads
-/// <see cref="LocalState"/> and the runtime's stored spaces. Paths are <see cref="RelPath"/> paths.
+/// <see cref="LocalState"/> and the write access of the spaces, read once at construction and then kept current
+/// through <see cref="SetSpaces"/> (<see cref="PlaceholderEngine.SpacesApplied"/>). Paths are <see cref="RelPath"/> paths.
 /// </remarks>
-public sealed class LocalPolicy(LocalState state, IAccountView view)
+public sealed class LocalPolicy
 {
+    private readonly LocalState _state;
+    /// <summary>Space root id → writable. Replaced as a whole (readers need no lock).</summary>
+    private volatile IReadOnlyDictionary<string, bool> _writable;
+
+    public LocalPolicy(LocalState state, IAccountView view)
+    {
+        _state = state;
+        _writable = Index(view.GetSpaceViews());
+    }
+
+    /// <summary>The account's spaces changed.</summary>
+    public void SetSpaces(IReadOnlyList<SpaceView> spaces) => _writable = Index(spaces);
+
+    private static Dictionary<string, bool> Index(IReadOnlyList<SpaceView> spaces)
+    {
+        var map = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var v in spaces) map[v.Space.RootId] = v.Space.CanWrite;
+        return map;
+    }
+
     /// <summary>May <paramref name="path"/> be deleted locally (NOTIFY_DELETE)?</summary>
     public LocalActionDecision CanDelete(string path)
     {
         path = RelPath.Normalize(path);
         if (path.Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
-        if (state.Get(path) is not { ItemId: not null }) return LocalActionDecision.Allow;
+        if (_state.Get(path) is not { ItemId: not null }) return LocalActionDecision.Allow;
         if (RelPath.Parent(path).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
         return IsWritable(path) == true ? LocalActionDecision.Allow : LocalActionDecision.Deny(LocalProblemCodes.ReadOnly);
     }
@@ -40,7 +63,7 @@ public sealed class LocalPolicy(LocalState state, IAccountView view)
         if (newPath is null) return CanDelete(oldPath);
         newPath = RelPath.Normalize(newPath);
         if (oldPath.Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
-        var tracked = state.Get(oldPath) is { ItemId: not null };
+        var tracked = _state.Get(oldPath) is { ItemId: not null };
         if (tracked && RelPath.Parent(oldPath).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
         if (RelPath.Parent(newPath).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.AccountLevel);
         if (tracked && IsWritable(oldPath) != true) return LocalActionDecision.Deny(LocalProblemCodes.ReadOnly);
@@ -64,9 +87,7 @@ public sealed class LocalPolicy(LocalState state, IAccountView view)
     {
         if (RelPath.Parent(path).Length == 0) return null;
         var top = path[..path.IndexOf('/')];
-        if (state.Get(top) is not { ItemId: { } rootId, IsFolder: true }) return null;
-        foreach (var v in view.GetSpaceViews())
-            if (v.Space.RootId == rootId) return v.Space.CanWrite;
-        return null;
+        if (_state.Get(top) is not { ItemId: { } rootId, IsFolder: true }) return null;
+        return _writable.TryGetValue(rootId, out var writable) ? writable : null;
     }
 }

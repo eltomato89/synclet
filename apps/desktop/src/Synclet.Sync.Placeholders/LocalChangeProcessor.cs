@@ -18,7 +18,9 @@ namespace Synclet.Sync.Placeholders;
 /// <item>Tracked items missing on disk → <c>DeleteAsync</c>, once the path has been missing for
 /// <see cref="DeleteGrace"/>. A placeholder that never existed on disk (stored by <c>Populate</c>, not created yet,
 /// see <see cref="LocalState.IsUnconfirmed"/>) is not a delete, unless a delete event was seen for it.</item>
-/// <item>New files → <c>EnqueueUpload</c> (key = path); after completion the file becomes an in-sync placeholder.
+/// <item>New files → <c>EnqueueUpload</c> (key = path, kept while the request waits, also when the file moves);
+/// after completion the file becomes an in-sync placeholder. Queued uploads are remembered in
+/// <see cref="LocalState"/>, so completions after a restart are matched.
 /// New folders → <c>CreateFolderAsync</c>, then their content (recursively).</item>
 /// <item>Tracked files whose mtime or size differ → upload with <c>BaseEtag = "v&lt;synced version&gt;"</c>.</item>
 /// </list>
@@ -67,7 +69,8 @@ public sealed class LocalChangeProcessor : IDisposable
     private readonly HashSet<string> _recheck = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DateTimeOffset> _missingSince = new(StringComparer.Ordinal);
     private readonly List<(string From, string To)> _heldRenames = [];
-    private readonly Dictionary<string, PendingUpload> _uploads = new(StringComparer.Ordinal);
+    /// <summary>Queued uploads waiting for their completion (persisted in <see cref="LocalState"/>), oldest first.</summary>
+    private readonly List<QueuedUpload> _uploads;
 
     /// <param name="fullPath">Maps a <see cref="RelPath"/> path to the file's OS path (<see cref="UploadRequest.LocalPath"/>).</param>
     public LocalChangeProcessor(ILocalFileSystem fs, PlaceholderEngine engine, LocalState state, IAccountView view,
@@ -83,6 +86,10 @@ public sealed class LocalChangeProcessor : IDisposable
         Policy = new LocalPolicy(state, view);
         _debouncer = new Debouncer<int>(Quiet, MaxDelay, _time, _ => Kick(), RaiseError);
         _wake = _time.CreateTimer(_ => _debouncer.Touch(Key), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _uploads = [.. state.Uploads()];
+        foreach (var u in _uploads)
+            if (u.Request.ItemId is null) _engine.Claim(u.CurrentPath); // queued before a restart
+        _engine.SpacesApplied += Policy.SetSpaces;
         _actions.UploadCompleted += OnUploadCompleted;
     }
 
@@ -164,6 +171,7 @@ public sealed class LocalChangeProcessor : IDisposable
             _disposed = true;
         }
         _actions.UploadCompleted -= OnUploadCompleted;
+        _engine.SpacesApplied -= Policy.SetSpaces;
         _debouncer.Dispose();
         _wake.Dispose();
     }
@@ -180,7 +188,8 @@ public sealed class LocalChangeProcessor : IDisposable
     private async Task RunAfterAsync(Task previous, Func<Task> work)
     {
         await previous.ConfigureAwait(false); // never faults
-        if (_disposed) return;
+        lock (_gate)
+            if (_disposed) return;
         try
         {
             await work().ConfigureAwait(false);
@@ -253,24 +262,46 @@ public sealed class LocalChangeProcessor : IDisposable
         var from = renames[index].From;
         var to = FinalTarget(renames, index);
         var caseOnly = from != to && string.Equals(from, to, StringComparison.OrdinalIgnoreCase);
+        var pendingReplace = false;
+        var localOnlyMoved = false;
         var entry = _engine.Locked(() =>
         {
             var e = _state.Get(from);
-            if (e is null) return null;
+            if (e is null)
+            {
+                // An untracked item (maybe waiting for its upload) moved.
+                localOnlyMoved = _fs.GetEntry(from) is null && _fs.GetEntry(to) is not null && !IsExcluded(to);
+                return null;
+            }
             if (!caseOnly && _fs.GetEntry(from) is not null) return null; // the original is back (save pattern)
             if (_fs.GetEntry(to) is not { } target || target.IsFolder != e.IsFolder) return null;
             if (!caseOnly && _state.Get(to) is not null) return null;
-            if (IsExcluded(to)) return null; // renamed to a scratch name: gone, unless it comes back
+            if (IsExcluded(to))
+            {
+                // Renamed to a scratch name (a save pattern in progress): never sent; the original is waited for.
+                pendingReplace = e.ItemId is not null;
+                return null;
+            }
             if (e.ItemId is null)
             {
                 // A local-only item: its entry follows it; it is still uploaded as a new item.
                 _state.Rebase(from, to);
                 var name = RelPath.Name(to);
                 _state.Upsert(_state.Get(to)! with { LocalName = name, ServerName = WindowsNames.ToServer(name) });
+                localOnlyMoved = true;
                 return null;
             }
             return e;
         });
+        if (pendingReplace)
+        {
+            // Not a delete while the original sits under its scratch name; checked again with the next round.
+            _heldRenames.Add(renames[index]);
+            round.Held.Add(from);
+            round.Wake(round.Now + RetryDelay);
+            return;
+        }
+        if (localOnlyMoved) Requeue(from, to, round);
         if (entry is null) return;
         round.Touched.Add(to);
 
@@ -345,16 +376,30 @@ public sealed class LocalChangeProcessor : IDisposable
     }
 
     /// <summary>
-    /// Uploads queued below a moved folder read from a path that no longer exists (the queue drops them): they are
-    /// evaluated again at their new path in this round.
+    /// Uploads queued for <paramref name="from"/> or below now find their file at <paramref name="to"/>. They are
+    /// kept (a running one completes, and its result is adopted at the new path), and the newest request of each key
+    /// is queued again under the <b>same key</b> with the new path: a pending request is replaced by it (the queue
+    /// would drop it, its file being gone), a running one is followed by it, which the queue points at the uploaded
+    /// item. Either way there is one server item.
     /// </summary>
     private void Requeue(string from, string to, Round round)
     {
-        foreach (var (key, upload) in _uploads.Where(u => u.Key != from && RelPath.IsSameOrDescendant(u.Key, from)).ToList())
+        var moved = _uploads.Where(u => RelPath.IsSameOrDescendant(u.CurrentPath, from)).ToList();
+        if (moved.Count == 0) return;
+        foreach (var u in moved)
         {
-            _uploads.Remove(key);
-            if (upload.Request.ItemId is null) _engine.ReleaseClaim(key);
-            round.Touched.Add(RelPath.Rebase(key, from, to));
+            var now = RelPath.Rebase(u.CurrentPath, from, to);
+            _uploads[_uploads.IndexOf(u)] = u with { CurrentPath = now };
+            _state.SetUploadPath(u.Seq, now);
+            if (u.Request.ItemId is null) _engine.MoveClaim(u.CurrentPath, now);
+        }
+        foreach (var latest in moved.GroupBy(u => u.Request.Key).Select(g => g.MaxBy(u => u.Seq)!))
+        {
+            var now = RelPath.Rebase(latest.CurrentPath, from, to);
+            var request = latest.Request with { LocalPath = _fullPath(now) };
+            _actions.EnqueueUpload(request);
+            _uploads.Add(_state.AddUpload(request, latest.Mtime, latest.Size, now));
+            round.Touched.Add(now);
         }
     }
 
@@ -400,13 +445,14 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private async Task MissingAsync(Round round)
     {
-        // Claimed new files that went away before their upload completed.
-        foreach (var path in round.Touched)
-            if (_uploads.TryGetValue(path, out var u) && u.Request.ItemId is null && _fs.GetEntry(path) is null)
-            {
-                _uploads.Remove(path);
-                _engine.ReleaseClaim(path);
-            }
+        // Queued uploads whose file went away (deleted, or a folder above it): forgotten, claims released.
+        foreach (var u in _uploads.Where(u => !IsHeld(u.CurrentPath, round)
+                     && round.Touched.Any(t => RelPath.IsSameOrDescendant(u.CurrentPath, t))
+                     && _fs.GetEntry(u.CurrentPath) is null).ToList())
+        {
+            Forget(u);
+            if (u.Request.ItemId is null && _uploads.All(o => o.CurrentPath != u.CurrentPath)) _engine.ReleaseClaim(u.CurrentPath);
+        }
 
         var candidates = _engine.Locked(() => round.Touched
             .Select(_state.Get).OfType<StateEntry>()
@@ -578,7 +624,7 @@ public sealed class LocalChangeProcessor : IDisposable
             round.Wake(round.Now + RetryDelay);
             return (null, true);
         }
-        var final = _engine.Adopt(path, created, 0, 0);
+        var final = _engine.Adopt(path, created, 0, 0, stampsKnown: true);
         if (final is null) return (null, false);
         foreach (var child in children) round.Creates.Enqueue(RelPath.Rebase(child.Path, path, final));
         return (created.Id, false);
@@ -633,16 +679,17 @@ public sealed class LocalChangeProcessor : IDisposable
 
     // ----- uploads -----
 
-    private sealed record PendingUpload(UploadRequest Request, long Mtime, long Size);
-
     private void Upload(string path, FileEntry local, string? itemId, string? parentId, string? baseEtag)
     {
-        if (_uploads.TryGetValue(path, out var queued) && queued.Request.ItemId == itemId
-            && queued.Mtime == local.ModifiedTicksUtc && queued.Size == local.Size)
+        if (IsExcluded(path)) return; // scratch names are never uploaded
+        var latest = _uploads.LastOrDefault(u => u.CurrentPath == path);
+        if (latest is not null && latest.Request.ItemId == itemId
+            && latest.Mtime == local.ModifiedTicksUtc && latest.Size == local.Size)
             return; // this state is queued already
+        var key = latest?.Request.Key ?? path; // a file keeps its key while it waits (see Requeue)
         var request = itemId is null
-            ? new UploadRequest(path, null, parentId, WindowsNames.ToServer(RelPath.Name(path)), _fullPath(path), null)
-            : new UploadRequest(path, itemId, null, null, _fullPath(path), baseEtag);
+            ? new UploadRequest(key, null, parentId, WindowsNames.ToServer(RelPath.Name(path)), _fullPath(path), null)
+            : new UploadRequest(key, itemId, null, null, _fullPath(path), baseEtag);
         if (itemId is null) _engine.Claim(path);
         try
         {
@@ -650,10 +697,16 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         catch
         {
-            if (itemId is null) _engine.ReleaseClaim(path);
+            if (itemId is null && latest is null) _engine.ReleaseClaim(path);
             throw;
         }
-        _uploads[path] = new PendingUpload(request, local.ModifiedTicksUtc, local.Size);
+        _uploads.Add(_state.AddUpload(request, local.ModifiedTicksUtc, local.Size, path));
+    }
+
+    private void Forget(QueuedUpload upload)
+    {
+        _uploads.Remove(upload);
+        _state.RemoveUpload(upload.Seq);
     }
 
     private void OnUploadCompleted(UploadResult result) => Enqueue(() =>
@@ -664,27 +717,29 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private void Complete(UploadResult result)
     {
-        var path = result.Request.Key;
-        var local = _fs.GetEntry(path);
-        // The uploaded state is the queued one when the file still has it (an older upload of the same key would
-        // differ in size, which is all that can be told).
+        var key = result.Request.Key;
+        var mine = _uploads.Where(u => u.Request.Key == key).ToList();
+        // The completed request: same key and file path, same item (a new file's request may have been pointed at
+        // the uploaded item by the queue), the uploaded size. Older ones of the key are done or were replaced.
         var uploadedSize = (result.ConflictCopy ?? result.Item).Size;
-        var known = _uploads.TryGetValue(path, out var queued) && local is not null
-            && local.ModifiedTicksUtc == queued.Mtime && local.Size == queued.Size && queued.Size == uploadedSize;
-        if (known) _uploads.Remove(path);
-        var (mtime, size) = known ? (queued!.Mtime, queued.Size) : (-1L, -1L);
+        var match = mine.LastOrDefault(u => u.Request.LocalPath == result.Request.LocalPath
+            && (u.Request.ItemId is null || u.Request.ItemId == result.Request.ItemId) && u.Size == uploadedSize);
+        if (match is not null)
+            foreach (var u in mine.Where(u => u.Seq <= match.Seq)) Forget(u);
+        var path = match?.CurrentPath ?? mine.LastOrDefault()?.CurrentPath ?? key;
+        var local = _fs.GetEntry(path);
+        var known = match is not null && local is not null
+            && local.ModifiedTicksUtc == match.Mtime && local.Size == match.Size;
+        var (mtime, size) = known ? (match!.Mtime, match.Size) : (-1L, -1L);
         var item = _view.GetItem(result.Item.Id) ?? ToRecord(result.Item);
 
         if (result.ConflictCopy is not null) _engine.ReloadFromServer(path, item, mtime, size, known);
-        else if (result.Request.ItemId is null) _engine.Adopt(path, item, mtime, size);
+        else if (result.Request.ItemId is null) _engine.Adopt(path, item, mtime, size, known);
         else _engine.CompleteReplace(path, item, mtime, size, known);
 
-        // Changed since: evaluated again (not through Add: the conversion's echo would swallow it).
-        if (!known && local is not null)
-        {
-            lock (_gate) _touched.Add(path);
-            _debouncer.Touch(Key);
-        }
+        // Changed since, and nothing newer queued: evaluated again.
+        if (!known && local is not null && _uploads.All(u => u.Request.Key != key))
+            Add(new LocalChange(LocalChangeKind.Changed, path));
     }
 
     private static ItemRecord ToRecord(SyncItem i) =>

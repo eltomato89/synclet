@@ -1,4 +1,5 @@
 using Microsoft.Data.Sqlite;
+using Synclet.Sync.Core.Engine;
 
 namespace Synclet.Sync.Placeholders;
 
@@ -18,6 +19,13 @@ public sealed record StateEntry(
     long LocalSize,
     long? SyncedVersion,
     bool Populated);
+
+/// <summary>
+/// An upload the processor queued and whose completion it waits for. <see cref="Mtime"/>/<see cref="Size"/> are the
+/// file's state when it was queued; <see cref="CurrentPath"/> is where the file is now (it differs from the request's
+/// path after a folder above it was renamed).
+/// </summary>
+public sealed record QueuedUpload(long Seq, UploadRequest Request, long Mtime, long Size, string CurrentPath);
 
 /// <summary>
 /// The placeholder engine's own SQLite state: which local path belongs to which server item. Paths are
@@ -76,6 +84,10 @@ public sealed class LocalState : IDisposable
               synced_version INTEGER NULL, populated INTEGER NOT NULL DEFAULT 0);
             CREATE UNIQUE INDEX IF NOT EXISTS entries_item ON entries(item_id);
             CREATE TABLE IF NOT EXISTS unconfirmed(item_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS uploads(
+              seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL, item_id TEXT NULL, parent_id TEXT NULL,
+              name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL, mtime INTEGER NOT NULL,
+              size INTEGER NOT NULL, current_path TEXT NOT NULL);
             """);
     }
 
@@ -180,6 +192,45 @@ public sealed class LocalState : IDisposable
             return cmd.ExecuteScalar() is not null;
         }
     }
+
+    // ----- queued uploads -----
+
+    /// <summary>Remembers a queued upload; returns it with its sequence number (later = larger).</summary>
+    public QueuedUpload AddUpload(UploadRequest r, long mtime, long size, string currentPath)
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("""
+                INSERT INTO uploads(key, item_id, parent_id, name, local_path, base_etag, mtime, size, current_path)
+                VALUES($k, $i, $p, $n, $l, $b, $m, $s, $c); SELECT last_insert_rowid()
+                """,
+                [("$k", r.Key), ("$i", r.ItemId), ("$p", r.ParentId), ("$n", r.Name), ("$l", r.LocalPath),
+                 ("$b", r.BaseEtag), ("$m", mtime), ("$s", size), ("$c", currentPath)]);
+            return new QueuedUpload((long)cmd.ExecuteScalar()!, r, mtime, size, currentPath);
+        }
+    }
+
+    /// <summary>All remembered uploads, oldest first.</summary>
+    public IReadOnlyList<QueuedUpload> Uploads()
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd(
+                "SELECT seq, key, item_id, parent_id, name, local_path, base_etag, mtime, size, current_path FROM uploads ORDER BY seq", []);
+            using var r = cmd.ExecuteReader();
+            var list = new List<QueuedUpload>();
+            string? S(int i) => r.IsDBNull(i) ? null : r.GetString(i);
+            while (r.Read())
+                list.Add(new QueuedUpload(r.GetInt64(0), new UploadRequest(r.GetString(1), S(2), S(3), S(4), r.GetString(5), S(6)),
+                    r.GetInt64(7), r.GetInt64(8), r.GetString(9)));
+            return list;
+        }
+    }
+
+    public void RemoveUpload(long seq) => Exec("DELETE FROM uploads WHERE seq=$q", ("$q", seq));
+
+    public void SetUploadPath(long seq, string currentPath) =>
+        Exec("UPDATE uploads SET current_path=$c WHERE seq=$q", ("$c", currentPath), ("$q", seq));
 
     public void SetPopulated(string path, bool populated) =>
         Exec("UPDATE entries SET populated=$v WHERE path=$p", ("$v", populated ? 1 : 0), ("$p", path));

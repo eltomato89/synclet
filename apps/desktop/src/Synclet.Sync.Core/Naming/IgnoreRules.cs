@@ -24,7 +24,8 @@ public static class IgnoreRules
 
     /// <summary>
     /// Transient local files that must not be uploaded although the server would accept the name
-    /// (GIO/LibreOffice/Office scratch files, editor backups).
+    /// (GIO/LibreOffice/Office scratch files, editor backups). Word saves through <c>~WRD0000.tmp</c>/<c>~WRL0001.tmp</c>
+    /// (any <c>~WR?…tmp</c>), Excel through 8 hex digits without extension or with <c>.tmp</c>.
     /// </summary>
     public static bool IsTemporary(string name)
     {
@@ -33,7 +34,25 @@ public static class IgnoreRules
         if (name.StartsWith(".~lock.", StringComparison.Ordinal) && name.EndsWith('#')) return true;
         if (name.StartsWith("~$", StringComparison.Ordinal)) return true;
         if (IsLibreOfficeTemp(name)) return true;
+        if (IsWordTemp(name)) return true;
+        if (IsExcelTemp(name)) return true;
         return false;
+    }
+
+    // "~WR" + at least one character + ".tmp" (~WRD, ~WRF, ~WRL …), any case.
+    private static bool IsWordTemp(string name) =>
+        name.Length > 7
+        && name.StartsWith("~WR", StringComparison.OrdinalIgnoreCase)
+        && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase);
+
+    // Exactly 8 hex digits, without extension or with ".tmp".
+    private static bool IsExcelTemp(string name)
+    {
+        var stem = name.Length == 12 && name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ? name.AsSpan(0, 8) : name.AsSpan();
+        if (stem.Length != 8) return false;
+        foreach (var c in stem)
+            if (!char.IsAsciiHexDigit(c)) return false;
+        return true;
     }
 
     // LibreOffice writes "lu<digits/letters>.tmp" while saving.

@@ -1,8 +1,10 @@
 namespace Synclet.Sync.Placeholders;
 
 /// <summary>
-/// Paths the sync itself is about to change locally (moves, deletes, reverts, conversions…). Windows reports those
-/// changes back as local events; <see cref="LocalChangeProcessor"/> drops an event whose path and kind were expected.
+/// Paths the sync itself is about to create, delete or move locally. Windows reports those changes back as local
+/// events; <see cref="LocalChangeProcessor"/> drops an event whose path and kind were expected. <c>Changed</c> events
+/// are never expected: the processor compares mtime and size, so an echoed one costs nothing, and a user's edit
+/// right after a sync operation must never be lost.
 /// Each expectation absorbs one event and lapses after <see cref="Ttl"/>, so a later user change on the same path is
 /// seen. Thread-safe.
 /// </summary>
@@ -52,7 +54,7 @@ public sealed class LocalEchoes(TimeProvider time)
     }
 }
 
-/// <summary>Marks every path an <see cref="IPlaceholderProvider"/> call touches as an expected echo, then forwards it.</summary>
+/// <summary>Marks the paths an <see cref="IPlaceholderProvider"/> create, delete or move touches as expected echoes, then forwards it.</summary>
 internal sealed class EchoMarkingPlaceholders(IPlaceholderProvider inner, LocalEchoes echoes) : IPlaceholderProvider
 {
     public void Create(string parentPath, PlaceholderInfo info)
@@ -63,7 +65,6 @@ internal sealed class EchoMarkingPlaceholders(IPlaceholderProvider inner, LocalE
 
     public void Update(string path, PlaceholderInfo info, bool dehydrate)
     {
-        echoes.Expect(path, LocalChangeKind.Changed);
         inner.Update(path, info, dehydrate);
     }
 
@@ -82,25 +83,21 @@ internal sealed class EchoMarkingPlaceholders(IPlaceholderProvider inner, LocalE
 
     public void Revert(string path)
     {
-        echoes.Expect(path, LocalChangeKind.Changed);
         inner.Revert(path);
     }
 
     public void ConvertToPlaceholder(string path, PlaceholderInfo info)
     {
-        echoes.Expect(path, LocalChangeKind.Changed);
         inner.ConvertToPlaceholder(path, info);
     }
 
     public void SetReadOnly(string path, bool readOnly)
     {
-        echoes.Expect(path, LocalChangeKind.Changed);
         inner.SetReadOnly(path, readOnly);
     }
 
     public void SetInSync(string path, bool inSync)
     {
-        echoes.Expect(path, LocalChangeKind.Changed);
         inner.SetInSync(path, inSync);
     }
 }

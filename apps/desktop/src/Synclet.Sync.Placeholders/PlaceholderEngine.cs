@@ -75,6 +75,9 @@ public sealed class PlaceholderEngine : ISyncHost
     /// <summary>A change could not be applied locally (file locked, access denied, any other error). Arguments: item id, the error.</summary>
     public event Action<string, Exception>? ApplyFailed;
 
+    /// <summary>The spaces were applied (<see cref="OnSpacesChanged"/>); raised after the lock was released.</summary>
+    public event Action<IReadOnlyList<SpaceView>>? SpacesApplied;
+
     /// <summary>Applies the runtime's current spaces (call once at startup; later updates arrive as callbacks).</summary>
     public void RefreshSpaces() => OnSpacesChanged(_runtime.GetSpaceViews());
 
@@ -162,6 +165,7 @@ public sealed class PlaceholderEngine : ISyncHost
         {
             Raise(batch);
         }
+        SpacesApplied?.Invoke(spaces);
     }
 
     public void OnRemoteChanged(IReadOnlyList<ItemChange> changes)
@@ -172,11 +176,20 @@ public sealed class PlaceholderEngine : ISyncHost
             lock (_lock)
             {
                 var readOnly = ReadOnlySpaces();
+                // A move to another space can arrive as a delete (old space) plus an upsert (new space) of the same
+                // id: that is a move, the local item (and its content) moves along.
+                var upserted = changes.Where(c => c.New is not null).Select(c => c.New!.Id).ToHashSet(StringComparer.Ordinal);
+                var deleted = new Dictionary<string, ItemRecord>(StringComparer.Ordinal);
                 foreach (var c in changes)
-                    if (c.New is null && c.Old is not null) batch.PendingRemovals.Add(c.Old.Id);
+                    if (c.New is null && c.Old is { } gone)
+                    {
+                        deleted.TryAdd(gone.Id, gone);
+                        if (!upserted.Contains(gone.Id)) batch.PendingRemovals.Add(gone.Id);
+                    }
                 foreach (var c in changes)
                 {
-                    if (c.New is { } now) Guard(now.Id, batch, () => ApplyUpsert(c.Old, now, readOnly, batch));
+                    if (c.New is { } now)
+                        Guard(now.Id, batch, () => ApplyUpsert(c.Old ?? deleted.GetValueOrDefault(now.Id), now, readOnly, batch));
                     else if (c.Old is { } gone && batch.PendingRemovals.Remove(gone.Id))
                         Guard(gone.Id, batch, () => RemoveItem(gone.Id, batch));
                 }
@@ -449,6 +462,17 @@ public sealed class PlaceholderEngine : ISyncHost
         lock (_lock) _claims.TryAdd(path, []);
     }
 
+    /// <summary>The claimed item moved (a folder above it was renamed); remote items skipped for it stay skipped.</summary>
+    internal void MoveClaim(string from, string to)
+    {
+        lock (_lock)
+        {
+            if (from == to || !_claims.Remove(from, out var skipped)) return;
+            if (_claims.TryGetValue(to, out var existing)) existing.AddRange(skipped);
+            else _claims[to] = skipped;
+        }
+    }
+
     /// <summary>The upload of <paramref name="path"/> gave up or the item went away: skipped remote items get their placeholders.</summary>
     internal void ReleaseClaim(string path) => Run(batch =>
     {
@@ -456,24 +480,26 @@ public sealed class PlaceholderEngine : ISyncHost
     });
 
     /// <summary>
-    /// The new local item at <paramref name="path"/> is now <paramref name="item"/> on the server: converts it to an
-    /// in-sync placeholder (renamed to the server's name if that differs) and stores it with the given stamps (the
-    /// file's state when the upload was queued). A placeholder the engine made for the item meanwhile is removed.
-    /// Returns the final path, or null when the local item is gone.
+    /// The new local item at <paramref name="path"/> is now <paramref name="item"/> on the server: stores it with the
+    /// given stamps (the file's state when the upload was queued; renamed to the server's name if that differs) and
+    /// converts it to an in-sync placeholder. <paramref name="stampsKnown"/> false (the file changed since, or the
+    /// uploaded state is unknown): stored as dirty and left a regular file, so Windows never takes content for synced
+    /// that is not on the server; its next upload converts it. A placeholder the engine made for the item meanwhile is
+    /// removed. Returns the final path, or null when the local item is gone.
     /// </summary>
-    internal string? Adopt(string path, ItemRecord item, long mtime, long size)
+    internal string? Adopt(string path, ItemRecord item, long mtime, long size, bool stampsKnown)
     {
         string? result = null;
         Run(batch =>
         {
             _claims.Remove(path, out var skipped);
-            Guard(item.Id, batch, () => result = AdoptLocked(path, item, mtime, size, batch));
+            Guard(item.Id, batch, () => result = AdoptLocked(path, item, mtime, size, stampsKnown || item.IsFolder, batch));
             ReapplySkipped(skipped, item.Id, batch);
         });
         return result;
     }
 
-    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, Batch batch)
+    private string? AdoptLocked(string path, ItemRecord item, long mtime, long size, bool stampsKnown, Batch batch)
     {
         var local = _fs.GetEntry(path);
         if (local is null || local.IsFolder != item.IsFolder) return null;
@@ -497,7 +523,9 @@ public sealed class PlaceholderEngine : ISyncHost
                 (path, name) = (to, wanted);
             }
         }
-        _ph.ConvertToPlaceholder(path, ToInfo(item, name, ReadOnlySpaces().Contains(item.SpaceId)));
+        if (stampsKnown && _fs.GetEntry(path) is { } now && (item.IsFolder || (now.ModifiedTicksUtc == mtime && now.Size == size)))
+            _ph.ConvertToPlaceholder(path, ToInfo(item, name, ReadOnlySpaces().Contains(item.SpaceId)));
+        else (mtime, size) = (-1, -1);
         _state.Upsert(new StateEntry(path, item.Id, name, item.Name, item.IsFolder, item.IsFolder ? 0 : mtime,
             item.IsFolder ? 0 : size, item.IsFolder ? null : item.Version, item.IsFolder));
         _state.Confirm(item.Id);
@@ -515,6 +543,11 @@ public sealed class PlaceholderEngine : ISyncHost
         {
             var entry = _state.Get(path) is { } e && e.ItemId == item.Id ? e : _state.GetByItem(item.Id);
             if (entry is null || entry.IsFolder) return;
+            // The remote change of this version came first and found the file clean (it holds what was uploaded):
+            // already applied, with the file's current stamps.
+            if (entry.SyncedVersion == item.Version && _fs.GetEntry(entry.Path) is { } same
+                && same.ModifiedTicksUtc == entry.LocalMtime && same.Size == entry.LocalSize)
+                return;
             var clean = stampsKnown && _fs.GetEntry(entry.Path) is { } local
                 && local.ModifiedTicksUtc == mtime && local.Size == size;
             _state.Upsert(entry with
