@@ -3,6 +3,9 @@
 # (tracked and untracked-but-not-ignored files, so uncommitted work can be tested):
 #   apps/desktop/scripts/windows-remote.sh test [dotnet test args]
 #   apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+#   apps/desktop/scripts/windows-remote.sh integration [dotnet test args]
+#       Cloud Files tests (Synclet.Sync.Windows.Tests) in the user's interactive session (build.ps1 -Task integration);
+#       the user must be logged on at the server
 #   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
 #   apps/desktop/scripts/windows-remote.sh setup     (installer; arrives in Task 8)
 # SKIP_TESTS=1 skips the test run before publish.
@@ -41,6 +44,16 @@ case "$cmd" in
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
     ssh "$host" "Set-Location '$dest\\apps\\desktop'; dotnet test$args; exit \$LASTEXITCODE"
     ;;
+  integration)
+    ship
+    # The dotnet test arguments travel base64-encoded (newline-joined), so no quoting has to survive two shells.
+    b64=""
+    if [ $# -gt 0 ]; then
+      joined="$(printf '%s\n' "$@")"
+      b64=" -TestArgs64 $(printf '%s' "$joined" | base64 | tr -d '\n')"
+    fi
+    ssh "$host" "Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task integration$b64; exit \$LASTEXITCODE"
+    ;;
   publish)
     ship
     skip=""
@@ -56,7 +69,7 @@ case "$cmd" in
     exit 1
     ;;
   *)
-    echo "usage: $0 test [dotnet test args] | publish | setup" >&2
+    echo "usage: $0 test [dotnet test args] | integration [dotnet test args] | publish | setup" >&2
     exit 2
     ;;
 esac
