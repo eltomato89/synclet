@@ -28,6 +28,9 @@ namespace Synclet.Sync.Placeholders;
 /// back, deleted items restored) or stays local; both are reported through <see cref="Problem"/>. Events for paths
 /// the sync itself changed (<see cref="PlaceholderEngine.Echoes"/>) are dropped. An upload that ended in a conflict
 /// (its content became a conflict copy, which arrives as a remote change) reloads the server version into the file.
+/// An upload the queue gave up (<see cref="IAccountActions.UploadFailed"/>) is forgotten, its claim released and
+/// reported (<see cref="LocalProblemCodes.UploadForbidden"/> for 403, else <see cref="LocalProblemCodes.UploadFailed"/>);
+/// the file stays as it is, and its next local change (or the startup scan) tries again.
 /// </summary>
 /// <remarks>
 /// <b>Contract with the runtime:</b> <see cref="IAccountActions.UploadCompleted"/> is raised synchronously inside the
@@ -142,6 +145,7 @@ public sealed class LocalChangeProcessor : IDisposable
         _engine.SpacesApplied += Policy.SetSpaces;
         _engine.LocalMoveWins += OnLocalMoveWins;
         _actions.UploadCompleted += OnUploadCompleted;
+        _actions.UploadFailed += OnUploadFailed;
         if (_touched.Count > 0) _debouncer.Touch(Key);
     }
 
@@ -223,6 +227,7 @@ public sealed class LocalChangeProcessor : IDisposable
             _disposed = true;
         }
         _actions.UploadCompleted -= OnUploadCompleted;
+        _actions.UploadFailed -= OnUploadFailed;
         _engine.SpacesApplied -= Policy.SetSpaces;
         _engine.LocalMoveWins -= OnLocalMoveWins;
         _debouncer.Dispose();
@@ -881,6 +886,43 @@ public sealed class LocalChangeProcessor : IDisposable
     }
 
     private void OnUploadCompleted(UploadResult result) => Enqueue(() => CompleteAsync(result));
+
+    /// <summary>
+    /// The queue gave <paramref name="request"/> up. The newest remembered request of its key is read right away (on
+    /// the queue's thread): the queue checked that no newer request replaced the failed one, so requests remembered
+    /// later (a save during the round that is running now) are newer and are kept.
+    /// </summary>
+    private void OnUploadFailed(UploadRequest request, SyncApiException error)
+    {
+        var key = request.Key;
+        var newest = _state.Uploads().Where(u => u.Request.Key == key).Select(u => u.Seq).DefaultIfEmpty(long.MinValue).Max();
+        Enqueue(() =>
+        {
+            Failed(key, newest, error);
+            return Task.CompletedTask;
+        });
+    }
+
+    /// <summary>
+    /// Forgets the requests of <paramref name="key"/> up to <paramref name="newest"/> and releases the claims of their
+    /// files. The file itself is never touched. Reported once, unless a newer request of the key still runs (it is
+    /// reported on its own when it fails too).
+    /// </summary>
+    private void Failed(string key, long newest, SyncApiException error)
+    {
+        _suspect.Remove(key);
+        _polls.Remove(key);
+        // Its file moved where it may not sync: that was reported then, and nothing reached the server.
+        if (_orphaned.Remove(key)) _orphanSuspect.Remove(key);
+        var failed = _uploads.Where(u => u.Request.Key == key && u.Seq <= newest).ToList();
+        if (failed.Count == 0) return;
+        foreach (var u in failed) Forget(u);
+        foreach (var path in failed.Where(u => u.Request.ItemId is null).Select(u => u.CurrentPath).Distinct(StringComparer.Ordinal))
+            if (_uploads.All(o => o.CurrentPath != path)) _engine.ReleaseClaim(path);
+        if (_uploads.Any(u => u.Request.Key == key)) return;
+        Report(failed[^1].CurrentPath, error.Status == HttpStatusCode.Forbidden
+            ? LocalProblemCodes.UploadForbidden : LocalProblemCodes.UploadFailed);
+    }
 
     /// <summary>A remote rename/move was overridden by a pending local move: reported on the round chain.</summary>
     private void OnLocalMoveWins(string path) => Enqueue(() =>

@@ -50,4 +50,8 @@ public static class LocalProblemCodes
     public const string LocalMoveWins = "local_move_wins";
     /// <summary>The server refused to create a folder; it stays local.</summary>
     public const string CreateFailed = "create_failed";
+    /// <summary>The server refused the upload (403): the file stays local; its next change tries again.</summary>
+    public const string UploadForbidden = "upload_forbidden";
+    /// <summary>The upload was given up (refused or retries exhausted): the file stays local; its next change tries again.</summary>
+    public const string UploadFailed = "upload_failed";
 }
