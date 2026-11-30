@@ -35,7 +35,7 @@ function Get-MsbuildFlags([string[]]$DotnetArgs) {
     if ($DotnetArgs[0] -eq 'test') { return @('-p:UseSharedCompilation=false') }
     return @('-nodeReuse:false', '-p:UseSharedCompilation=false')
 }
-function Test-NodeCrash([string]$Text) { return $Text -match 'MSB4166' }
+function Test-NodeCrash([string]$Text) { return $Text -match '(?m)error MSB4166:' }
 function Invoke-Dotnet([string[]]$DotnetArgs) {
     for ($attempt = 1; $attempt -le 2; $attempt++) {
         if ($attempt -eq 1 -and $env:SYNCLET_FAKE_MSB4166 -eq '1') {
@@ -45,7 +45,9 @@ function Invoke-Dotnet([string[]]$DotnetArgs) {
         }
         else {
             $lines = New-Object System.Collections.Generic.List[string]
-            & dotnet @DotnetArgs @(Get-MsbuildFlags $DotnetArgs) 2>&1 | ForEach-Object { $l = "$_"; Write-Host $l; $lines.Add($l) }
+            # Flags go right after the verb, so a `--` separator in the user's arguments stays intact.
+            $full = @($DotnetArgs[0]) + @(Get-MsbuildFlags $DotnetArgs) + @($DotnetArgs | Select-Object -Skip 1)
+            & dotnet @full 2>&1 | ForEach-Object { $l = "$_"; Write-Host $l; $lines.Add($l) }
             $code = $LASTEXITCODE
         }
         if ($code -eq 0 -or $attempt -eq 2 -or -not (Test-NodeCrash ($lines -join "`n"))) { return $code }

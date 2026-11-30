@@ -89,7 +89,7 @@ apps/desktop/scripts/windows-remote.sh integration         # Cloud Files tests i
 apps/desktop/scripts/windows-remote.sh publish             # self-contained win-x64 into apps/desktop/out/windows/
 ```
 
-The build server occasionally loses MSBuild child nodes (`MSB4166`). `build.ps1` therefore runs every `dotnet build/test/publish` without node reuse (`-nodeReuse:false`, for `test` via `MSBUILDDISABLENODEREUSE=1` because Microsoft.Testing.Platform rejects the switch) and with `-p:UseSharedCompilation=false`; if the output still contains `MSB4166`, the same command is run exactly once more (the second run's exit code counts, and the log says so). `SYNCLET_FAKE_MSB4166=1` simulates the crash on the first attempt to test that path.
+The build server occasionally loses MSBuild child nodes (`MSB4166`). `build.ps1` therefore runs every `dotnet build/test/publish` without node reuse (`-nodeReuse:false`, for `test` via `MSBUILDDISABLENODEREUSE=1` because Microsoft.Testing.Platform rejects the switch) and with `-p:UseSharedCompilation=false`; if the output still contains an `error MSB4166:` line, the same command is run exactly once more (the second run's exit code counts, and the log says so). `SYNCLET_FAKE_MSB4166=1` simulates the crash on the first attempt of each dotnet call to test that path.
 
 The result of `publish` runs without an installed .NET runtime (`Synclet.exe`). The installer is built from `packaging/windows` (Inno Setup 6); see the `setup` task of `windows-remote.sh`. The installer is unsigned until a code-signing decision is made.
 

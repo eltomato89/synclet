@@ -8,9 +8,9 @@
 #       the user must be logged on at the server
 #   apps/desktop/scripts/windows-remote.sh publish   (self-contained publish, copied to apps/desktop/out/windows/)
 #   apps/desktop/scripts/windows-remote.sh setup     (publish + Inno Setup installer, copied to apps/desktop/out/windows/Synclet-Setup-<version>.exe)
+# Every dotnet call runs without MSBuild node reuse and is retried once on MSB4166 (build.ps1).
+# SYNCLET_FAKE_MSB4166=1 is forwarded and simulates that crash on the first attempt of each dotnet call.
 # SYNCLET_LIVE_URL and SYNCLET_LIVE_TOKEN are forwarded to `test` when set (live server tests).
-# Every dotnet call runs without MSBuild node reuse and is retried once on MSB4166 (build.ps1); SYNCLET_FAKE_MSB4166=1
-# is forwarded to simulate that crash on the first attempt.
 # SKIP_TESTS=1 skips the test run before publish and setup.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
 # worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
@@ -48,7 +48,8 @@ case "$cmd" in
     b64=""
     if [ $# -gt 0 ]; then
       joined="$(printf '%s\n' "$@")"
-      b64=" -TestArgs64 $(printf '%s' "$joined" | base64 | tr -d '\n')"
+      enc="$(printf '%s' "$joined" | base64 | tr -d '\n')"
+      if [ -n "$enc" ]; then b64=" -TestArgs64 $enc"; fi
     fi
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
     # SYNCLET_LIVE_URL / SYNCLET_LIVE_TOKEN (live server tests) are forwarded when set.
@@ -64,7 +65,8 @@ case "$cmd" in
     b64=""
     if [ $# -gt 0 ]; then
       joined="$(printf '%s\n' "$@")"
-      b64=" -TestArgs64 $(printf '%s' "$joined" | base64 | tr -d '\n')"
+      enc="$(printf '%s' "$joined" | base64 | tr -d '\n')"
+      if [ -n "$enc" ]; then b64=" -TestArgs64 $enc"; fi
     fi
     ssh "$host" "${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task integration$b64; exit \$LASTEXITCODE"
     ;;
