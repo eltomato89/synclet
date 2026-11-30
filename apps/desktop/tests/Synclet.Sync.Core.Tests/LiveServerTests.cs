@@ -59,7 +59,11 @@ public sealed class LiveServerTests : IAsyncLifetime
         for (var attempt = 0; attempt < 20; attempt++)
         {
             using var list = await SendAsync(HttpMethod.Get, "trash");
-            if (list.StatusCode != HttpStatusCode.OK) return;
+            if (list.StatusCode != HttpStatusCode.OK)
+            {
+                Console.Error.WriteLine($"warning: GET /api/trash answered {(int)list.StatusCode}; test trash entries not purged");
+                return;
+            }
             using var doc = JsonDocument.Parse(await list.Content.ReadAsStringAsync(Ct));
             var busy = false;
             foreach (var e in doc.RootElement.EnumerateArray())
@@ -154,11 +158,12 @@ public sealed class LiveServerTests : IAsyncLifetime
         Assert.Equal(v2, await DownloadAllAsync(created.Id));
 
         // Range download.
-        // Shortly after a write the server may still answer If-Range with the whole file (observed up to ~2 s);
-        // the client reports that as range_ignored, the caller refetches the metadata and asks again.
+        // Known follow-up: right after a replace the server may answer If-Range with the whole file (200), because the
+        // stat cache of a Docker Desktop bind mount makes onDiskMatchesRow false (apps/server/src/sync/http-content.ts).
+        // The client reports that as range_ignored; the caller refetches the metadata and asks again. Anything else fails at once.
         var etag = replaced.ContentEtag;
         using var part = new MemoryStream();
-        for (var attempt = 0; ; attempt++)
+        for (var attempt = 1; ; attempt++)
         {
             part.SetLength(0);
             try
@@ -166,7 +171,7 @@ public sealed class LiveServerTests : IAsyncLifetime
                 Assert.Equal(3, await _api.DownloadAsync(created.Id, part, 8, 3, etag, null, Ct));
                 break;
             }
-            catch (SyncApiException e) when (e.Code == SyncErrorCodes.RangeIgnored && attempt < 20)
+            catch (SyncApiException e) when (e.Code == SyncErrorCodes.RangeIgnored && attempt < 5)
             {
                 await Task.Delay(500, Ct);
                 etag = (await _api.GetItemAsync(created.Id, Ct)).ContentEtag;
@@ -191,20 +196,27 @@ public sealed class LiveServerTests : IAsyncLifetime
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
         cts.CancelAfter(TimeSpan.FromSeconds(60));
         var connected = new TaskCompletionSource();
-        var changed = new TaskCompletionSource<Stopwatch>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Stopwatch? sw = null;
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        long baseline = long.MaxValue; // events only count once it is set to the cursor read right before the write
 
         var reader = Task.Run(async () =>
         {
             await foreach (var e in events.RunAsync(cts.Token))
             {
                 if (e is SyncEvent.Hello) connected.TrySetResult();
-                else if (e is SyncEvent.Changes && sw != null) { changed.TrySetResult(sw); return; }
+                else if (e is SyncEvent.Changes c && c.Space == SyncIds.PersonalSpace && long.Parse(c.Cursor) > Interlocked.Read(ref baseline))
+                {
+                    changed.TrySetResult();
+                    return;
+                }
             }
         }, cts.Token);
 
         await connected.Task.WaitAsync(TimeSpan.FromSeconds(15), Ct);
-        sw = Stopwatch.StartNew();
+        // Let the events of the setup folder settle (coalesced to one per 250 ms), then take the cursor.
+        await Task.Delay(1000, Ct);
+        Interlocked.Exchange(ref baseline, long.Parse(await _api.GetCursorAsync(SyncIds.PersonalSpace, Ct)));
+        var sw = Stopwatch.StartNew();
         await _api.CreateFolderAsync(folder.Id, "ereignis", OnConflict.Fail, Ct);
         var winner = await Task.WhenAny(changed.Task, Task.Delay(TimeSpan.FromSeconds(3), Ct));
         sw.Stop();
