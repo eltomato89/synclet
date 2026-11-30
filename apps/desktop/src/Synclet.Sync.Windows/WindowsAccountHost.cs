@@ -886,6 +886,12 @@ internal sealed class RuntimeAdapter(SyncAccountRuntime runtime) : IAccountView,
         remove => runtime.UploadCompleted -= value;
     }
 
+    public event Action<UploadRequest, SyncApiException>? UploadFailed
+    {
+        add => runtime.UploadFailed += value;
+        remove => runtime.UploadFailed -= value;
+    }
+
     public Task PinAsync(string itemId, CancellationToken ct = default) => runtime.PinAsync(itemId, ct);
 
     public void Unpin(string itemId) => runtime.Unpin(itemId);

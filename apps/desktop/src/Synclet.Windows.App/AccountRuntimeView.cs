@@ -71,6 +71,7 @@ internal sealed class AccountRuntimeView : IAccountRuntimeView
         lock (_lock) _host = host;
         host.Runtime.StatusChanged += _ => Raise();
         host.Problem += AddLocalProblem;
+        host.Runtime.UploadCompleted += result => UploadSucceeded(result.Request.LocalPath);
         _started.TrySetResult(host);
         Raise();
     }
@@ -104,6 +105,19 @@ internal sealed class AccountRuntimeView : IAccountRuntimeView
     /// is an info ("Info: …"), never an error: host problems do not change the account's state.
     /// </summary>
     public void AddLocalProblem(LocalProblem problem) => AddProblem(ToSyncProblem(problem, RootPath, _time.GetUtcNow()));
+
+    /// <summary>
+    /// A file at <paramref name="localPath"/> (a full path) was uploaded: an earlier failed upload of it
+    /// (<see cref="LocalProblemCodes.UploadFailed"/>, <see cref="LocalProblemCodes.UploadForbidden"/>) is no longer shown.
+    /// </summary>
+    internal void UploadSucceeded(string localPath)
+    {
+        int removed;
+        lock (_lock)
+            removed = _extra.RemoveAll(p => p.Code is LocalProblemCodes.UploadFailed or LocalProblemCodes.UploadForbidden
+                && string.Equals(p.Path, localPath, StringComparison.OrdinalIgnoreCase));
+        if (removed > 0) Raise();
+    }
 
     internal static SyncProblem ToSyncProblem(LocalProblem problem, string rootPath, DateTimeOffset at)
     {

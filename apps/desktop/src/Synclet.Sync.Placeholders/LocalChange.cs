@@ -55,4 +55,8 @@ public static class LocalProblemCodes
     /// where they are, as local files (one problem per kept path, reported once).
     /// </summary>
     public const string SpaceRemovedLocalFiles = "space_removed_local_files";
+    /// <summary>The server refused the upload (403): the file stays local; its next change tries again.</summary>
+    public const string UploadForbidden = "upload_forbidden";
+    /// <summary>The upload was given up (refused or retries exhausted): the file stays local; its next change tries again.</summary>
+    public const string UploadFailed = "upload_failed";
 }

@@ -549,6 +549,26 @@ public sealed class WindowsAppTests : IAsyncLifetime
         lock (raised) Assert.Contains(raised, s => s.Problems.Count == 2);
     }
 
+    [Fact]
+    public void Successful_upload_clears_the_failed_upload_problem_of_its_file()
+    {
+        var view = new AccountRuntimeView(Root, TimeProvider.System);
+        view.AddLocalProblem(new LocalProblem($"{Personal}/a.txt", LocalProblemCodes.UploadForbidden));
+        view.AddLocalProblem(new LocalProblem($"{Personal}/a.txt", LocalProblemCodes.CreateFailed));
+        view.AddLocalProblem(new LocalProblem($"{Personal}/b.txt", LocalProblemCodes.UploadFailed));
+        var raised = 0;
+        view.StatusChanged += _ => raised++;
+
+        view.UploadSucceeded(Path.Combine(Root, Personal, "A.TXT")); // Windows paths ignore case
+
+        Assert.Equal(
+            [(Path.Combine(Root, Personal, "b.txt"), LocalProblemCodes.UploadFailed), (Path.Combine(Root, Personal, "a.txt"), LocalProblemCodes.CreateFailed)],
+            view.Status.Problems.Select(p => (p.Path, p.Code)));
+        Assert.Equal(1, raised);
+        view.UploadSucceeded(Path.Combine(Root, Personal, "c.txt"));
+        Assert.Equal(1, raised); // nothing to clear: no status change
+    }
+
     // ------------------------------------------------------------ start, quit, broken state (fake host starter)
 
     [Fact]
