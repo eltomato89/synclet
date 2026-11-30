@@ -1,6 +1,6 @@
 # Synclet desktop clients (Linux, Windows)
 
-Work in progress. The Linux client will show your Synclet files and spaces as an on-demand file system
+Work in progress (Windows: preview). The Linux client will show your Synclet files and spaces as an on-demand file system
 (FUSE), the Windows client through the Cloud Files API. Both share one .NET 10 core.
 See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 
@@ -19,7 +19,8 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
 | `tests/Synclet.Sync.Placeholders.Tests`, `tests/Synclet.Desktop.UI.Tests` | Platform-neutral; run on Linux and Windows |
 | `tests/Synclet.Sync.Windows.Tests` | Windows only |
-| `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`) |
+| `packaging/windows/` | `build.ps1` (Windows build tasks `test`, `publish`, `integration`) and the installer |
+| `docs/windows-checklist.md` | Manual Explorer checklist for the Windows client (German) |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
 ## Using the core
@@ -51,6 +52,7 @@ exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (defau
 
 ```bash
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
+SYNCLET_LIVE_URL=... SYNCLET_LIVE_TOKEN=... apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests --filter-class '*LiveServerTests'
 apps/desktop/scripts/windows-remote.sh integration   # Synclet.Sync.Windows.Tests in the logged-on user's desktop session (scheduled task)
 apps/desktop/scripts/windows-remote.sh publish   # self-contained win-x64 publish into apps/desktop/out/windows/ (SKIP_TESTS=1 skips the tests)
 ```
@@ -59,6 +61,31 @@ The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not buil
 neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.
 
 CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution).
+
+## Windows client
+
+Build, test and publish go through `packaging/windows/build.ps1` (on Windows) or `scripts/windows-remote.sh` (from a Mac or Linux machine, against the build server):
+
+```bash
+apps/desktop/scripts/windows-remote.sh test                # whole solution
+apps/desktop/scripts/windows-remote.sh integration         # Cloud Files tests in the logged-on user's session
+apps/desktop/scripts/windows-remote.sh publish             # self-contained win-x64 into apps/desktop/out/windows/
+```
+
+The result of `publish` runs without an installed .NET runtime (`Synclet.exe`). The installer is built from `packaging/windows` (Inno Setup 6); see the `setup` task of `windows-remote.sh`. The installer is unsigned until a code-signing decision is made.
+
+Where things live on a Windows machine:
+
+| What | Where |
+| --- | --- |
+| Sync folder per account | `%USERPROFILE%\Synclet – <user>@<host>` (Sync-Root-ID `Synclet!<SID>!<Key16>`) |
+| Logs (one file per day, 14 days) | `%LOCALAPPDATA%\Synclet\logs\synclet-YYYYMMDD.log` (`%TEMP%\Synclet-logs` if that is not writable) |
+| Accounts and state | `%LOCALAPPDATA%\Synclet\` |
+| Device tokens (DPAPI, current user) | `%LOCALAPPDATA%\Synclet\tokens\<Key16>.bin` |
+| Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Synclet` |
+| Sign-out backup | `%USERPROFILE%\Synclet – Gesichert <date time>` |
+
+Explorer behaviour (icons, context menu, progress bar, Word and Excel) cannot be tested automatically: follow [docs/windows-checklist.md](docs/windows-checklist.md) at a Windows machine. The live server tests also run on the build server: start the throwaway stack on your machine bound to its LAN address, set `SYNCLET_LIVE_URL=http://<LAN IP>:<port>` (`ServerUrl` allows plain `http` only for private IPv4 addresses) and `SYNCLET_LIVE_TOKEN`, and pass them to `windows-remote.sh test` as above, which forwards both variables.
 
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
 

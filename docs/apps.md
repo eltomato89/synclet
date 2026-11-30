@@ -31,3 +31,16 @@ Build, tests, signing and notarization, plus the manual Finder checklist: [apps/
 The Android app (`apps/android`, Android 10 or later, phone and tablet) is a native Kotlin/Compose app without Google services. Besides browsing, previewing, searching and sharing in the app, Synclet appears in the system file dialog and the Files app, and **Share → Synclet** saves files and links from any app. Sign-in goes through the browser ([App login](#app-login)), so SSO works. Uploads are resumable (tus) and continue in the background.
 
 Install it from [Google Play](https://play.google.com/store/apps/details?id=tech.jensk.synclet), or install the signed APK from the [latest release](https://github.com/eltomato89/synclet/releases/latest/download/Synclet.apk) (`Synclet.apk`). The two are signed differently, so one cannot update the other; to switch, uninstall first. Build, tests, the manual device checklist and the release steps: [apps/android/README.md](../apps/android/README.md).
+
+## Windows client (preview)
+
+Status: **Vorschau** (preview). The app is built and tested, but the manual Explorer checks are not finished yet ([checklist](../apps/desktop/docs/windows-checklist.md)), the installer is unsigned and there is no auto-update. Windows 10 2004 (19041) or later, 64-bit.
+
+- **Explorer:** each account appears in the navigation pane as "Synclet – `<user>@<host>`" (folder `%USERPROFILE%\Synclet – <user>@<host>`). Inside it is one folder per space. Files are placeholders (Cloud Files API, like OneDrive): they download when you open them, and folders load when you first open them. The account level itself is read-only.
+- **Offline use:** "Always keep on this device" on a file or folder keeps it downloaded (folders including new files); "Free up space" turns it back into a cloud file. Freeing a file inside a kept folder removes the pin from that folder as a whole.
+- **Sign-in:** through the browser ([App login](#app-login), loopback redirect, client ID `windows`), so SSO works. The device token is stored with DPAPI for the current user only.
+- **Saving:** Word, Excel and editors that save through temporary files produce one version, not several files. Temporary and system files (`~$…`, `*.tmp`, `desktop.ini`) are never uploaded. Names Windows cannot represent are mapped and shown reversibly.
+- **Sign-out:** unsynced files are copied to `%USERPROFILE%\Synclet – Gesichert <date time>`. If that is not possible, the folder is kept with its files and the app tells you where.
+- **More:** tray icon with status and recent problems, several accounts, autostart (`HKCU\...\Run`), German and English by system language, light and dark mode. One instance per user.
+
+Logs are in `%LOCALAPPDATA%\Synclet\logs\` (14 days). Build, tests, installer and live tests: [apps/desktop/README.md](../apps/desktop/README.md).
