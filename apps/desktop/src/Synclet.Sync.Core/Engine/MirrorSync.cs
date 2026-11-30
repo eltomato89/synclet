@@ -43,6 +43,9 @@ public sealed class MirrorSync
     // Local writes (ApplyAsync) by id, with the write generation; guarded by _commitLock.
     private readonly Dictionary<string, long> _written = new(StringComparer.Ordinal);
     private long _writeGen;
+    // Ids a drain skipped whose refetch has not resolved yet (failed, 503, cancelled, or written locally again);
+    // every later drain refetches them. Guarded by _commitLock.
+    private readonly HashSet<string> _pendingRefetch = new(StringComparer.Ordinal);
 
     public MirrorSync(ISyncApi api, SyncStateDb db, ISyncHost host)
     {
@@ -266,70 +269,101 @@ public sealed class MirrorSync
                 }
             }
         }
-        if (skipped.Count > 0)
+        List<string> refetch;
+        lock (_commitLock)
         {
-            var refetchFailure = await RefetchAsync(skipped, ct).ConfigureAwait(false);
-            failure ??= refetchFailure;
+            _pendingRefetch.UnionWith(skipped);
+            refetch = _pendingRefetch.Order(StringComparer.Ordinal).ToList();
+        }
+        if (refetch.Count > 0)
+        {
+            var refetchFailure = await RefetchAsync(refetch, ct).ConfigureAwait(false);
+            failure ??= refetchFailure; // the drain's own failure first
         }
         failure?.Throw();
     }
 
     /// <summary>
-    /// Fetches the ids a drain skipped because of local writes (at most <see cref="MaxParallelFetches"/> at a time)
-    /// and applies their current server state like drain upserts; <c>404</c> deletes. The same generation rule
-    /// applies: an id written locally again after the refetch began keeps its local state. <c>503</c> leaves an id
-    /// as it is; another failure is returned (the other ids are still applied), auth failures throw.
+    /// Fetches the ids drains skipped because of local writes (<c>_pendingRefetch</c>, at most
+    /// <see cref="MaxParallelFetches"/> at a time) and applies their current server state like drain upserts;
+    /// <c>404</c> deletes. An id is resolved (leaves the pending set) once fetched or 404 and applied. It stays
+    /// pending on any failure, <c>503</c>, cancellation, or when it was written locally again after the refetch
+    /// began (the same generation rule: the local state wins now, the next drain refetches it). Every id is tried;
+    /// what was fetched is applied, then an auth failure throws, cancellation throws, and otherwise the failure of
+    /// the lowest id is returned.
     /// </summary>
-    private async Task<ExceptionDispatchInfo?> RefetchAsync(IReadOnlyCollection<string> ids, CancellationToken ct)
+    private async Task<ExceptionDispatchInfo?> RefetchAsync(IReadOnlyList<string> ids, CancellationToken ct)
     {
         long since;
         lock (_commitLock) since = _writeGen;
         var fetched = new ConcurrentDictionary<string, SyncItem?>(StringComparer.Ordinal);
-        var errors = new ConcurrentQueue<SyncApiException>();
-        await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelFetches, CancellationToken = ct },
-            async (id, token) =>
-            {
-                try
+        var errors = new ConcurrentDictionary<string, Exception>(StringComparer.Ordinal);
+        try
+        {
+            await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelFetches, CancellationToken = ct },
+                async (id, token) =>
                 {
-                    fetched[id] = await _api.GetItemAsync(id, token).ConfigureAwait(false);
-                }
-                catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
-                {
-                    fetched[id] = null;
-                }
-                catch (SyncApiException e) when (e.IsSpaceUnavailable)
-                {
-                }
-                catch (SyncApiException e) when (!e.IsAuthFailure)
-                {
-                    errors.Enqueue(e);
-                }
-            }).ConfigureAwait(false);
+                    try
+                    {
+                        fetched[id] = await _api.GetItemAsync(id, token).ConfigureAwait(false);
+                    }
+                    catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
+                    {
+                        fetched[id] = null;
+                    }
+                    catch (SyncApiException e) when (e.IsSpaceUnavailable)
+                    {
+                        // Stays pending; like a drain, a missing space is not an error.
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        // Stays pending.
+                    }
+                    catch (Exception e)
+                    {
+                        errors[id] = e;
+                    }
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Cancelled before every id was started: the rest stays pending; what was fetched is still applied.
+        }
 
-        using (await _gate.WriteAsync(ct).ConfigureAwait(false))
+        // Not cancellable: the fetched state must not be dropped once it is here (a short local transaction).
+        using (await _gate.WriteAsync(CancellationToken.None).ConfigureAwait(false))
         {
             lock (_commitLock)
             {
                 var changes = new List<ItemChange>();
+                var resolved = new List<string>();
                 _db.RunInTransaction(() =>
                 {
                     // Folders first, so a refetched child finds its refetched parent.
-                    foreach (var (id, item) in fetched.OrderBy(f => f.Value is { IsFolder: true } ? 0 : 1))
+                    foreach (var (id, item) in fetched.OrderBy(f => f.Value is { IsFolder: true } ? 0 : 1)
+                                 .ThenBy(f => f.Key, StringComparer.Ordinal))
                     {
-                        if (_written.TryGetValue(id, out var gen) && gen > since) continue;
+                        if (_written.TryGetValue(id, out var gen) && gen > since) continue; // stays pending
                         if (item is not null) ApplyUpsert(item, changes);
                         else if (_db.GetItem(id) is { } old)
                         {
                             _db.DeleteSubtree(id);
                             changes.Add(new ItemChange(old, null));
                         }
+                        resolved.Add(id);
                     }
                 });
+                _pendingRefetch.ExceptWith(resolved);
                 Enqueue(changes);
                 foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
             }
         }
-        return errors.TryPeek(out var first) ? ExceptionDispatchInfo.Capture(first) : null;
+
+        var ordered = errors.OrderBy(e => e.Key, StringComparer.Ordinal).Select(e => e.Value).ToList();
+        if (ordered.OfType<SyncApiException>().FirstOrDefault(e => e.IsAuthFailure) is { } auth)
+            ExceptionDispatchInfo.Capture(auth).Throw();
+        ct.ThrowIfCancellationRequested();
+        return ordered.Count > 0 ? ExceptionDispatchInfo.Capture(ordered[0]) : null;
     }
 
     private async Task<SpaceRound> FetchRoundAsync(SyncSpace space, string cursor, CancellationToken ct)

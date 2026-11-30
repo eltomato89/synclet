@@ -770,6 +770,99 @@ public sealed class MirrorSyncTests : IDisposable
         Assert.Contains(_host.Changes, c => c.Old?.Id == file.Id && c.New is null);
     }
 
+    /// <summary>
+    /// In the first <c>changes</c> call of <paramref name="spaceId"/>: a local rename reaches the server and the
+    /// mirror, then a remote rename follows; both are coalesced into the page the call returns.
+    /// </summary>
+    private void LocalThenRemoteRenameInFetchWindow(string spaceId, string fileId)
+    {
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith($"changes {spaceId}", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            var local = await _server.PatchItemAsync(fileId, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Rename(fileId, "fern.txt");
+        };
+    }
+
+    [Fact]
+    public async Task Failed_refetch_is_retried_by_the_next_drain()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        var fail = true;
+        _server.BeforeCall = c =>
+        {
+            if (fail && c == $"item {file.Id}") throw SyncApiException.Transport(new HttpRequestException("down"));
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+        Assert.True(e.IsTransport);
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        fail = false;
+        await DrainAsync(); // no new journal entries: only the pending refetch
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.Calls.Clear();
+        await DrainAsync(); // resolved: not fetched again
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Refetch_of_unavailable_space_is_retried_by_the_next_drain()
+    {
+        var team = _server.AddSpace("Familie");
+        var root = _server.RootOf(team);
+        var file = _server.AddFile(root, "a.txt");
+        await StartAsync(root);
+        LocalThenRemoteRenameInFetchWindow(team, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") _server.SetMissing(team);
+        };
+
+        await DrainAsync(team); // 503 is no error, the id stays pending
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.BeforeCall = null;
+        _server.SetMissing(team, false);
+        await DrainAsync(team);
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+    }
+
+    [Fact]
+    public async Task Refetch_failures_are_applied_per_id_and_the_lowest_id_is_thrown()
+    {
+        var a = _server.AddFile("root", "a.txt");
+        var b = _server.AddFile("root", "b.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            foreach (var f in new[] { a, b })
+            {
+                var local = await _server.PatchItemAsync(f.Id, "lokal-" + f.Name, null, null, Ct);
+                await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+                _server.Rename(f.Id, "fern-" + f.Name);
+            }
+        };
+        var (low, high) = string.CompareOrdinal(a.Id, b.Id) < 0 ? (a, b) : (b, a);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {low.Id}") throw new SyncApiException(HttpStatusCode.InternalServerError, null, "low", null, null);
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+
+        Assert.Equal("low", e.Message);
+        Assert.Equal("fern-" + high.Name, _db.GetItem(high.Id)!.Name); // applied despite the other failure
+        Assert.Equal("lokal-" + low.Name, _db.GetItem(low.Id)!.Name);
+    }
+
     /// <summary>Passes everything through but drops change entries the filter rejects.</summary>
     private sealed class FilteringApi(FakeSyncServer inner, Func<SyncChange, bool> keep) : ISyncApi
     {
