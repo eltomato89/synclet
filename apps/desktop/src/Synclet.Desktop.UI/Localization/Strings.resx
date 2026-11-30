@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <resheader name="resmimetype"><value>text/microsoft-resx</value></resheader>
+  <resheader name="version"><value>2.0</value></resheader>
+  <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
+  <data name="App_Title" xml:space="preserve"><value>Synclet</value></data>
+  <data name="Main_Accounts" xml:space="preserve"><value>Konten</value></data>
+  <data name="Main_AddAccount" xml:space="preserve"><value>Konto hinzufügen</value></data>
+  <data name="Main_Settings" xml:space="preserve"><value>Einstellungen</value></data>
+  <data name="Common_Cancel" xml:space="preserve"><value>Abbrechen</value></data>
+  <data name="Status_Starting" xml:space="preserve"><value>Wird gestartet …</value></data>
+  <data name="Status_Idle" xml:space="preserve"><value>Auf dem neuesten Stand</value></data>
+  <data name="Status_Syncing" xml:space="preserve"><value>Wird synchronisiert …</value></data>
+  <data name="Status_Transfers" xml:space="preserve"><value>{0} Übertragung(en) laufen …</value></data>
+  <data name="Status_PendingUploads" xml:space="preserve"><value>{0} Änderung(en) warten auf das Hochladen</value></data>
+  <data name="Status_Offline" xml:space="preserve"><value>Offline – der Server ist nicht erreichbar</value></data>
+  <data name="Status_AuthRequired" xml:space="preserve"><value>Anmeldung erforderlich</value></data>
+  <data name="Status_SignedOut" xml:space="preserve"><value>Dieses Gerät wurde abgemeldet</value></data>
+  <data name="Status_Error" xml:space="preserve"><value>Fehler – siehe „Letzte Probleme“</value></data>
+  <data name="Status_NoAccount" xml:space="preserve"><value>Kein Konto verbunden</value></data>
+  <data name="Status_LastSync" xml:space="preserve"><value>Zuletzt synchronisiert: {0}</value></data>
+  <data name="Status_NeverSynced" xml:space="preserve"><value>Noch nicht synchronisiert</value></data>
+  <data name="Transfer_Progress" xml:space="preserve"><value>{0} von {1}</value></data>
+  <data name="Transfer_Upload" xml:space="preserve"><value>Hochladen</value></data>
+  <data name="Transfer_Download" xml:space="preserve"><value>Herunterladen</value></data>
+  <data name="Account_OpenFolder" xml:space="preserve"><value>Ordner öffnen</value></data>
+  <data name="Account_SignOut" xml:space="preserve"><value>Abmelden …</value></data>
+  <data name="Account_SignInAgain" xml:space="preserve"><value>Erneut anmelden …</value></data>
+  <data name="Account_SigningOut" xml:space="preserve"><value>Wird abgemeldet …</value></data>
+  <data name="Account_TabStatus" xml:space="preserve"><value>Status</value></data>
+  <data name="Account_TabOffline" xml:space="preserve"><value>Offline verfügbar</value></data>
+  <data name="Account_Transfers" xml:space="preserve"><value>Übertragungen</value></data>
+  <data name="Account_NoTransfers" xml:space="preserve"><value>Keine laufenden Übertragungen</value></data>
+  <data name="Account_Problems" xml:space="preserve"><value>Letzte Probleme</value></data>
+  <data name="Account_NoProblems" xml:space="preserve"><value>Keine Probleme</value></data>
+  <data name="Error_OpenFolder" xml:space="preserve"><value>Der Ordner konnte nicht geöffnet werden: {0}</value></data>
+  <data name="Error_SignOut" xml:space="preserve"><value>Die Abmeldung ist fehlgeschlagen: {0}</value></data>
+  <data name="Problem_General" xml:space="preserve"><value>Synchronisierung</value></data>
+  <data name="Problem_too_large" xml:space="preserve"><value>Zu groß für den Server – nicht hochgeladen.</value></data>
+  <data name="Problem_insufficient_storage" xml:space="preserve"><value>Der Speicher des Servers ist voll – neuer Versuch folgt.</value></data>
+  <data name="Problem_invalid_name" xml:space="preserve"><value>Der Name ist auf dem Server nicht erlaubt.</value></data>
+  <data name="Problem_forbidden" xml:space="preserve"><value>Hier nicht erlaubt – die Änderung wurde nicht übertragen.</value></data>
+  <data name="Problem_name_conflict" xml:space="preserve"><value>Am Zielort gibt es bereits ein Element mit diesem Namen.</value></data>
+  <data name="Problem_space_unavailable" xml:space="preserve"><value>Der Speicher dieses Bereichs ist gerade nicht verfügbar.</value></data>
+  <data name="SignOut_Title" xml:space="preserve"><value>{0} abmelden?</value></data>
+  <data name="SignOut_Explanation" xml:space="preserve"><value>Deine Dateien bleiben auf dem Server erhalten. Der Ordner und die auf diesem Gerät geladenen Kopien werden entfernt.</value></data>
+  <data name="SignOut_Unsynced" xml:space="preserve"><value>{0} Datei(en) wurden noch nicht hochgeladen:</value></data>
+  <data name="SignOut_More" xml:space="preserve"><value>… und {0} weitere</value></data>
+  <data name="SignOut_CreateBackup" xml:space="preserve"><value>Sicherung anlegen</value></data>
+  <data name="SignOut_BackupHint" xml:space="preserve"><value>Die Dateien werden vor dem Abmelden in diesen Ordner kopiert:</value></data>
+  <data name="SignOut_LossWarning" xml:space="preserve"><value>Ohne Sicherung gehen diese Änderungen verloren.</value></data>
+  <data name="SignOut_Confirm" xml:space="preserve"><value>Abmelden</value></data>
+  <data name="SignOut_BackupFolderName" xml:space="preserve"><value>Synclet – nicht hochgeladene Dateien {0}</value></data>
+  <data name="Offline_Explanation" xml:space="preserve"><value>Ausgewählte Ordner bleiben samt neuer Dateien auf diesem Gerät geladen. Alles andere wird beim Öffnen geladen.</value></data>
+  <data name="Offline_Loading" xml:space="preserve"><value>Wird geladen …</value></data>
+  <data name="Offline_LoadFailed" xml:space="preserve"><value>Die Ordner konnten nicht geladen werden: {0}</value></data>
+  <data name="Offline_PinFailed" xml:space="preserve"><value>Die Auswahl konnte nicht geändert werden: {0}</value></data>
+  <data name="Offline_NoSpaces" xml:space="preserve"><value>Keine Bereiche</value></data>
+  <data name="Offline_Reload" xml:space="preserve"><value>Aktualisieren</value></data>
+  <data name="Space_Shared" xml:space="preserve"><value>Geteilter Bereich</value></data>
+  <data name="Space_ReadOnly" xml:space="preserve"><value>Nur lesen</value></data>
+  <data name="Space_Unavailable" xml:space="preserve"><value>Nicht verfügbar</value></data>
+  <data name="AddAccount_Title" xml:space="preserve"><value>Konto hinzufügen</value></data>
+  <data name="AddAccount_TitleAgain" xml:space="preserve"><value>Erneut anmelden</value></data>
+  <data name="AddAccount_Intro" xml:space="preserve"><value>Füge deinen Synclet-Server hinzu, um deine Dateien auf diesem Computer zu sehen.</value></data>
+  <data name="AddAccount_Server" xml:space="preserve"><value>Server</value></data>
+  <data name="AddAccount_Watermark" xml:space="preserve"><value>files.example.com</value></data>
+  <data name="AddAccount_BrowserHint" xml:space="preserve"><value>Die Anmeldung erfolgt im Browserfenster, das sich danach öffnet.</value></data>
+  <data name="AddAccount_SignIn" xml:space="preserve"><value>Anmelden</value></data>
+  <data name="AddAccount_Waiting" xml:space="preserve"><value>Warte auf die Anmeldung im Browser …</value></data>
+  <data name="AddAccount_InvalidUrl" xml:space="preserve"><value>Bitte gib eine gültige Serveradresse ein, z. B. files.example.com.</value></data>
+  <data name="AddAccount_Cancelled" xml:space="preserve"><value>Die Anmeldung wurde abgebrochen.</value></data>
+  <data name="AddAccount_Network" xml:space="preserve"><value>{0} ist nicht erreichbar. Prüfe die Adresse und deine Verbindung.</value></data>
+  <data name="AddAccount_NoServer" xml:space="preserve"><value>Kein Synclet-Server unter {0}</value></data>
+  <data name="AddAccount_Denied" xml:space="preserve"><value>Die Anmeldung wurde abgelehnt ({0}).</value></data>
+  <data name="AddAccount_NotVerified" xml:space="preserve"><value>Die Anmeldung konnte nicht bestätigt werden. Bitte versuche es erneut.</value></data>
+  <data name="AddAccount_Failed" xml:space="preserve"><value>Die Anmeldung ist fehlgeschlagen: {0}</value></data>
+  <data name="Settings_Title" xml:space="preserve"><value>Einstellungen</value></data>
+  <data name="Settings_General" xml:space="preserve"><value>Allgemein</value></data>
+  <data name="Settings_Autostart" xml:space="preserve"><value>Beim Anmelden am Computer starten</value></data>
+  <data name="Settings_AutostartFailed" xml:space="preserve"><value>Der automatische Start konnte nicht geändert werden: {0}</value></data>
+  <data name="Settings_OpenLogs" xml:space="preserve"><value>Protokolle öffnen</value></data>
+  <data name="Settings_OpenLogsFailed" xml:space="preserve"><value>Die Protokolle konnten nicht geöffnet werden: {0}</value></data>
+  <data name="Settings_Version" xml:space="preserve"><value>Version {0}</value></data>
+  <data name="Tray_ToolTip" xml:space="preserve"><value>Synclet – {0}</value></data>
+  <data name="Tray_Open" xml:space="preserve"><value>Synclet öffnen</value></data>
+  <data name="Tray_SyncNow" xml:space="preserve"><value>Jetzt synchronisieren</value></data>
+  <data name="Tray_Quit" xml:space="preserve"><value>Beenden</value></data>
+</root>

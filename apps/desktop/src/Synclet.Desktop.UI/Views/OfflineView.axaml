@@ -1,0 +1,31 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+             x:Class="Synclet.Desktop.UI.Views.OfflineView"
+             x:DataType="vm:OfflineViewModel">
+  <DockPanel>
+    <TextBlock DockPanel.Dock="Top" Classes="muted" Margin="0,8" Text="{l:Loc Offline_Explanation}" TextWrapping="Wrap" />
+    <TextBlock DockPanel.Dock="Top" Classes="error" Text="{Binding ErrorText}" IsVisible="{Binding ErrorText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+    <Button DockPanel.Dock="Bottom" Margin="0,8,0,0" Content="{l:Loc Offline_Reload}" Command="{Binding ReloadCommand}" />
+    <TreeView ItemsSource="{Binding Roots}">
+      <TreeView.Styles>
+        <Style Selector="TreeViewItem" x:DataType="vm:OfflineNodeViewModel">
+          <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
+        </Style>
+      </TreeView.Styles>
+      <TreeView.ItemTemplate>
+        <TreeDataTemplate DataType="vm:OfflineNodeViewModel" ItemsSource="{Binding Children}">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <CheckBox IsChecked="{Binding IsPinned}" IsEnabled="{Binding CanToggle}" IsVisible="{Binding !IsPlaceholder}" MinWidth="0" />
+            <TextBlock VerticalAlignment="Center" Text="{Binding Name}" />
+            <TextBlock VerticalAlignment="Center" Classes="muted" FontSize="12" Text="{Binding Detail}"
+                       IsVisible="{Binding Detail, Converter={x:Static ObjectConverters.IsNotNull}}" />
+            <ProgressBar VerticalAlignment="Center" Width="40" MinWidth="40" IsIndeterminate="True" IsVisible="{Binding IsBusy}" />
+          </StackPanel>
+        </TreeDataTemplate>
+      </TreeView.ItemTemplate>
+    </TreeView>
+  </DockPanel>
+</UserControl>

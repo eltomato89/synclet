@@ -1,0 +1,70 @@
+using System.Collections;
+using System.Globalization;
+using System.Resources;
+using System.Text.RegularExpressions;
+using Synclet.Desktop.UI.Localization;
+
+namespace Synclet.Desktop.UI.Tests;
+
+public class StringsTests
+{
+    private static Dictionary<string, string> Load(CultureInfo culture)
+    {
+        var set = Strings.Resources.GetResourceSet(culture, createIfNotExists: true, tryParents: false)
+            ?? throw new InvalidOperationException($"No resources for '{culture.Name}'.");
+        return set.Cast<DictionaryEntry>().ToDictionary(e => (string)e.Key, e => (string)e.Value!);
+    }
+
+    [Fact]
+    public void Strings_exist_in_de_and_en()
+    {
+        var de = Load(CultureInfo.InvariantCulture);
+        var en = Load(CultureInfo.GetCultureInfo("en"));
+
+        Assert.NotEmpty(de);
+        Assert.Equal(de.Keys.Order(), en.Keys.Order());
+        foreach (var (key, value) in de)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(value), key);
+            Assert.False(string.IsNullOrWhiteSpace(en[key]), key);
+            // Same placeholders in both languages.
+            Assert.Equal(Placeholders(value), Placeholders(en[key]));
+        }
+
+        // Every key the code and the views use exists.
+        foreach (var key in UsedKeys()) Assert.True(de.ContainsKey(key), $"Missing resource key '{key}'.");
+    }
+
+    [Fact]
+    public void Culture_follows_the_system_language()
+    {
+        Assert.Equal(CultureInfo.InvariantCulture, Strings.Resolve(CultureInfo.GetCultureInfo("de-AT")));
+        Assert.Equal("en", Strings.Resolve(CultureInfo.GetCultureInfo("en-US")).Name);
+        Assert.Equal("en", Strings.Resolve(CultureInfo.GetCultureInfo("fr-FR")).Name);
+        Assert.Equal("Konto hinzufügen", Strings.Resources.GetString("Main_AddAccount", CultureInfo.InvariantCulture));
+        Assert.Equal("Add Account", Strings.Resources.GetString("Main_AddAccount", CultureInfo.GetCultureInfo("en")));
+    }
+
+    private static string[] Placeholders(string text) =>
+        Regex.Matches(text, @"\{\d+\}").Select(m => m.Value).Distinct().Order().ToArray();
+
+    /// <summary>Keys referenced in the UI sources: <c>{l:Loc Key}</c>, <c>Strings.Get("Key")</c>, <c>Strings.Format("Key"</c>.</summary>
+    private static IEnumerable<string> UsedKeys()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "Synclet.Desktop.UI"))) dir = dir.Parent;
+        Assert.NotNull(dir);
+        var src = Path.Combine(dir.FullName, "src", "Synclet.Desktop.UI");
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in Directory.EnumerateFiles(src, "*.*", SearchOption.AllDirectories)
+                     .Where(f => f.EndsWith(".cs", StringComparison.Ordinal) || f.EndsWith(".axaml", StringComparison.Ordinal))
+                     .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)))
+        {
+            var text = File.ReadAllText(file);
+            foreach (Match m in Regex.Matches(text, @"\{l:Loc\s+(\w+)\}|Strings\.(?:Get|Format)\(""(\w+)"""))
+                keys.Add(m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value);
+        }
+        Assert.NotEmpty(keys);
+        return keys;
+    }
+}

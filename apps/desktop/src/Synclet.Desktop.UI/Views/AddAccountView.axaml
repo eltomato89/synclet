@@ -1,0 +1,25 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+             x:Class="Synclet.Desktop.UI.Views.AddAccountView"
+             x:DataType="vm:AddAccountViewModel">
+  <StackPanel MaxWidth="460" HorizontalAlignment="Left" Spacing="10">
+    <TextBlock Classes="title" Text="{l:Loc AddAccount_Title}" IsVisible="{Binding !IsSignInAgain}" />
+    <TextBlock Classes="title" Text="{l:Loc AddAccount_TitleAgain}" IsVisible="{Binding IsSignInAgain}" />
+    <TextBlock Text="{l:Loc AddAccount_Intro}" TextWrapping="Wrap" />
+    <TextBlock Margin="0,8,0,0" FontWeight="SemiBold" Text="{l:Loc AddAccount_Server}" />
+    <TextBox Name="ServerBox" Text="{Binding ServerUrl}" Watermark="{l:Loc AddAccount_Watermark}" IsEnabled="{Binding !IsBusy}" />
+    <TextBlock Classes="muted" FontSize="12" Text="{l:Loc AddAccount_BrowserHint}" TextWrapping="Wrap" />
+    <TextBlock Classes="error" Text="{Binding ErrorText}" IsVisible="{Binding ErrorText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+    <StackPanel Orientation="Horizontal" Spacing="8">
+      <Button Classes="accent" Content="{l:Loc AddAccount_SignIn}" Command="{Binding SignInCommand}" IsDefault="True" />
+      <Button Content="{l:Loc Common_Cancel}" Command="{Binding CancelCommand}" IsVisible="{Binding IsBusy}" />
+    </StackPanel>
+    <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsBusy}">
+      <ProgressBar VerticalAlignment="Center" Width="80" MinWidth="80" IsIndeterminate="True" />
+      <TextBlock VerticalAlignment="Center" Text="{l:Loc AddAccount_Waiting}" />
+    </StackPanel>
+  </StackPanel>
+</UserControl>

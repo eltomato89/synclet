@@ -1,0 +1,72 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+             x:Class="Synclet.Desktop.UI.Views.AccountView"
+             x:DataType="vm:AccountViewModel">
+  <Grid>
+    <DockPanel>
+      <StackPanel DockPanel.Dock="Top" Spacing="4">
+        <TextBlock Classes="title" Text="{Binding DisplayName}" />
+        <TextBlock Classes="muted" Text="{Binding Address}" />
+        <TextBlock Margin="0,8,0,0" FontWeight="SemiBold" Text="{Binding StatusText}" TextWrapping="Wrap" />
+        <TextBlock Classes="muted" FontSize="12" Text="{Binding LastSyncText}" />
+        <TextBlock Classes="error" Text="{Binding ErrorText}" IsVisible="{Binding ErrorText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+        <WrapPanel Margin="0,12,0,0">
+          <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_SignInAgain}" Command="{Binding SignInAgainCommand}" IsVisible="{Binding NeedsSignIn}" />
+          <Button Margin="0,0,8,8" Content="{l:Loc Account_OpenFolder}" Command="{Binding OpenFolderCommand}" ToolTip.Tip="{Binding RootPath}" />
+          <Button Margin="0,0,8,8" Content="{l:Loc Account_SignOut}" Command="{Binding SignOutCommand}" />
+        </WrapPanel>
+        <StackPanel Orientation="Horizontal" Spacing="8" IsVisible="{Binding IsSigningOut}">
+          <ProgressBar IsIndeterminate="True" Width="80" />
+          <TextBlock Text="{l:Loc Account_SigningOut}" />
+        </StackPanel>
+      </StackPanel>
+      <TabControl Margin="0,8,0,0">
+        <TabItem Header="{l:Loc Account_TabStatus}">
+          <ScrollViewer>
+            <StackPanel Spacing="4" Margin="0,0,12,0">
+              <TextBlock Classes="section" Text="{l:Loc Account_Transfers}" />
+              <TextBlock Classes="muted" Text="{l:Loc Account_NoTransfers}" IsVisible="{Binding !HasTransfers}" />
+              <ItemsControl ItemsSource="{Binding Transfers}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:TransferViewModel">
+                    <Grid ColumnDefinitions="*,Auto" RowDefinitions="Auto,Auto" Margin="0,4">
+                      <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" />
+                      <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding Direction}" />
+                      <ProgressBar Grid.Row="1" Margin="0,4,8,0" Value="{Binding PercentValue}" IsIndeterminate="{Binding IsIndeterminate}" />
+                      <TextBlock Grid.Row="1" Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding Progress}" />
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <TextBlock Classes="section" Text="{l:Loc Account_Problems}" />
+              <TextBlock Classes="muted" Text="{l:Loc Account_NoProblems}" IsVisible="{Binding !HasProblems}" />
+              <ItemsControl ItemsSource="{Binding Problems}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate DataType="vm:ProblemViewModel">
+                    <StackPanel Margin="0,4" ToolTip.Tip="{Binding Path}">
+                      <Grid ColumnDefinitions="*,Auto">
+                        <TextBlock FontWeight="SemiBold" Text="{Binding Title}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock Grid.Column="1" Classes="muted" FontSize="12" Text="{Binding Time}" />
+                      </Grid>
+                      <TextBlock Text="{Binding Message}" TextWrapping="Wrap" />
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </ScrollViewer>
+        </TabItem>
+        <TabItem Header="{l:Loc Account_TabOffline}">
+          <v:OfflineView DataContext="{Binding Offline}" />
+        </TabItem>
+      </TabControl>
+    </DockPanel>
+    <Border Background="{StaticResource OverlayBrush}" Margin="-24"
+            IsVisible="{Binding SignOutPrompt, Converter={x:Static ObjectConverters.IsNotNull}}">
+      <ContentControl Content="{Binding SignOutPrompt}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+    </Border>
+  </Grid>
+</UserControl>
