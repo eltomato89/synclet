@@ -16,12 +16,11 @@ namespace Synclet.Sync.Core.Engine;
 /// files = files.Union(await pins.ExpandPinsAsync(changes, ct));   // lists new pinned folders, returns their files
 /// pins.OnRemoved(removedIds);                                     // ids of changes with New == null
 /// </code>
-/// <see cref="ExpandPinsAsync"/> calls <see cref="MirrorSync.ListChildrenAsync"/>, which needs the mirror's lock, so
-/// it should not run inside an <see cref="ISyncHost"/> callback: today those fire while the mirror's lock is held
-/// (a nested call would deadlock); a later MirrorSync version runs them outside the lock, where it would be allowed.
-/// This class does not depend on either: collect the changes in the callback and call it after
-/// <c>DrainAsync</c> returned, which is valid under both contracts. Files of a newly listed folder are not
-/// reported as changes by the mirror (the listing is the answer), which is why <see cref="ExpandPinsAsync"/>
+/// <see cref="ExpandPinsAsync"/> calls <see cref="MirrorSync.ListChildrenAsync"/> and waits for the network, so it
+/// should not run inside an <see cref="ISyncHost"/> callback: those run outside the mirror's locks (a nested listing
+/// would not deadlock) but one at a time, so a slow call there delays every later notification. Collect the
+/// changes in the callback and process them afterwards (the runtime does so on its own worker). Files of a newly
+/// listed folder are not reported as changes by the mirror (the listing is the answer), which is why <see cref="ExpandPinsAsync"/>
 /// returns them itself. The listings <see cref="ExpandPinsAsync"/> performs may themselves produce host changes
 /// (items that moved here); no second round is needed, because it walks the whole new subtree itself and returns
 /// every file in it. Call <see cref="CompletePinsAsync"/> once at startup: it finishes interrupted

@@ -636,6 +636,383 @@ public sealed class MirrorSyncTests : IDisposable
         Assert.Empty(await _sync.ListChildrenAsync("root", Ct));
     }
 
+    [Fact]
+    public async Task Throwing_host_callback_is_reported_and_the_rest_is_delivered()
+    {
+        var team = _server.AddSpace("Familie");
+        await StartAsync(_server.RootOf(team));
+        var failures = new List<Exception>();
+        _sync.HostCallbackFailed += failures.Add;
+        _host.OnChanges = _ => throw new InvalidOperationException("platform broke");
+        _server.AddFile("root", "a.txt");
+        _server.RemoveSpace(team);
+
+        await DrainAsync(SyncIds.PersonalSpace, team); // the callback's exception does not surface here
+
+        Assert.Equal("platform broke", Assert.Single(failures).Message);
+        Assert.Single(_host.ChangeEvents);
+        Assert.Single(_host.SpaceEvents); // queued after the throwing one, still delivered
+        Assert.Contains("a.txt", ChildNames("root"));
+    }
+
+    [Fact]
+    public async Task Throwing_host_callback_does_not_mask_the_drain_failure()
+    {
+        var team = _server.AddSpace("Familie");
+        await StartAsync(_server.RootOf(team));
+        var failures = new List<Exception>();
+        _sync.HostCallbackFailed += failures.Add;
+        _host.OnChanges = _ => throw new InvalidOperationException("platform broke");
+        _server.AddFile("root", "a.txt");
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith($"changes {team}", StringComparison.Ordinal))
+                throw new SyncApiException(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden, "no", null, null);
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync(SyncIds.PersonalSpace, team));
+
+        Assert.Equal(SyncErrorCodes.Forbidden, e.Code);
+        Assert.Single(failures);
+    }
+
+    [Fact]
+    public async Task Apply_stores_written_items_and_reports_them()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var folder = await _server.CreateFolderAsync("root", "Neu", OnConflict.Fail, Ct);
+        var hidden = _server.AddFolder(folder.Id, "Tief");
+
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, folder, null), new SyncChange(SyncIds.Upsert, hidden, null)], Ct);
+        await _sync.ApplyAsync([new SyncChange(SyncIds.Delete, null, file.Id), new SyncChange(SyncIds.Delete, null, "f_9999")], Ct);
+
+        Assert.NotNull(_db.GetItem(folder.Id));
+        Assert.Null(_db.GetItem(hidden.Id)); // its parent is not listed
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Equal(2, _host.Changes.Count);
+        Assert.Contains(_host.Changes, c => c.Old is null && c.New?.Id == folder.Id);
+        Assert.Contains(_host.Changes, c => c.Old?.Id == file.Id && c.New is null);
+
+        _host.Clear();
+        await DrainAsync(); // the journal repeats these entries: nothing new
+        Assert.Empty(_host.Changes);
+    }
+
+    [Fact]
+    public async Task Stale_drain_does_not_resurrect_a_local_delete()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        var api = new HoldingApi(_server);
+        var sync = new MirrorSync(api, _db, _host);
+        await sync.ReloadSpacesAsync(await _server.GetAccountAsync(Ct), De, Ct);
+        await sync.ListChildrenAsync("root", Ct);
+        _server.Rename(file.Id, "b.txt");
+        var fetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        api.AfterChanges = (_, page) => page.Changes.Count > 0 && fetched.TrySetResult() ? release.Task : Task.CompletedTask;
+
+        var drain = sync.DrainAsync([SyncIds.PersonalSpace], Ct);
+        await fetched.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await _server.DeleteItemAsync(file.Id, null, Ct);
+        await sync.ApplyAsync([new SyncChange(SyncIds.Delete, null, file.Id)], Ct);
+        _host.Clear();
+        release.SetResult();
+        await drain;
+
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Empty(_host.Changes);
+        await sync.DrainAsync([SyncIds.PersonalSpace], Ct); // applies the journal's delete: nothing to do
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Empty(_host.Changes);
+    }
+
+    [Fact]
+    public async Task Skipped_id_is_refetched_after_the_drain()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            // Inside the fetch window: a local rename reaches the server and the mirror, then a remote rename follows;
+            // both are coalesced into the page this call returns.
+            var local = await _server.PatchItemAsync(file.Id, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Rename(file.Id, "fern.txt");
+        };
+
+        await DrainAsync();
+
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+        Assert.Equal("fern.txt", _host.Changes.Last(c => c.New?.Id == file.Id).New!.Name);
+        Assert.Contains($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Skipped_id_deleted_meanwhile_is_removed()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            var local = await _server.PatchItemAsync(file.Id, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Delete(file.Id);
+        };
+
+        await DrainAsync();
+
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Contains(_host.Changes, c => c.Old?.Id == file.Id && c.New is null);
+    }
+
+    /// <summary>
+    /// In the first <c>changes</c> call of <paramref name="spaceId"/>: a local rename reaches the server and the
+    /// mirror, then a remote rename follows; both are coalesced into the page the call returns.
+    /// </summary>
+    private void LocalThenRemoteRenameInFetchWindow(string spaceId, string fileId)
+    {
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith($"changes {spaceId}", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            var local = await _server.PatchItemAsync(fileId, "lokal.txt", null, null, Ct);
+            await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+            _server.Rename(fileId, "fern.txt");
+        };
+    }
+
+    [Fact]
+    public async Task Failed_refetch_is_retried_by_the_next_drain()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        var fail = true;
+        _server.BeforeCall = c =>
+        {
+            if (fail && c == $"item {file.Id}") throw SyncApiException.Transport(new HttpRequestException("down"));
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+        Assert.True(e.IsTransport);
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        fail = false;
+        await DrainAsync(); // no new journal entries: only the pending refetch
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.Calls.Clear();
+        await DrainAsync(); // resolved: not fetched again
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Refetch_of_unavailable_space_is_retried_by_the_next_drain()
+    {
+        var team = _server.AddSpace("Familie");
+        var root = _server.RootOf(team);
+        var file = _server.AddFile(root, "a.txt");
+        await StartAsync(root);
+        LocalThenRemoteRenameInFetchWindow(team, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") _server.SetMissing(team);
+        };
+
+        await DrainAsync(team); // 503 is no error, the id stays pending
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.BeforeCall = null;
+        _server.SetMissing(team, false);
+        await DrainAsync(team);
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+    }
+
+    [Fact]
+    public async Task Refetch_failures_are_applied_per_id_and_the_lowest_id_is_thrown()
+    {
+        var a = _server.AddFile("root", "a.txt");
+        var b = _server.AddFile("root", "b.txt");
+        await StartAsync();
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            foreach (var f in new[] { a, b })
+            {
+                var local = await _server.PatchItemAsync(f.Id, "lokal-" + f.Name, null, null, Ct);
+                await _sync.ApplyAsync([new SyncChange(SyncIds.Upsert, local, null)], Ct);
+                _server.Rename(f.Id, "fern-" + f.Name);
+            }
+        };
+        var (low, high) = string.CompareOrdinal(a.Id, b.Id) < 0 ? (a, b) : (b, a);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {low.Id}") throw new SyncApiException(HttpStatusCode.InternalServerError, null, "low", null, null);
+        };
+
+        var e = await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+
+        Assert.Equal("low", e.Message);
+        Assert.Equal("fern-" + high.Name, _db.GetItem(high.Id)!.Name); // applied despite the other failure
+        Assert.Equal("lokal-" + low.Name, _db.GetItem(low.Id)!.Name);
+    }
+
+    private static SyncApiException ServerError() => new(HttpStatusCode.InternalServerError, null, "boom", null, null);
+
+    [Fact]
+    public async Task Cancellation_during_refetch_keeps_the_id_pending()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
+        _server.BeforeCall = c =>
+        {
+            if (c != $"item {file.Id}" || cts.IsCancellationRequested) return;
+            cts.Cancel();
+            throw new OperationCanceledException(cts.Token);
+        };
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => _sync.DrainAsync([SyncIds.PersonalSpace], cts.Token));
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.BeforeCall = null;
+        _server.Calls.Clear();
+        await DrainAsync();
+        Assert.Contains($"item {file.Id}", _server.Calls);
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+    }
+
+    [Fact]
+    public async Task Pending_id_deleted_remotely_is_cleared_by_its_404()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw ServerError();
+        };
+        await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+
+        _server.BeforeCall = null;
+        _server.Delete(file.Id);
+        await DrainAsync(); // the journal's delete and the refetch's 404
+
+        Assert.Null(_db.GetItem(file.Id));
+        _server.Calls.Clear();
+        await DrainAsync();
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Pending_ids_of_a_removed_space_are_dropped(bool byReload)
+    {
+        var team = _server.AddSpace("Familie");
+        var root = _server.RootOf(team);
+        var file = _server.AddFile(root, "a.txt");
+        await StartAsync(root);
+        LocalThenRemoteRenameInFetchWindow(team, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw ServerError();
+        };
+        await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync(team));
+
+        _server.RemoveSpace(team);
+        if (byReload) await ReloadAsync();
+        else await DrainAsync(team); // changes answer 404: the drain drops the space
+        Assert.DoesNotContain(_db.GetSpaces(), s => s.Id == team);
+
+        _server.Calls.Clear();
+        await DrainAsync(SyncIds.PersonalSpace, team);
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Pending_ids_are_refetched_only_by_drains_of_their_reachable_space()
+    {
+        var team = _server.AddSpace("Familie");
+        var root = _server.RootOf(team);
+        var file = _server.AddFile(root, "a.txt");
+        await StartAsync(root);
+        LocalThenRemoteRenameInFetchWindow(team, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw ServerError();
+        };
+        await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync(team));
+
+        _server.Calls.Clear();
+        await DrainAsync(SyncIds.PersonalSpace); // another space: neither fetched nor failing
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+
+        _server.SetMissing(team);
+        await DrainAsync(team); // 503 in this round: skipped
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+
+        _server.SetMissing(team, false);
+        _server.BeforeCall = null;
+        await DrainAsync(team);
+        Assert.Contains($"item {file.Id}", _server.Calls);
+        Assert.Equal("fern.txt", _db.GetItem(file.Id)!.Name);
+    }
+
+    [Fact]
+    public async Task Permanent_refetch_error_drops_the_id()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw new SyncApiException(HttpStatusCode.Forbidden, "forbidden", "no", null, null);
+        };
+
+        await DrainAsync(); // not an error: the id's next journal entry corrects it
+        Assert.Equal("lokal.txt", _db.GetItem(file.Id)!.Name);
+
+        _server.Calls.Clear();
+        await DrainAsync();
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+    }
+
+    [Fact]
+    public async Task Failing_refetch_is_abandoned_after_max_attempts()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        await StartAsync();
+        LocalThenRemoteRenameInFetchWindow(SyncIds.PersonalSpace, file.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw ServerError();
+        };
+        var abandoned = new List<(string Id, Exception Error)>();
+        _sync.RefetchAbandoned += (id, e) => abandoned.Add((id, e));
+
+        for (var i = 1; i < MirrorSync.MaxRefetchAttempts; i++)
+            await Assert.ThrowsAsync<SyncApiException>(() => DrainAsync());
+        Assert.Empty(abandoned);
+
+        await DrainAsync(); // the last attempt fails too: dropped and reported, the drain succeeds
+        var (abandonedId, error) = Assert.Single(abandoned);
+        Assert.Equal(file.Id, abandonedId);
+        Assert.Equal("boom", error.Message);
+
+        _server.Calls.Clear();
+        await DrainAsync();
+        Assert.DoesNotContain($"item {file.Id}", _server.Calls);
+        Assert.Single(abandoned);
+    }
+
     /// <summary>Passes everything through but drops change entries the filter rejects.</summary>
     private sealed class FilteringApi(FakeSyncServer inner, Func<SyncChange, bool> keep) : ISyncApi
     {

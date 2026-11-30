@@ -27,6 +27,9 @@ public sealed class MirrorSync
     /// <summary>At most this many unknown parents are fetched at once after a drain round.</summary>
     public const int MaxParallelFetches = 8;
 
+    /// <summary>A skipped id whose refetch failed in this many drains is given up (<see cref="RefetchAbandoned"/>).</summary>
+    public const int MaxRefetchAttempts = 5;
+
     private readonly ISyncApi _api;
     private readonly SyncStateDb _db;
     private readonly ISyncHost _host;
@@ -40,6 +43,19 @@ public sealed class MirrorSync
     private readonly object _viewLock = new();
     private CultureInfo _ui = CultureInfo.CurrentUICulture;
     private List<string> _spaceOrder = [];
+    // Local writes (ApplyAsync) by id, with the write generation; guarded by _commitLock.
+    private readonly Dictionary<string, long> _written = new(StringComparer.Ordinal);
+    private long _writeGen;
+    // Ids a drain skipped whose refetch has not resolved yet (failed, 503, cancelled, or written locally again), with
+    // the space they were skipped in and their failed attempts; later drains of that space refetch them. Entries of
+    // spaces that are no longer stored are dropped. Guarded by _commitLock.
+    private readonly Dictionary<string, PendingRefetch> _pendingRefetch = new(StringComparer.Ordinal);
+
+    private sealed class PendingRefetch(string spaceId)
+    {
+        public string SpaceId { get; set; } = spaceId;
+        public int Failures { get; set; }
+    }
 
     public MirrorSync(ISyncApi api, SyncStateDb db, ISyncHost host)
     {
@@ -47,6 +63,18 @@ public sealed class MirrorSync
         _db = db;
         _host = host;
     }
+
+    /// <summary>
+    /// An <see cref="ISyncHost"/> callback threw (raised on the delivering thread). The notification counts as
+    /// delivered; the mirror state is committed either way.
+    /// </summary>
+    public event Action<Exception>? HostCallbackFailed;
+
+    /// <summary>
+    /// The refetch of a skipped id (the item id) failed in <see cref="MaxRefetchAttempts"/> drains and was given up;
+    /// the id's next journal entry corrects it. Raised on the delivering thread, like host notifications.
+    /// </summary>
+    public event Action<string, Exception>? RefetchAbandoned;
 
     // ----- listing -----
 
@@ -194,10 +222,25 @@ public sealed class MirrorSync
 
     private async Task DrainLockedAsync(IReadOnlyCollection<string> spaceIds, CancellationToken ct)
     {
+        // Ids written locally after this point are newer than anything fetched below: the apply leaves them alone and
+        // the next drain applies their journal entries (they come after the cursors stored now).
+        long since;
+        lock (_commitLock) since = _writeGen;
+        // Skipped ids are fetched again after the commit: the fetched entry may also hold a remote change made after
+        // the local write (coalesced into it), and the stored cursor is past it.
+        var skipped = new Dictionary<string, string>(StringComparer.Ordinal); // id -> space
+        bool Stale(string id, string spaceId)
+        {
+            if (!_written.TryGetValue(id, out var gen) || gen <= since) return false;
+            skipped[id] = spaceId;
+            return true;
+        }
+
         // Fetch without the gate: listings (platform callbacks with timeouts) must not wait for the network.
         var spaces = _db.GetSpaces().ToDictionary(s => s.Id, StringComparer.Ordinal);
         var rounds = new List<SpaceRound>();
         var removed = new List<string>();
+        var unavailable = new HashSet<string>(StringComparer.Ordinal);
         ExceptionDispatchInfo? failure = null;
 
         foreach (var spaceId in spaceIds.Distinct(StringComparer.Ordinal))
@@ -209,6 +252,7 @@ public sealed class MirrorSync
             }
             catch (SyncApiException e) when (e.IsSpaceUnavailable)
             {
+                unavailable.Add(spaceId);
             }
             catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound && e.Code == SyncErrorCodes.NotFound)
             {
@@ -220,7 +264,7 @@ public sealed class MirrorSync
             }
         }
 
-        failure = await FetchUnknownParentsAsync(rounds, ct).ConfigureAwait(false) ?? failure;
+        failure = await FetchUnknownParentsAsync(rounds, unavailable, ct).ConfigureAwait(false) ?? failure;
 
         using (await _gate.WriteAsync(ct).ConfigureAwait(false))
         {
@@ -229,20 +273,168 @@ public sealed class MirrorSync
                 var changes = new List<ItemChange>();
                 _db.RunInTransaction(() =>
                 {
-                    changes = Apply(rounds);
+                    changes = Apply(rounds, Stale);
                     foreach (var r in rounds) _db.SetCursor(r.SpaceId, r.Cursor);
                     foreach (var id in removed) _db.DeleteSpace(id);
                 });
                 Enqueue(changes);
+                // Writes up to the snapshot matter to no later drain (their snapshots are newer).
+                foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
                 if (removed.Count > 0)
                 {
+                    PrunePendingLocked();
                     var views = GetSpaceViews();
                     _outbox.Enqueue(() => _host.OnSpacesChanged(views));
                 }
             }
         }
+        // Only ids of the spaces this drain covered and could reach: a 503 space waits for its next drain, and an
+        // unrelated space's pending ids (and their failures) do not affect this drain.
+        var reachable = spaceIds.Where(id => spaces.ContainsKey(id) && !unavailable.Contains(id) && !removed.Contains(id))
+            .ToHashSet(StringComparer.Ordinal);
+        List<string> refetch;
+        lock (_commitLock)
+        {
+            foreach (var (id, spaceId) in skipped)
+            {
+                if (_pendingRefetch.TryGetValue(id, out var pending)) pending.SpaceId = spaceId; // keeps its failures
+                else _pendingRefetch[id] = new PendingRefetch(spaceId);
+            }
+            PrunePendingLocked();
+            refetch = _pendingRefetch.Where(p => reachable.Contains(p.Value.SpaceId)).Select(p => p.Key)
+                .Order(StringComparer.Ordinal).ToList();
+        }
+        if (refetch.Count > 0)
+        {
+            var refetchFailure = await RefetchAsync(refetch, ct).ConfigureAwait(false);
+            failure ??= refetchFailure; // the drain's own failure first
+        }
         failure?.Throw();
     }
+
+    /// <summary>Drops pending refetches of spaces that are no longer stored (inside <c>_commitLock</c>).</summary>
+    private void PrunePendingLocked()
+    {
+        if (_pendingRefetch.Count == 0) return;
+        var stored = _db.GetSpaces().Select(s => s.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var id in _pendingRefetch.Where(p => !stored.Contains(p.Value.SpaceId)).Select(p => p.Key).ToList())
+            _pendingRefetch.Remove(id);
+    }
+
+    /// <summary>
+    /// Fetches the ids drains skipped because of local writes (<c>_pendingRefetch</c>, at most
+    /// <see cref="MaxParallelFetches"/> at a time) and applies their current server state like drain upserts;
+    /// <c>404</c> deletes. An id is resolved (leaves the pending set) once fetched or 404 and applied, and on any
+    /// other 4xx except 401, 408, 423 and 429 (nothing is applied; the id's next journal entry corrects it). It stays
+    /// pending on <c>503</c>, cancellation, or when it was written locally again after the refetch began (the same
+    /// generation rule: the local state wins now, a later drain refetches it); on any other failure too, until it
+    /// failed in <see cref="MaxRefetchAttempts"/> drains: then it is dropped and reported through
+    /// <see cref="RefetchAbandoned"/>. A 401 cancels the remaining fetches. What was fetched is applied, then an
+    /// auth failure throws, cancellation throws, and otherwise the failure of the lowest id still pending is returned.
+    /// </summary>
+    private async Task<ExceptionDispatchInfo?> RefetchAsync(IReadOnlyList<string> ids, CancellationToken ct)
+    {
+        long since;
+        lock (_commitLock) since = _writeGen;
+        var fetched = new ConcurrentDictionary<string, SyncItem?>(StringComparer.Ordinal);
+        var errors = new ConcurrentDictionary<string, Exception>(StringComparer.Ordinal);
+        var rejected = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = MaxParallelFetches, CancellationToken = stop.Token },
+                async (id, token) =>
+                {
+                    try
+                    {
+                        fetched[id] = await _api.GetItemAsync(id, token).ConfigureAwait(false);
+                    }
+                    catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
+                    {
+                        fetched[id] = null;
+                    }
+                    catch (SyncApiException e) when (e.IsSpaceUnavailable)
+                    {
+                        // Stays pending; like a drain, a missing space is not an error.
+                    }
+                    catch (SyncApiException e) when (e.IsAuthFailure)
+                    {
+                        errors[id] = e;
+                        await stop.CancelAsync().ConfigureAwait(false); // the other fetches would fail the same way
+                    }
+                    catch (SyncApiException e) when (IsPermanent(e))
+                    {
+                        rejected[id] = true;
+                    }
+                    catch (OperationCanceledException) when (token.IsCancellationRequested)
+                    {
+                        // Stays pending.
+                    }
+                    catch (Exception e)
+                    {
+                        errors[id] = e;
+                    }
+                }).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            // Cancelled (or a 401) before every id was started: the rest stays pending; what was fetched is still applied.
+        }
+
+        List<(string Id, Exception Error)> returned = [];
+        // Not cancellable: the fetched state must not be dropped once it is here (a short local transaction).
+        using (await _gate.WriteAsync(CancellationToken.None).ConfigureAwait(false))
+        {
+            lock (_commitLock)
+            {
+                var changes = new List<ItemChange>();
+                var resolved = new List<string>();
+                _db.RunInTransaction(() =>
+                {
+                    // Folders first, so a refetched child finds its refetched parent.
+                    foreach (var (id, item) in fetched.OrderBy(f => f.Value is { IsFolder: true } ? 0 : 1)
+                                 .ThenBy(f => f.Key, StringComparer.Ordinal))
+                    {
+                        if (_written.TryGetValue(id, out var gen) && gen > since) continue; // stays pending
+                        if (item is not null) ApplyUpsert(item, changes);
+                        else if (_db.GetItem(id) is { } old)
+                        {
+                            _db.DeleteSubtree(id);
+                            changes.Add(new ItemChange(old, null));
+                        }
+                        resolved.Add(id);
+                    }
+                });
+                foreach (var id in resolved.Concat(rejected.Keys)) _pendingRefetch.Remove(id);
+                Enqueue(changes);
+                foreach (var (id, e) in errors.OrderBy(e => e.Key, StringComparer.Ordinal))
+                {
+                    if (e is SyncApiException { IsAuthFailure: true } || !_pendingRefetch.TryGetValue(id, out var pending))
+                    {
+                        returned.Add((id, e));
+                        continue;
+                    }
+                    if (++pending.Failures < MaxRefetchAttempts)
+                    {
+                        returned.Add((id, e));
+                        continue;
+                    }
+                    _pendingRefetch.Remove(id);
+                    _outbox.Enqueue(() => RefetchAbandoned?.Invoke(id, e));
+                }
+                foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
+            }
+        }
+
+        if (returned.Select(r => r.Error).OfType<SyncApiException>().FirstOrDefault(e => e.IsAuthFailure) is { } auth)
+            ExceptionDispatchInfo.Capture(auth).Throw();
+        ct.ThrowIfCancellationRequested();
+        return returned.Count > 0 ? ExceptionDispatchInfo.Capture(returned[0].Error) : null;
+    }
+
+    /// <summary>A 4xx a retry would not change (not 401, 408, 423 or 429; 404 is handled as a deletion).</summary>
+    private static bool IsPermanent(SyncApiException e) =>
+        (int)e.Status is >= 400 and < 500 && !e.IsAuthFailure && !e.IsTransient && e.Status != HttpStatusCode.RequestTimeout;
 
     private async Task<SpaceRound> FetchRoundAsync(SyncSpace space, string cursor, CancellationToken ct)
     {
@@ -317,7 +509,8 @@ public sealed class MirrorSync
     /// time). A fetched parent whose own parent is listed joins its round as an upsert; otherwise the children's
     /// upserts are dropped by <see cref="Apply"/>. A failed fetch (other than 404) withholds its space's round.
     /// </summary>
-    private async Task<ExceptionDispatchInfo?> FetchUnknownParentsAsync(List<SpaceRound> rounds, CancellationToken ct)
+    private async Task<ExceptionDispatchInfo?> FetchUnknownParentsAsync(List<SpaceRound> rounds, HashSet<string> unavailable,
+        CancellationToken ct)
     {
         var upserted = rounds.SelectMany(r => r.Changes).Where(c => c.Op == SyncIds.Upsert).Select(c => c.Item!.Id)
             .ToHashSet(StringComparer.Ordinal);
@@ -351,7 +544,8 @@ public sealed class MirrorSync
         foreach (var (round, e) in failed)
         {
             rounds.Remove(round);
-            if (!e.IsSpaceUnavailable) failure ??= ExceptionDispatchInfo.Capture(e);
+            if (e.IsSpaceUnavailable) unavailable.Add(round.SpaceId);
+            else failure ??= ExceptionDispatchInfo.Capture(e);
         }
         foreach (var (id, item) in fetched)
         {
@@ -361,14 +555,17 @@ public sealed class MirrorSync
         return failure;
     }
 
-    /// <summary>Applies the rounds (inside the caller's transaction): all upserts, then the deletes.</summary>
-    private List<ItemChange> Apply(List<SpaceRound> rounds)
+    /// <summary>
+    /// Applies the rounds (inside the caller's transaction): all upserts, then the deletes. Ids that are
+    /// <paramref name="stale"/> (written locally after the fetch began) are left as they are.
+    /// </summary>
+    private List<ItemChange> Apply(List<SpaceRound> rounds, Func<string, string, bool> stale)
     {
         var changes = new List<ItemChange>();
         var upserted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var round in rounds)
             foreach (var c in round.Changes)
-                if (c.Op == SyncIds.Upsert)
+                if (c.Op == SyncIds.Upsert && !stale(c.Item!.Id, round.SpaceId))
                 {
                     upserted.Add(c.Item!.Id);
                     ApplyUpsert(c.Item, changes);
@@ -378,7 +575,7 @@ public sealed class MirrorSync
             foreach (var c in round.Changes)
             {
                 // An id upserted in this round in another space was moved there (reported by its upsert).
-                if (c.Op != SyncIds.Delete || c.Id is not { } id || upserted.Contains(id)) continue;
+                if (c.Op != SyncIds.Delete || c.Id is not { } id || upserted.Contains(id) || stale(id, round.SpaceId)) continue;
                 // Unknown: ignore. Already in another space: moved by an earlier round, this is its old space's delete.
                 if (_db.GetItem(id) is not { } old || old.SpaceId != round.SpaceId) continue;
                 _db.DeleteSubtree(id);
@@ -391,7 +588,7 @@ public sealed class MirrorSync
             foreach (var folderId in round.Relisted)
                 foreach (var child in _db.GetChildren(folderId))
                 {
-                    if (round.Seen.Contains(child.Id) || upserted.Contains(child.Id)) continue;
+                    if (round.Seen.Contains(child.Id) || upserted.Contains(child.Id) || stale(child.Id, round.SpaceId)) continue;
                     _db.DeleteSubtree(child.Id);
                     changes.Add(new ItemChange(child, null));
                 }
@@ -414,6 +611,48 @@ public sealed class MirrorSync
             // Moved below a folder that is not listed (or whose parent is unknown): it leaves the mirror.
             _db.DeleteSubtree(item.Id);
             changes.Add(new ItemChange(old, null));
+        }
+    }
+
+    // ----- local writes -----
+
+    /// <summary>
+    /// Applies what a write request of this client answered (the created, moved or uploaded item, or a deletion)
+    /// at once, instead of waiting for the next drain, and reports it to the host like a remote change. Upserts
+    /// follow the drain rules (kept only below listed folders); a delete of an unknown id is ignored. The later
+    /// drain sees the same entries again and reports nothing new. A drain that fetched before this write does not
+    /// overwrite it (it skips the written ids; the next drain applies their journal entries).
+    /// </summary>
+    public async Task ApplyAsync(IReadOnlyList<SyncChange> changes, CancellationToken ct = default)
+    {
+        try
+        {
+            using (await _gate.WriteAsync(ct).ConfigureAwait(false))
+            {
+                lock (_commitLock)
+                {
+                    var reported = new List<ItemChange>();
+                    foreach (var c in changes)
+                        if ((c.Op == SyncIds.Upsert ? c.Item?.Id : c.Id) is { } written) _written[written] = ++_writeGen;
+                    _db.RunInTransaction(() =>
+                    {
+                        foreach (var c in changes)
+                        {
+                            if (c.Op == SyncIds.Upsert && c.Item is { } item) ApplyUpsert(item, reported);
+                            else if (c.Op == SyncIds.Delete && c.Id is { } id && _db.GetItem(id) is { } old)
+                            {
+                                _db.DeleteSubtree(id);
+                                reported.Add(new ItemChange(old, null));
+                            }
+                        }
+                    });
+                    Enqueue(reported);
+                }
+            }
+        }
+        finally
+        {
+            Deliver();
         }
     }
 
@@ -440,6 +679,7 @@ public sealed class MirrorSync
     {
         var before = GetSpaceViews();
         _db.ReplaceSpaces(account.Spaces);
+        PrunePendingLocked();
         lock (_viewLock)
         {
             _ui = ui;
@@ -477,8 +717,9 @@ public sealed class MirrorSync
 
     /// <summary>
     /// Delivers queued notifications outside every lock. One deliverer at a time: a caller that finds delivery running
-    /// (another thread, or a callback re-entering this class) leaves its entries to it. A throwing callback stops the
-    /// delivery; the remaining entries go out with the next one.
+    /// (another thread, or a callback re-entering this class) leaves its entries to it. A throwing callback is caught
+    /// per entry and reported through <see cref="HostCallbackFailed"/>; the remaining entries are still delivered and
+    /// the caller's own result or exception is kept.
     /// </summary>
     private void Deliver()
     {
@@ -487,7 +728,17 @@ public sealed class MirrorSync
             if (Interlocked.CompareExchange(ref _delivering, 1, 0) != 0) return;
             try
             {
-                while (_outbox.TryDequeue(out var notify)) notify();
+                while (_outbox.TryDequeue(out var notify))
+                {
+                    try
+                    {
+                        notify();
+                    }
+                    catch (Exception e)
+                    {
+                        try { HostCallbackFailed?.Invoke(e); } catch { /* nothing left to report to */ }
+                    }
+                }
             }
             finally
             {
