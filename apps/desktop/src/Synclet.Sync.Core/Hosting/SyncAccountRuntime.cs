@@ -27,6 +27,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 {
     public static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(60);
     public static readonly TimeSpan AccountInterval = TimeSpan.FromMinutes(15);
+    /// <summary>Download progress changes the status at most this often.</summary>
+    public static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(250);
 
     private readonly ISyncApi _api;
     private readonly IEventSource _events;
@@ -51,7 +53,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     // Status.
     private readonly object _statusLock = new();
-    private readonly object _raiseLock = new();
+    // StatusChanged is raised by one dispatcher, without any lock held; changes only mark the status dirty.
+    private readonly Channel<bool> _statusDirty =
+        Channel.CreateBounded<bool>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest });
+    private readonly Task _dispatcher;
     private SyncState _state = SyncState.Starting;
     private readonly List<(string? Key, SyncProblem Problem)> _problems = [];
     private readonly Dictionary<long, TransferInfo> _transfers = [];
@@ -62,6 +67,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     // Lifecycle.
     private readonly object _lifeLock = new();
     private CancellationTokenSource? _stop;
+    private Task _start = Task.CompletedTask;
     private Task _running = Task.CompletedTask;
     private bool _disposed;
 
@@ -81,11 +87,16 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         _uploads.Changed += OnUploadsChanged;
         _uploads.Blocked += (request, e) => AddProblem(UploadKey(request), request.LocalPath, CodeOf(e), e.Message);
         _uploads.CallbackError += e => AddProblem(null, "upload_callback", e.Message);
+        _dispatcher = Task.Run(DispatchStatusAsync, CancellationToken.None);
     }
 
     public Account Account { get; }
 
-    /// <summary>Raised (one at a time, on any thread) after the status changed; carries the new snapshot.</summary>
+    /// <summary>
+    /// Raised after the status changed, one at a time on a dispatcher thread with no lock of the runtime held (a
+    /// handler may marshal synchronously to a UI thread). Changes in quick succession are coalesced: the snapshot
+    /// is read when the handler runs, so the last one raised is always the current one.
+    /// </summary>
     public event Action<SyncStatus>? StatusChanged;
 
     /// <summary>Ids of pinned files whose content the platform must fetch (it skips the ones it already holds).</summary>
@@ -112,40 +123,49 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     /// </summary>
     public async Task StartAsync(CancellationToken ct = default)
     {
-        CancellationTokenSource stop;
+        Task start;
         lock (_lifeLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_stop is not null) throw new InvalidOperationException("The runtime was already started.");
-            _stop = stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            _start = start = StartCoreAsync(_stop.Token);
         }
+        await start.ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+    }
+
+    private async Task StartCoreAsync(CancellationToken token)
+    {
+        await Task.Yield(); // StartAsync returns its task before the first round runs
         lock (_statusLock) _pendingUploads = _uploads.Pending;
         RaiseStatus();
-        var token = stop.Token;
         await RoundAsync(token).ConfigureAwait(false);
-        ct.ThrowIfCancellationRequested();
         lock (_lifeLock)
         {
-            if (token.IsCancellationRequested || _disposed) return;
+            if (token.IsCancellationRequested) return;
             _running = Task.WhenAll(
-                Task.Run(() => Loop(EventLoopAsync, token), CancellationToken.None),
-                Task.Run(() => Loop(WorkLoopAsync, token), CancellationToken.None),
-                Task.Run(() => Loop(PollLoopAsync, token), CancellationToken.None),
-                Task.Run(() => Loop(AccountLoopAsync, token), CancellationToken.None),
-                Task.Run(() => Loop(UploadLoopAsync, token), CancellationToken.None),
-                Task.Run(() => Loop(PinLoopAsync, token), CancellationToken.None));
+                Task.Run(() => Loop(EventLoopAsync, "events", token), CancellationToken.None),
+                Task.Run(() => Loop(WorkLoopAsync, RoundKey, token), CancellationToken.None),
+                Task.Run(() => Loop(PollLoopAsync, "poll", token), CancellationToken.None),
+                Task.Run(() => Loop(AccountLoopAsync, "account", token), CancellationToken.None),
+                Task.Run(() => Loop(UploadLoopAsync, "uploads", token), CancellationToken.None),
+                Task.Run(() => Loop(PinLoopAsync, PinsKey, token), CancellationToken.None));
         }
     }
 
-    /// <summary>Stops everything and waits for it. Queued uploads stay queued. Safe to call more than once.</summary>
+    /// <summary>
+    /// Stops everything and waits for it, including a first round still running in <see cref="StartAsync"/>.
+    /// Queued uploads stay queued. Safe to call more than once.
+    /// </summary>
     public async Task StopAsync()
     {
+        CancelStop();
+        Task start;
+        lock (_lifeLock) start = _start;
+        await start.ConfigureAwait(false); // never faults: the round reports its errors
         Task running;
-        lock (_lifeLock)
-        {
-            if (!_disposed) _stop?.Cancel();
-            running = _running;
-        }
+        lock (_lifeLock) running = _running; // set by the start task, which has finished
         await running.ConfigureAwait(false);
     }
 
@@ -154,13 +174,31 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         await StopAsync().ConfigureAwait(false);
         lock (_lifeLock)
         {
+            if (_disposed) return;
             _disposed = true;
             _stop?.Dispose();
         }
+        _statusDirty.Writer.TryComplete();
+        await _dispatcher.ConfigureAwait(false);
     }
 
-    /// <summary>Runs a background part; it ends with the token. Errors are reported, never thrown.</summary>
-    private async Task Loop(Func<CancellationToken, Task> body, CancellationToken token)
+    /// <summary>Cancels the stop token, outside every lock (its callbacks run synchronously).</summary>
+    private void CancelStop()
+    {
+        CancellationTokenSource? stop;
+        lock (_lifeLock) stop = _disposed ? null : _stop;
+        try
+        {
+            stop?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Disposed meanwhile: already stopped.
+        }
+    }
+
+    /// <summary>Runs a background part; it ends with the token. Errors are reported (as problem <paramref name="key"/>), never thrown.</summary>
+    private async Task Loop(Func<CancellationToken, Task> body, string key, CancellationToken token)
     {
         try
         {
@@ -171,7 +209,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         }
         catch (Exception e)
         {
-            HandleFailure(e, null);
+            HandleFailure(e, key);
         }
     }
 
@@ -209,10 +247,15 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         RaiseStatus();
         try
         {
+            long? lastRaise = null;
             var progress = new Progress(written =>
             {
                 lock (_statusLock)
                     if (_transfers.TryGetValue(serial, out var t)) _transfers[serial] = t with { BytesDone = written };
+                // At most one status change per ProgressInterval; the snapshot always holds the latest count.
+                var now = _time.GetTimestamp();
+                if (lastRaise is { } last && _time.GetElapsedTime(last, now) < ProgressInterval) return;
+                lastRaise = now;
                 RaiseStatus();
             });
             return await GuardAsync(() => _api.DownloadAsync(id, destination, offset, length, item?.ContentEtag, progress, ct))
@@ -237,7 +280,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     public async Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default)
     {
         var item = await GuardAsync(() => _api.CreateFolderAsync(parentId, name, OnConflict.Fail, ct)).ConfigureAwait(false);
-        await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, item, null)], ct).ConfigureAwait(false);
+        // Done on the server: the mirror must follow even if the caller gives up now.
+        await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, item, null)], CancellationToken.None).ConfigureAwait(false);
         return Record(item);
     }
 
@@ -249,7 +293,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     public async Task<ItemRecord> MoveAsync(string id, string? newParentId, string? newName, CancellationToken ct = default)
     {
         var item = await GuardAsync(() => _api.PatchItemAsync(id, newName, newParentId, null, ct)).ConfigureAwait(false);
-        await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, item, null)], ct).ConfigureAwait(false);
+        await _mirror.ApplyAsync([new SyncChange(SyncIds.Upsert, item, null)], CancellationToken.None).ConfigureAwait(false);
         return Record(item);
     }
 
@@ -261,7 +305,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             await _api.DeleteItemAsync(id, null, ct).ConfigureAwait(false);
             return true;
         }).ConfigureAwait(false);
-        await _mirror.ApplyAsync([new SyncChange(SyncIds.Delete, null, id)], ct).ConfigureAwait(false);
+        await _mirror.ApplyAsync([new SyncChange(SyncIds.Delete, null, id)], CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <summary>The stored record of a server item, or one built from it when the mirror does not keep it.</summary>
@@ -349,6 +393,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             var ids = all ? _db.GetSpaces().Select(s => s.Id).ToList() : spaces.ToList();
             if (ids.Count > 0) await _mirror.DrainAsync(ids, token).ConfigureAwait(false);
             lock (_statusLock) _lastSync = _time.GetUtcNow();
+            RemoveProblem(RoundKey);
             SetState(SyncState.Idle);
         }
         catch (Exception e)
@@ -360,7 +405,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
                 _dirtySpaces.UnionWith(spaces);
             }
             if (token.IsCancellationRequested) return;
-            HandleFailure(e, null);
+            HandleFailure(e, RoundKey);
         }
     }
 
@@ -469,7 +514,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             }
             catch (Exception e) when (!token.IsCancellationRequested)
             {
-                HandleFailure(e, null);
+                HandleFailure(e, "uploads");
                 if (e is SyncApiException { IsAuthFailure: true }) return;
                 await Task.Delay(PollInterval, _time, token).ConfigureAwait(false);
             }
@@ -538,13 +583,14 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
                     files = needed.Union(expanded, StringComparer.Ordinal).ToList();
                     _pins.OnRemoved(changes.Where(c => c.New is null).Select(c => c.Old!.Id));
                 }
+                RemoveProblem(PinsKey);
                 RaiseContentNeeded(files);
             }
             catch (Exception e) when (!token.IsCancellationRequested)
             {
                 // CompletePinsAsync covers whatever this missed: it runs again after the next successful round.
                 lock (_workLock) _completePins = true;
-                HandleFailure(e, null);
+                HandleFailure(e, PinsKey);
             }
         }
     }
@@ -596,25 +642,30 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         }
     }
 
-    /// <summary>401 → AuthRequired/SignedOut and stop; transient → Offline; anything else → a problem and Error.</summary>
-    private void HandleFailure(Exception e, string? path)
+    /// <summary>
+    /// 401 → AuthRequired/SignedOut and stop; transient → Offline; anything else → a problem and Error. With a
+    /// <paramref name="key"/> (the failing part), repeated failures update one problem that the part's next success clears.
+    /// </summary>
+    private void HandleFailure(Exception e, string? key)
     {
         switch (e)
         {
             case SyncApiException { IsAuthFailure: true } auth:
                 SetState(auth.IsDeviceRevoked ? SyncState.SignedOut : SyncState.AuthRequired);
-                lock (_lifeLock)
-                    if (!_disposed) _stop?.Cancel();
+                CancelStop();
                 break;
             case SyncApiException { IsTransient: true }:
                 SetState(SyncState.Offline);
                 break;
             default:
-                AddProblem(path, CodeOf(e), e.Message);
+                AddProblem(key, null, CodeOf(e), e.Message);
                 SetState(SyncState.Error);
                 break;
         }
     }
+
+    private const string RoundKey = "round";
+    private const string PinsKey = "pins";
 
     private static string CodeOf(Exception e) => e switch
     {
@@ -665,10 +716,12 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         RaiseStatus();
     }
 
-    /// <summary>Raises the current snapshot, one at a time, so the last raised snapshot is always the newest.</summary>
-    private void RaiseStatus()
+    /// <summary>Marks the status changed; the dispatcher raises <see cref="StatusChanged"/>.</summary>
+    private void RaiseStatus() => _statusDirty.Writer.TryWrite(true);
+
+    private async Task DispatchStatusAsync()
     {
-        lock (_raiseLock)
+        await foreach (var _ in _statusDirty.Reader.ReadAllAsync().ConfigureAwait(false))
         {
             try
             {

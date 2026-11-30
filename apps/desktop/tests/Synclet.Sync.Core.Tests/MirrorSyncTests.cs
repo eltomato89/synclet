@@ -699,6 +699,34 @@ public sealed class MirrorSyncTests : IDisposable
         Assert.Empty(_host.Changes);
     }
 
+    [Fact]
+    public async Task Stale_drain_does_not_resurrect_a_local_delete()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        var api = new HoldingApi(_server);
+        var sync = new MirrorSync(api, _db, _host);
+        await sync.ReloadSpacesAsync(await _server.GetAccountAsync(Ct), De, Ct);
+        await sync.ListChildrenAsync("root", Ct);
+        _server.Rename(file.Id, "b.txt");
+        var fetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        api.AfterChanges = (_, page) => page.Changes.Count > 0 && fetched.TrySetResult() ? release.Task : Task.CompletedTask;
+
+        var drain = sync.DrainAsync([SyncIds.PersonalSpace], Ct);
+        await fetched.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+        await _server.DeleteItemAsync(file.Id, null, Ct);
+        await sync.ApplyAsync([new SyncChange(SyncIds.Delete, null, file.Id)], Ct);
+        _host.Clear();
+        release.SetResult();
+        await drain;
+
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Empty(_host.Changes);
+        await sync.DrainAsync([SyncIds.PersonalSpace], Ct); // applies the journal's delete: nothing to do
+        Assert.Null(_db.GetItem(file.Id));
+        Assert.Empty(_host.Changes);
+    }
+
     /// <summary>Passes everything through but drops change entries the filter rejects.</summary>
     private sealed class FilteringApi(FakeSyncServer inner, Func<SyncChange, bool> keep) : ISyncApi
     {

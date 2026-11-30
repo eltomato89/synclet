@@ -40,6 +40,9 @@ public sealed class MirrorSync
     private readonly object _viewLock = new();
     private CultureInfo _ui = CultureInfo.CurrentUICulture;
     private List<string> _spaceOrder = [];
+    // Local writes (ApplyAsync) by id, with the write generation; guarded by _commitLock.
+    private readonly Dictionary<string, long> _written = new(StringComparer.Ordinal);
+    private long _writeGen;
 
     public MirrorSync(ISyncApi api, SyncStateDb db, ISyncHost host)
     {
@@ -200,6 +203,12 @@ public sealed class MirrorSync
 
     private async Task DrainLockedAsync(IReadOnlyCollection<string> spaceIds, CancellationToken ct)
     {
+        // Ids written locally after this point are newer than anything fetched below: the apply leaves them alone and
+        // the next drain applies their journal entries (they come after the cursors stored now).
+        long since;
+        lock (_commitLock) since = _writeGen;
+        bool Stale(string id) => _written.TryGetValue(id, out var gen) && gen > since;
+
         // Fetch without the gate: listings (platform callbacks with timeouts) must not wait for the network.
         var spaces = _db.GetSpaces().ToDictionary(s => s.Id, StringComparer.Ordinal);
         var rounds = new List<SpaceRound>();
@@ -235,11 +244,13 @@ public sealed class MirrorSync
                 var changes = new List<ItemChange>();
                 _db.RunInTransaction(() =>
                 {
-                    changes = Apply(rounds);
+                    changes = Apply(rounds, Stale);
                     foreach (var r in rounds) _db.SetCursor(r.SpaceId, r.Cursor);
                     foreach (var id in removed) _db.DeleteSpace(id);
                 });
                 Enqueue(changes);
+                // Writes up to the snapshot matter to no later drain (their snapshots are newer).
+                foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
                 if (removed.Count > 0)
                 {
                     var views = GetSpaceViews();
@@ -367,14 +378,17 @@ public sealed class MirrorSync
         return failure;
     }
 
-    /// <summary>Applies the rounds (inside the caller's transaction): all upserts, then the deletes.</summary>
-    private List<ItemChange> Apply(List<SpaceRound> rounds)
+    /// <summary>
+    /// Applies the rounds (inside the caller's transaction): all upserts, then the deletes. Ids that are
+    /// <paramref name="stale"/> (written locally after the fetch began) are left as they are.
+    /// </summary>
+    private List<ItemChange> Apply(List<SpaceRound> rounds, Func<string, bool> stale)
     {
         var changes = new List<ItemChange>();
         var upserted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var round in rounds)
             foreach (var c in round.Changes)
-                if (c.Op == SyncIds.Upsert)
+                if (c.Op == SyncIds.Upsert && !stale(c.Item!.Id))
                 {
                     upserted.Add(c.Item!.Id);
                     ApplyUpsert(c.Item, changes);
@@ -384,7 +398,7 @@ public sealed class MirrorSync
             foreach (var c in round.Changes)
             {
                 // An id upserted in this round in another space was moved there (reported by its upsert).
-                if (c.Op != SyncIds.Delete || c.Id is not { } id || upserted.Contains(id)) continue;
+                if (c.Op != SyncIds.Delete || c.Id is not { } id || upserted.Contains(id) || stale(id)) continue;
                 // Unknown: ignore. Already in another space: moved by an earlier round, this is its old space's delete.
                 if (_db.GetItem(id) is not { } old || old.SpaceId != round.SpaceId) continue;
                 _db.DeleteSubtree(id);
@@ -397,7 +411,7 @@ public sealed class MirrorSync
             foreach (var folderId in round.Relisted)
                 foreach (var child in _db.GetChildren(folderId))
                 {
-                    if (round.Seen.Contains(child.Id) || upserted.Contains(child.Id)) continue;
+                    if (round.Seen.Contains(child.Id) || upserted.Contains(child.Id) || stale(child.Id)) continue;
                     _db.DeleteSubtree(child.Id);
                     changes.Add(new ItemChange(child, null));
                 }
@@ -429,7 +443,8 @@ public sealed class MirrorSync
     /// Applies what a write request of this client answered (the created, moved or uploaded item, or a deletion)
     /// at once, instead of waiting for the next drain, and reports it to the host like a remote change. Upserts
     /// follow the drain rules (kept only below listed folders); a delete of an unknown id is ignored. The later
-    /// drain sees the same entries again and reports nothing new.
+    /// drain sees the same entries again and reports nothing new. A drain that fetched before this write does not
+    /// overwrite it (it skips the written ids; the next drain applies their journal entries).
     /// </summary>
     public async Task ApplyAsync(IReadOnlyList<SyncChange> changes, CancellationToken ct = default)
     {
@@ -440,6 +455,8 @@ public sealed class MirrorSync
                 lock (_commitLock)
                 {
                     var reported = new List<ItemChange>();
+                    foreach (var c in changes)
+                        if ((c.Op == SyncIds.Upsert ? c.Item?.Id : c.Id) is { } written) _written[written] = ++_writeGen;
                     _db.RunInTransaction(() =>
                     {
                         foreach (var c in changes)

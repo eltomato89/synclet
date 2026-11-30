@@ -16,6 +16,7 @@ public sealed class RuntimeTests : IAsyncDisposable
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
 
     private readonly FakeSyncServer _server = new();
+    private readonly HoldingApi _api;
     private readonly SyncStateDb _db;
     private readonly RecordingHost _host = new();
     private readonly TrackingTimeProvider _time = new(Start);
@@ -27,9 +28,10 @@ public sealed class RuntimeTests : IAsyncDisposable
     public RuntimeTests()
     {
         _db = SyncStateDb.InMemory(_time);
+        _api = new HoldingApi(_server);
         var account = new Account("srv1:u1", "0123456789abcdef", new Uri("https://sync.example"), "u1", "anna", "Anna",
             "Annas PC", Start);
-        _runtime = new SyncAccountRuntime(account, _server, _events, _db, _host, _time, new CultureInfo("de-DE"),
+        _runtime = new SyncAccountRuntime(account, _api, _events, _db, _host, _time, new CultureInfo("de-DE"),
             "Annas PC", "Linux");
         _runtime.ContentNeeded += files =>
         {
@@ -391,19 +393,111 @@ public sealed class RuntimeTests : IAsyncDisposable
     {
         var file = _server.AddFile("root", "a.txt", "hallo welt");
         await StartAsync();
-        var seen = new List<TransferInfo>();
-        _runtime.StatusChanged += s =>
-        {
-            lock (seen) seen.AddRange(s.Transfers);
-        };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = c => c.StartsWith("download ", StringComparison.Ordinal) ? release.Task : Task.CompletedTask;
 
         using var target = new MemoryStream();
-        var n = await _runtime.DownloadAsync(file.Id, target, ct: Ct);
+        var download = _runtime.DownloadAsync(file.Id, target, ct: Ct);
+        await WaitUntilAsync(() => _runtime.Status.Transfers.Count == 1);
+        var t = _runtime.Status.Transfers[0];
+        Assert.Equal((file.Id, "a.txt", TransferDirection.Download, 0L, (long?)10), (t.ItemId, t.Name, t.Direction, t.BytesDone, t.BytesTotal));
 
-        Assert.Equal(10, n);
-        Assert.Contains(seen, t => t is { ItemId: var id, Name: "a.txt", BytesTotal: 10 } && id == file.Id);
-        Assert.Contains(seen, t => t.BytesDone == 10);
-        Assert.Empty(_runtime.Status.Transfers);
+        release.SetResult();
+        Assert.Equal(10, await download.WaitAsync(Timeout, Ct));
+        await WaitUntilAsync(() => _runtime.Status.Transfers.Count == 0);
+        Assert.Equal("hallo welt", System.Text.Encoding.UTF8.GetString(target.ToArray()));
+    }
+
+    [Fact]
+    public async Task Stale_drain_does_not_revert_a_local_move()
+    {
+        var file = _server.AddFile("root", "a.txt");
+        var folder = _server.AddFolder("root", "Ziel");
+        await StartAsync(folder.Id);
+        _server.Rename(file.Id, "a1.txt"); // the drain fetches the file, still in root
+        var fetched = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _api.AfterChanges = (_, page) => page.Changes.Count > 0 && fetched.TrySetResult() ? release.Task : Task.CompletedTask;
+
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await fetched.Task.WaitAsync(Timeout, Ct);
+        await _runtime.MoveAsync(file.Id, folder.Id, null, Ct);
+        Assert.Equal(folder.Id, _db.GetItem(file.Id)!.ParentId);
+        release.SetResult();
+        await WaitUntilAsync(() => _runtime.Status.State == SyncState.Idle);
+
+        Assert.Equal(folder.Id, _db.GetItem(file.Id)!.ParentId);
+        Assert.Equal(folder.Id, _host.Changes.Last(c => c.New?.Id == file.Id || c.Old?.Id == file.Id).New?.ParentId);
+
+        // The next drain applies the journal entries of the move: the state stays.
+        var reported = _host.Changes.Count;
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => CallCount("changes personal ") == 2 && _runtime.Status.State == SyncState.Idle);
+        Assert.Equal((folder.Id, "a1.txt"), (_db.GetItem(file.Id)!.ParentId, _db.GetItem(file.Id)!.Name));
+        Assert.DoesNotContain(_host.Changes.Skip(reported), c => c.New?.Id == file.Id && c.New.ParentId != folder.Id);
+    }
+
+    [Fact]
+    public async Task Stop_waits_for_the_first_round()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = c => c == "account" && entered.TrySetResult() ? release.Task : Task.CompletedTask;
+
+        var start = _runtime.StartAsync(Ct);
+        await entered.Task.WaitAsync(Timeout, Ct);
+        var stop = _runtime.StopAsync();
+        Assert.False(stop.IsCompleted);
+
+        release.SetResult();
+        await stop.WaitAsync(Timeout, Ct);
+        await start.WaitAsync(Timeout, Ct);
+        Assert.False(_events.Started.IsCompleted); // stopped before the loops started
+    }
+
+    [Fact]
+    public async Task Repeated_round_failures_are_one_problem()
+    {
+        await StartAsync();
+        var failing = true;
+        _server.BeforeCall = c =>
+        {
+            if (failing && c.StartsWith("changes ", StringComparison.Ordinal)) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
+        };
+
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => _runtime.Status is { State: SyncState.Error, Problems.Count: 1 });
+        for (var i = 2; i <= 4; i++)
+        {
+            await _time.WaitForTimerAsync(SyncAccountRuntime.PollInterval, Ct);
+            _time.Advance(SyncAccountRuntime.PollInterval);
+            var n = i;
+            await WaitUntilAsync(() => CallCount("changes personal ") == n && _runtime.Status.State == SyncState.Error);
+        }
+        Assert.Equal(SyncErrorCodes.Forbidden, Assert.Single(_runtime.Status.Problems).Code);
+
+        failing = false;
+        await _time.WaitForTimerAsync(SyncAccountRuntime.PollInterval, Ct);
+        _time.Advance(SyncAccountRuntime.PollInterval);
+        await WaitUntilAsync(() => _runtime.Status is { State: SyncState.Idle, Problems.Count: 0 });
+    }
+
+    [Fact]
+    public async Task Status_handler_may_wait_for_another_thread_that_changes_the_status()
+    {
+        await StartAsync();
+        var request = new UploadRequest("k1", null, "root", "x.txt", LocalFile("x.txt", "x"), null);
+        var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var once = 0;
+        _runtime.StatusChanged += _ =>
+        {
+            // Like a synchronous marshal to a UI thread that is itself busy in a runtime call.
+            if (Interlocked.Exchange(ref once, 1) == 0)
+                result.TrySetResult(Task.Run(() => _runtime.EnqueueUpload(request)).Wait(TimeSpan.FromSeconds(5)));
+        };
+
+        await _events.PushAsync(new SyncEvent.AccountChanged());
+        Assert.True(await result.Task.WaitAsync(Timeout, Ct));
     }
 
     [Fact]
