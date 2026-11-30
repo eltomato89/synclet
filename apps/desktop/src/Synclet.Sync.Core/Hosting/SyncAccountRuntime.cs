@@ -378,6 +378,13 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     // ---------------- rounds ----------------
 
+    /// <summary>
+    /// "Sync now": the next round reloads <c>/account</c> and drains every space (coalesced with whatever is already
+    /// requested). Returns at once; the round runs on the runtime's work loop (before <see cref="StartAsync"/> it waits
+    /// for the start, after a stop it is dropped).
+    /// </summary>
+    public void RequestSync() => Request(account: true, allSpaces: true);
+
     private void Request(bool account = false, bool allSpaces = false, string? space = null)
     {
         lock (_workLock)

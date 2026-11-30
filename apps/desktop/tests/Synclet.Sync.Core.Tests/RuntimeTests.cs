@@ -227,6 +227,24 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Request_sync_reloads_account_and_drains_every_space()
+    {
+        var team = _server.AddSpace("Team");
+        await StartAsync(_server.RootOf(team));
+        await _events.PushAsync(new SyncEvent.Connected());
+        _server.AddFile("root", "a.txt");
+        _server.AddFile(_server.RootOf(team), "t.txt");
+
+        _runtime.RequestSync();
+
+        await WaitUntilAsync(() => Has("root", "a.txt") && Has(_server.RootOf(team), "t.txt")
+            && _runtime.Status.State == SyncState.Idle);
+        Assert.Equal(1, CallCount("account"));
+        Assert.Equal(1, CallCount("changes personal "));
+        Assert.Equal(1, CallCount($"changes {team} "));
+    }
+
+    [Fact]
     public async Task Account_reload_every_15_minutes()
     {
         await StartAsync();
