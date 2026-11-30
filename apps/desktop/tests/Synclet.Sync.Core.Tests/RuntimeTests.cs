@@ -24,6 +24,8 @@ public sealed class RuntimeTests : IAsyncDisposable
     private readonly SyncAccountRuntime _runtime;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "synclet-rt-" + Guid.NewGuid().ToString("N"));
     private readonly List<string> _needed = [];
+    /// <summary>Raised after <see cref="_needed"/> grew (a waiter re-checks; ContentNeeded itself could race with the recording).</summary>
+    private event Action? NeededChanged;
 
     public RuntimeTests()
     {
@@ -36,6 +38,7 @@ public sealed class RuntimeTests : IAsyncDisposable
         _runtime.ContentNeeded += files =>
         {
             lock (_needed) _needed.AddRange(files);
+            NeededChanged?.Invoke();
         };
         Directory.CreateDirectory(_dir);
     }
@@ -70,7 +73,11 @@ public sealed class RuntimeTests : IAsyncDisposable
         lock (_needed) return _needed.ToArray();
     }
 
-    /// <summary>Waits (without sleeping) until <paramref name="done"/> holds; re-checked on every status change and ContentNeeded.</summary>
+    /// <summary>
+    /// Waits (without sleeping) until <paramref name="done"/> holds; re-checked on every status change, recorded
+    /// ContentNeeded and host notification. A condition that becomes true in the middle of a round (the mirror is written before the
+    /// round ends and before the host is told) must include what the assertions after it read, e.g. the Idle state.
+    /// </summary>
     private async Task WaitUntilAsync(Func<bool> done)
     {
         var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -78,18 +85,30 @@ public sealed class RuntimeTests : IAsyncDisposable
         {
             try { if (done()) signal.TrySetResult(); } catch (Exception e) { signal.TrySetException(e); }
         }
-        void CheckFiles(IReadOnlyList<string> _) => Check(null!);
+        void Recheck() => Check(null!);
         _runtime.StatusChanged += Check;
-        _runtime.ContentNeeded += CheckFiles;
+        NeededChanged += Recheck;
+        _host.Notified += Recheck;
         try
         {
             Check(_runtime.Status);
             await signal.Task.WaitAsync(Timeout, Ct);
         }
+        catch (TimeoutException e)
+        {
+            // What the runtime did, to tell a lost wakeup from a wrong expectation.
+            var status = _runtime.Status;
+            string[] calls;
+            lock (_server.Calls) calls = _server.Calls.ToArray();
+            throw new TimeoutException($"Condition not met. State {status.State}, pending uploads {status.PendingUploads}, "
+                + $"problems [{string.Join("; ", status.Problems.Select(p => $"{p.Code} {p.Path}: {p.Message}"))}], "
+                + $"calls [{string.Join(" | ", calls)}], needed [{string.Join(", ", Needed())}]", e);
+        }
         finally
         {
             _runtime.StatusChanged -= Check;
-            _runtime.ContentNeeded -= CheckFiles;
+            NeededChanged -= Recheck;
+            _host.Notified -= Recheck;
         }
     }
 
@@ -130,7 +149,9 @@ public sealed class RuntimeTests : IAsyncDisposable
         _server.AddFile(teamRoot, "b.txt");
 
         await _events.PushAsync(new SyncEvent.Hello("0", new Dictionary<string, string>()));
-        await WaitUntilAsync(() => Has("root", "a.txt") && Has(teamRoot, "b.txt"));
+        // The round has ended (Idle after the mirror got both) and the host was told.
+        await WaitUntilAsync(() => Has("root", "a.txt") && Has(teamRoot, "b.txt") && _runtime.Status.State == SyncState.Idle
+            && _host.Changes.Any(c => c.New?.Name == "a.txt"));
 
         Assert.Equal(1, CallCount("account"));
         Assert.Equal(1, CallCount("changes personal "));
@@ -184,7 +205,9 @@ public sealed class RuntimeTests : IAsyncDisposable
         var team = _server.AddSpace("Projekte");
 
         await _events.PushAsync(new SyncEvent.AccountChanged());
-        await WaitUntilAsync(() => _runtime.GetSpaceViews().Count == 2);
+        // The round has ended (Idle after the spaces were stored) and the host was told.
+        await WaitUntilAsync(() => _runtime.GetSpaceViews().Count == 2 && _runtime.Status.State == SyncState.Idle
+            && _host.SpaceEvents.Count > 0);
 
         Assert.Equal(1, CallCount("account"));
         Assert.Contains(_runtime.GetSpaceViews(), v => v.Space.Id == team);
@@ -686,6 +709,95 @@ public sealed class RuntimeTests : IAsyncDisposable
         _time.Advance(UploadQueue.BlockedRetry);
         await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0);
         Assert.Empty(_runtime.Status.Problems);
+    }
+
+    [Fact]
+    public async Task Upload_failure_raises_UploadFailed()
+    {
+        await StartAsync();
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload ", StringComparison.Ordinal)) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
+        };
+        var failed = new TaskCompletionSource<(UploadRequest Request, SyncApiException Error, SyncProblem? Problem)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var path = LocalFile("x.txt", "x");
+        // The problem entry exists when the event is raised.
+        _runtime.UploadFailed += (r, e) => failed.TrySetResult((r, e, _runtime.Status.Problems.FirstOrDefault(p => p.Path == path)));
+
+        var request = new UploadRequest("k1", null, "root", "x.txt", path, null);
+        _runtime.EnqueueUpload(request);
+        var (raised, error, problem) = await failed.Task.WaitAsync(Timeout, Ct);
+
+        Assert.Equal(request, raised);
+        Assert.Equal(HttpStatusCode.Forbidden, error.Status);
+        Assert.Equal(SyncErrorCodes.Forbidden, problem?.Code);
+        await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0);
+        Assert.Equal(path, Assert.Single(_runtime.Status.Problems).Path); // still shown
+    }
+
+    [Fact]
+    public async Task Upload_failed_handler_error_is_a_problem()
+    {
+        await StartAsync();
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("upload ", StringComparison.Ordinal)) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
+        };
+        _runtime.UploadFailed += (_, _) => throw new InvalidOperationException("platform broke");
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "x.txt", LocalFile("x.txt", "x"), null));
+        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Code == "upload_callback"));
+        Assert.Contains(_runtime.Status.Problems, p => p.Code == SyncErrorCodes.Forbidden);
+    }
+
+    [Fact]
+    public async Task Abandoned_refetch_is_one_keyed_problem_with_path()
+    {
+        var folder = _server.AddFolder("root", "Akten");
+        var file = _server.AddFile(folder.Id, "a.txt");
+        await StartAsync(folder.Id);
+        _server.BeforeCall = c =>
+        {
+            if (c == $"item {file.Id}") throw Error(HttpStatusCode.InternalServerError, null);
+        };
+
+        await AbandonRefetchAsync(file.Id, "lokal.txt");
+        var problem = Assert.Single(_runtime.Status.Problems);
+        Assert.Equal("Meine Dateien/Akten/lokal.txt", problem.Path);
+        Assert.Equal("http_500", problem.Code);
+        Assert.Contains("lokal.txt", problem.Message, StringComparison.Ordinal);
+
+        // Abandoned again: the same problem, updated in place.
+        await AbandonRefetchAsync(file.Id, "lokal2.txt");
+        problem = Assert.Single(_runtime.Status.Problems);
+        Assert.Equal("Meine Dateien/Akten/lokal2.txt", problem.Path);
+        Assert.Contains("lokal2.txt", problem.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A local rename during a drain's fetch, then a remote one: the drain skips the id and refetches it; the refetch
+    /// fails (BeforeCall) in <see cref="MirrorSync.MaxRefetchAttempts"/> drains and is given up. Returns once the
+    /// last drain's round finished and the abandonment is reported.
+    /// </summary>
+    private async Task AbandonRefetchAsync(string fileId, string localName)
+    {
+        var once = 0;
+        _server.BeforeCallAsync = async c =>
+        {
+            if (!c.StartsWith("changes personal ", StringComparison.Ordinal) || Interlocked.Exchange(ref once, 1) != 0) return;
+            await _runtime.MoveAsync(fileId, null, localName, Ct);
+            _server.Rename(fileId, "fern.txt");
+        };
+        var fetches = CallCount("item " + fileId);
+        for (var i = 1; i <= MirrorSync.MaxRefetchAttempts; i++)
+        {
+            await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+            var expected = i < MirrorSync.MaxRefetchAttempts ? SyncState.Offline : SyncState.Idle; // a 500 is transient
+            await WaitUntilAsync(() => CallCount("item " + fileId) == fetches + i && _runtime.Status.State == expected);
+        }
+        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Path is not null));
+        _server.BeforeCallAsync = null;
     }
 
     [Fact]
