@@ -31,6 +31,10 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
     public Func<string, Exception?>? Fail { get; set; }
 
     public event Action<UploadResult>? UploadCompleted;
+    public event Action<UploadRequest, SyncApiException>? UploadFailed;
+
+    /// <summary>When set, <see cref="CreateFolderAsync"/> waits for it (a round blocked in a server call).</summary>
+    public TaskCompletionSource? HoldCreateFolder { get; set; }
 
     public void EnqueueUpload(UploadRequest request)
     {
@@ -42,11 +46,22 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
     public Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default)
     {
         Record($"CreateFolder {parentId} {name}");
+        return HoldCreateFolder is { } hold ? CreateFolderAfterAsync(hold.Task, parentId, name) : Task.FromResult(NewFolder(parentId, name));
+    }
+
+    private async Task<ItemRecord> CreateFolderAfterAsync(Task hold, string parentId, string name)
+    {
+        await hold.ConfigureAwait(false);
+        return NewFolder(parentId, name);
+    }
+
+    private ItemRecord NewFolder(string parentId, string name)
+    {
         var item = new ItemRecord($"n{++_next}", SpaceOf(parentId), parentId, name, true, 0, null, "e1", null, null,
             DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, new SyncCapabilities(), true);
         view.Items[item.Id] = item;
         Host?.OnRemoteChanged([new ItemChange(null, item)]);
-        return Task.FromResult(item);
+        return item;
     }
 
     public Task<ItemRecord> MoveAsync(string id, string? newParentId, string? newName, CancellationToken ct = default)
@@ -100,6 +115,13 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
         Host?.OnRemoteChanged(changes);
         UploadCompleted?.Invoke(new UploadResult(request, ToSync(item), conflictCopy is null ? null : ToSync(conflictCopy),
             conflictCopy is null ? null : item.Id));
+    }
+
+    /// <summary>The queue gives <paramref name="request"/> up (synchronously, as the runtime does) and drops its key.</summary>
+    public void FailUpload(UploadRequest request, SyncApiException error)
+    {
+        Queued.Remove(request.Key);
+        UploadFailed?.Invoke(request, error);
     }
 
     public string NextId() => $"n{++_next}";

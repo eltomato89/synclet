@@ -1,3 +1,4 @@
+using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Engine;
 using Synclet.Sync.Core.State;
 
@@ -28,4 +29,12 @@ public interface IAccountActions
     /// queue dropped.
     /// </summary>
     event Action<UploadResult>? UploadCompleted;
+
+    /// <summary>
+    /// The upload queue gave a request up (a permanent error such as 403, or retries exhausted); its entry leaves the
+    /// queue. Contract: raised synchronously inside the queue's <c>failed</c> callback (on any thread), and not when a
+    /// newer request of the same key had replaced the entry before. <see cref="LocalChangeProcessor"/> forgets the
+    /// request, releases its claim and reports it; the local file is never changed.
+    /// </summary>
+    event Action<UploadRequest, SyncApiException>? UploadFailed { add { } remove { } }
 }

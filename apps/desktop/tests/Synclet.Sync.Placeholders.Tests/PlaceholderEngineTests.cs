@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Time.Testing;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Hosting;
 using Synclet.Sync.Core.State;
@@ -10,6 +11,7 @@ public sealed class PlaceholderEngineTests : IDisposable
     private const string Root = "root";
     private const string Top = "Meine Dateien";
 
+    private readonly FakeTimeProvider _time = new(T0);
     private readonly InMemoryFileSystem _fs = new();
     private readonly FakePlaceholders _ph;
     private readonly LocalState _state = LocalState.InMemory();
@@ -23,7 +25,7 @@ public sealed class PlaceholderEngineTests : IDisposable
     public PlaceholderEngineTests()
     {
         _ph = new FakePlaceholders(_fs);
-        _engine = new PlaceholderEngine(_fs, _ph, _state, _view, new FixedTime(T0));
+        _engine = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
         _engine.ContentNeeded += _contentNeeded.Add;
         _engine.ApplyFailed += (id, ex) =>
         {
@@ -34,7 +36,11 @@ public sealed class PlaceholderEngineTests : IDisposable
         _fs.Hydrator = id => System.Text.Encoding.UTF8.GetBytes($"{id} v{_view.Items[id].Version}");
     }
 
-    public void Dispose() => _state.Dispose();
+    public void Dispose()
+    {
+        _engine.Dispose();
+        _state.Dispose();
+    }
 
     // ----- remote → local -----
 
@@ -323,6 +329,33 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Read_only_state_is_remembered_and_the_tree_touched_only_when_it_changes()
+    {
+        var space = Space("r_team", "tr", "Team", canWrite: false);
+        _view.Spaces.Add(space);
+        Add(File("f1", "tr", "a.txt", space: "r_team"));
+        Start();
+        Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
+        Assert.Equal(true, _state.SpaceReadOnly("r_team"));
+        _ph.Calls.Clear();
+
+        _engine.OnSpacesChanged(_view.Spaces);
+        using (var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time)) restarted.RefreshSpaces();
+        Assert.Empty(_ph.Calls);
+
+        // Write access granted while the app was not running.
+        _view.Spaces[1] = new SpaceView(space.Space with { CanWrite = true }, "Team");
+        using (var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time)) restarted.RefreshSpaces();
+        Assert.Equal(["SetReadOnly Team False", "SetReadOnly Team/a.txt False"], _ph.Calls);
+        Assert.Equal(false, _state.SpaceReadOnly("r_team"));
+        Assert.False(_fs.Find("Team/a.txt")!.ReadOnly);
+
+        _view.Spaces.RemoveAt(1);
+        _engine.OnSpacesChanged(_view.Spaces);
+        Assert.Null(_state.SpaceReadOnly("r_team"));
+    }
+
+    [Fact]
     public void Populate_returns_mapped_children_and_marks_populated()
     {
         Add(Folder("d1", Root, "Docs"));
@@ -412,31 +445,114 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
-    public void Failed_remote_delete_is_applied_again_by_remove_gone()
+    public void Failed_remote_delete_is_applied_by_the_retry_once_the_file_is_closed()
     {
         var file = Add(File("f1", Root, "offen.txt"));
         Start();
-        _expectApplyFailures = true;
         var open = true;
         _ph.FailDelete = _ => open ? new IOException("open in another program", unchecked((int)0x80070020)) : null;
 
         _view.Items.Remove("f1");
         _engine.OnRemoteChanged([new ItemChange(file, null)]);
 
-        Assert.Equal("f1", Assert.Single(_applyFailures).ItemId);
         Assert.NotNull(_fs.Find($"{Top}/offen.txt"));
         Assert.NotNull(_state.GetByItem("f1"));
-
-        _engine.RemoveGone("f1"); // still open: fails again
-        Assert.Equal(2, _applyFailures.Count);
+        _engine.RemoveGone("f1"); // still open: the pending retry covers it
+        _time.Advance(TimeSpan.FromSeconds(2)); // still open
+        Assert.NotNull(_fs.Find($"{Top}/offen.txt"));
 
         open = false;
-        _engine.RemoveGone("f1");
+        _time.Advance(TimeSpan.FromSeconds(4));
 
-        Assert.Equal(2, _applyFailures.Count);
         Assert.Null(_fs.Find($"{Top}/offen.txt"));
         Assert.Null(_state.GetByItem("f1"));
         Assert.Empty(_engine.UnsyncedLocalPaths());
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Failed_apply_is_retried_with_backoff_and_reported_when_it_keeps_failing()
+    {
+        var file = Add(File("f1", Root, "offen.txt"));
+        Start();
+        _expectApplyFailures = true;
+        var attempts = 0;
+        _ph.FailDelete = _ =>
+        {
+            attempts++;
+            return new IOException("open in another program", unchecked((int)0x80070020));
+        };
+        var deferred = new List<TimeSpan>();
+        _engine.ApplyDeferred += (id, _, delay) => deferred.Add(delay);
+
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(file, null)]);
+
+        Assert.Equal(1, attempts);
+        Assert.Empty(_applyFailures);
+        Assert.Equal(["f1"], _state.Retries());
+        var expected = 1;
+        foreach (var seconds in new[] { 2, 4, 8, 30 })
+        {
+            _time.Advance(TimeSpan.FromSeconds(seconds) - TimeSpan.FromMilliseconds(1));
+            Assert.Equal(expected, attempts);
+            _time.Advance(TimeSpan.FromMilliseconds(1));
+            Assert.Equal(++expected, attempts);
+            Assert.Empty(_applyFailures);
+        }
+        _time.Advance(TimeSpan.FromSeconds(60));
+
+        Assert.Equal(6, attempts);
+        Assert.Equal("f1", Assert.Single(_applyFailures).ItemId);
+        Assert.Equal(new[] { 2, 4, 8, 30, 60 }.Select(s => TimeSpan.FromSeconds(s)), deferred);
+        Assert.Empty(_state.Retries());
+        _time.Advance(TimeSpan.FromMinutes(10));
+        Assert.Equal(6, attempts);
+        Assert.NotNull(_fs.Find($"{Top}/offen.txt")); // nothing local is lost
+    }
+
+    [Fact]
+    public void Pending_retry_is_resumed_after_a_restart()
+    {
+        var file = Add(File("f1", Root, "offen.txt"));
+        Start();
+        var open = true;
+        _ph.FailDelete = _ => open ? new IOException("open in another program", unchecked((int)0x80070020)) : null;
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(file, null)]);
+
+        _engine.Dispose(); // the app stops
+        open = false;
+        _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.NotNull(_fs.Find($"{Top}/offen.txt")); // stopped: not retried
+        Assert.Equal(["f1"], _state.Retries());
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+        Assert.NotNull(_fs.Find($"{Top}/offen.txt")); // not right away, after the first delay
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Null(_fs.Find($"{Top}/offen.txt"));
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Failed_space_folder_is_retried()
+    {
+        var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Create Team"), _state, _view, _time);
+        using (engine)
+        {
+            _view.Spaces.Add(Space("r_team", "tr", "Team"));
+            engine.RefreshSpaces();
+            Assert.Null(_fs.Find("Team"));
+            Assert.NotNull(_fs.Find(Top));
+
+            _time.Advance(TimeSpan.FromSeconds(2));
+
+            Assert.Equal("tr", _fs.Find("Team")!.PlaceholderId);
+            Assert.Empty(_state.Retries());
+        }
     }
 
     [Fact]
@@ -554,7 +670,7 @@ public sealed class PlaceholderEngineTests : IDisposable
     public void Failing_change_is_reported_and_the_batch_continues()
     {
         var failures = new List<string>();
-        var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Create Meine Dateien/bad.txt"), _state, _view, new FixedTime(T0));
+        using var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Create Meine Dateien/bad.txt"), _state, _view, _time);
         engine.ApplyFailed += (id, _) => failures.Add(id);
         engine.RefreshSpaces();
         foreach (var info in engine.Populate(Root, TestContext.Current.CancellationToken)) _ph.Create(Top, info);
@@ -563,9 +679,17 @@ public sealed class PlaceholderEngineTests : IDisposable
             new ItemChange(null, Add(File("bad", Root, "bad.txt"))),
             new ItemChange(null, Add(File("good", Root, "good.txt")))]);
 
-        Assert.Equal(["bad"], failures);
+        Assert.Empty(failures); // tried again first
         Assert.Null(_state.GetByItem("bad"));
         Assert.NotNull(_fs.Find($"{Top}/good.txt"));
+        Assert.Equal(["bad"], _state.Retries());
+
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Empty(failures);
+        Assert.Equal("bad", _fs.Find($"{Top}/bad.txt")!.PlaceholderId);
+        Assert.NotNull(_state.GetByItem("bad"));
+        Assert.Empty(_state.Retries());
     }
 
     [Fact]
@@ -589,6 +713,272 @@ public sealed class PlaceholderEngineTests : IDisposable
         var again = _engine.Populate("d1", TestContext.Current.CancellationToken);
         Assert.Equal(["f2"], again.Select(i => i.Id));
         Assert.True(_state.GetByItem("d1")!.Populated);
+    }
+
+    // ----- name swaps -----
+
+    [Fact]
+    public void Names_swapped_in_one_batch_get_no_suffix()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _fs.ReadText($"{Top}/a.txt"); // hydrated
+
+        _engine.OnRemoteChanged([
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { Name = "a.txt" }))]);
+
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-aaaaaa")!.Path);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Equal("id-aaaaaa", _fs.Find($"{Top}/b.txt")!.PlaceholderId);
+        Assert.True(_fs.Find($"{Top}/b.txt")!.Hydrated);
+        Assert.Equal("id-bbbbbb", _fs.Find($"{Top}/a.txt")!.PlaceholderId);
+        Assert.Equal([$"{Top}/a.txt", $"{Top}/b.txt"], _fs.GetChildren(Top).Select(e => e.Path).Order(StringComparer.Ordinal));
+        Assert.Equal(["a.txt", "b.txt"], _state.Children(Top).Select(e => e.ServerName));
+        Assert.Empty(_state.Retries());
+        Assert.Empty(_engine.UnsyncedLocalPaths());
+    }
+
+    [Fact]
+    public void Names_rotated_in_one_batch_get_no_suffix()
+    {
+        Add(Folder("d1", Root, "A"));
+        Add(Folder("d2", Root, "B"));
+        var x = Add(File("id-xxxxxx", "d1", "x.txt"));
+        var y = Add(File("id-yyyyyy", "d2", "x.txt"));
+        var p = Add(File("id-pppppp", Root, "p.txt"));
+        var q = Add(File("id-qqqqqq", Root, "q.txt"));
+        var r = Add(File("id-rrrrrr", Root, "r.txt"));
+        Start();
+        Open("d1");
+        Open("d2");
+
+        _engine.OnRemoteChanged([
+            new ItemChange(x, Add(x with { ParentId = "d2" })),
+            new ItemChange(y, Add(y with { ParentId = "d1" })),
+            new ItemChange(p, Add(p with { Name = "q.txt" })),
+            new ItemChange(q, Add(q with { Name = "r.txt" })),
+            new ItemChange(r, Add(r with { Name = "p.txt" }))]);
+
+        Assert.Equal($"{Top}/B/x.txt", _state.GetByItem("id-xxxxxx")!.Path);
+        Assert.Equal($"{Top}/A/x.txt", _state.GetByItem("id-yyyyyy")!.Path);
+        Assert.Equal($"{Top}/q.txt", _state.GetByItem("id-pppppp")!.Path);
+        Assert.Equal($"{Top}/r.txt", _state.GetByItem("id-qqqqqq")!.Path);
+        Assert.Equal($"{Top}/p.txt", _state.GetByItem("id-rrrrrr")!.Path);
+        Assert.Equal("id-rrrrrr", _fs.Find($"{Top}/p.txt")!.PlaceholderId);
+        Assert.Equal("id-xxxxxx", _fs.Find($"{Top}/B/x.txt")!.PlaceholderId);
+        Assert.Equal([$"{Top}/A", $"{Top}/B", $"{Top}/p.txt", $"{Top}/q.txt", $"{Top}/r.txt"],
+            _fs.GetChildren(Top).Select(e => e.Path).Order(StringComparer.Ordinal));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Item_moved_aside_whose_new_folder_goes_away_is_kept_under_a_real_name()
+    {
+        var d = Add(Folder("d1", Root, "Docs"));
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/b.txt", "geändert");
+
+        _view.Items.Remove("d1");
+        _engine.OnRemoteChanged([
+            new ItemChange(d, null),
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { ParentId = "d1" }))]);
+
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-aaaaaa")!.Path);
+        Assert.Equal("geändert", _fs.ReadText($"{Top}/b (bbbbbb).txt"));
+        Assert.Equal([$"{Top}/b (bbbbbb).txt"], _engine.UnsyncedLocalPaths());
+        Assert.DoesNotContain(_fs.GetChildren(Top), e => e.Path.Contains(".synclet", StringComparison.Ordinal));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Item_left_at_a_temporary_name_is_moved_on_by_its_retry()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, "Move Meine Dateien/.synclet-tmp-swap-bbbbbb -> Meine Dateien/a.txt"),
+            _state, _view, _time);
+        using (engine)
+        {
+            engine.OnRemoteChanged([
+                new ItemChange(a, Add(a with { Name = "b.txt" })),
+                new ItemChange(b, Add(b with { Name = "a.txt" }))]);
+            Assert.Equal($"{Top}/.synclet-tmp-swap-bbbbbb", _state.GetByItem("id-bbbbbb")!.Path);
+            Assert.Equal(["id-bbbbbb"], _state.Retries());
+
+            _time.Advance(TimeSpan.FromSeconds(2));
+
+            Assert.Equal($"{Top}/a.txt", _state.GetByItem("id-bbbbbb")!.Path);
+            Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-aaaaaa")!.Path);
+            Assert.Equal("a.txt", _state.GetByItem("id-bbbbbb")!.LocalName);
+            Assert.Empty(_state.Retries());
+        }
+    }
+
+    [Fact]
+    public void Item_renamed_aside_before_a_stop_gets_its_name_back_at_the_start()
+    {
+        Add(File("id-aaaaaa", Root, "a.txt"));
+        Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _engine.Dispose();
+        // Stopped after the temporary rename on disk, before the entry followed.
+        _state.MarkRetry("id-bbbbbb");
+        _fs.UserRename($"{Top}/b.txt", $"{Top}/.synclet-tmp-swap-bbbbbb");
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+
+        Assert.Equal("id-bbbbbb", _fs.Find($"{Top}/b.txt")!.PlaceholderId);
+        Assert.Null(_fs.Find($"{Top}/.synclet-tmp-swap-bbbbbb"));
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-bbbbbb")!.Path);
+        _time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Empty(_state.Retries());
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-bbbbbb")!.Path);
+    }
+
+    [Fact]
+    public void Item_renamed_aside_before_a_stop_whose_name_was_taken_is_moved_on_by_its_retry()
+    {
+        Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _engine.Dispose();
+        _state.MarkRetry("id-bbbbbb");
+        _fs.UserRename($"{Top}/b.txt", $"{Top}/.synclet-tmp-swap-bbbbbb");
+        _fs.UserWrite($"{Top}/b.txt", "neu"); // a new file of the user's took the name
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+        Assert.Equal($"{Top}/.synclet-tmp-swap-bbbbbb", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Null(_state.Get($"{Top}/b.txt")); // untracked: the scan uploads it as a new file
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal($"{Top}/b (bbbbbb).txt", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Equal("id-bbbbbb", _fs.Find($"{Top}/b (bbbbbb).txt")!.PlaceholderId);
+        Assert.Equal("neu", _fs.ReadText($"{Top}/b.txt"));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Entry_at_a_temporary_name_is_never_given_up()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        _expectApplyFailures = true;
+        var stuck = true;
+        _ph.FailCall = call => stuck && call.StartsWith($"Move {Top}/.synclet-tmp-swap-", StringComparison.Ordinal)
+            ? new IOException("open in another program") : null;
+
+        _engine.OnRemoteChanged([
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { Name = "a.txt" }))]);
+        for (var i = 0; i < 600; i++) _time.Advance(TimeSpan.FromSeconds(1));
+
+        Assert.Equal("id-bbbbbb", Assert.Single(_applyFailures).ItemId); // told once
+        Assert.Equal(["id-bbbbbb"], _state.Retries());
+        stuck = false;
+        _time.Advance(TimeSpan.FromSeconds(60));
+
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("id-bbbbbb")!.Path);
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Cross_space_move_retried_after_a_restart_gets_the_read_only_state()
+    {
+        _view.Spaces.Add(Space("r_team", "tr", "Team", canWrite: false));
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        var failed = false;
+        _ph.FailCall = call =>
+        {
+            if (failed || !call.StartsWith("Move ", StringComparison.Ordinal)) return null;
+            failed = true;
+            return new IOException("open in another program");
+        };
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { ParentId = "tr", SpaceId = "r_team" }))]);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem("f1")!.Path);
+        _engine.Dispose();
+
+        using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+        restarted.RefreshSpaces();
+        _time.Advance(TimeSpan.FromSeconds(2));
+
+        Assert.Equal("Team/a.txt", _state.GetByItem("f1")!.Path);
+        Assert.True(_fs.Find("Team/a.txt")!.ReadOnly);
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Name_taken_by_an_item_that_stays_still_gets_a_suffix()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+
+        // b.txt gets a new version but keeps its name: no swap, the usual suffix.
+        _engine.OnRemoteChanged([
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { Version = 2 }))]);
+
+        Assert.Equal($"{Top}/b (aaaaaa).txt", _state.GetByItem("id-aaaaaa")!.Path);
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("id-bbbbbb")!.Path);
+    }
+
+    // ----- removed spaces -----
+
+    [Fact]
+    public void Removed_space_keeps_local_changes_and_reports_them_once()
+    {
+        _view.Spaces.Add(Space("r_team", "tr", "Team"));
+        Add(Folder("d1", "tr", "Docs", space: "r_team"));
+        Add(File("f1", "d1", "geändert.txt", space: "r_team"));
+        Add(File("f2", "tr", "sauber.txt", space: "r_team"));
+        Start();
+        Open("d1");
+        _fs.UserWrite("Team/Docs/geändert.txt", "lokal geändert");
+        _fs.UserWrite("Team/neu.txt", "nie hochgeladen");
+        var problems = new List<LocalProblem>();
+        _engine.Problem += problems.Add;
+
+        _view.Spaces.RemoveAt(1);
+        _engine.OnSpacesChanged(_view.Spaces);
+
+        Assert.Equal([
+            new LocalProblem("Team/Docs/geändert.txt", LocalProblemCodes.SpaceRemovedLocalFiles),
+            new LocalProblem("Team/neu.txt", LocalProblemCodes.SpaceRemovedLocalFiles)], problems);
+        Assert.Equal("lokal geändert", _fs.ReadText("Team/Docs/geändert.txt"));
+        Assert.Equal("nie hochgeladen", _fs.ReadText("Team/neu.txt"));
+        Assert.Null(_fs.Find("Team/sauber.txt"));
+        Assert.Equal(["Team", "Team/Docs", "Team/Docs/geändert.txt", "Team/neu.txt"], _engine.UnsyncedLocalPaths());
+
+        _engine.OnSpacesChanged(_view.Spaces);
+        _engine.RefreshSpaces();
+        Assert.Equal(2, problems.Count);
+    }
+
+    [Fact]
+    public void Removed_clean_space_reports_nothing()
+    {
+        _view.Spaces.Add(Space("r_team", "tr", "Team"));
+        Add(File("f2", "tr", "sauber.txt", space: "r_team"));
+        Start();
+        var problems = new List<LocalProblem>();
+        _engine.Problem += problems.Add;
+
+        _view.Spaces.RemoveAt(1);
+        _engine.OnSpacesChanged(_view.Spaces);
+
+        Assert.Null(_fs.Find("Team"));
+        Assert.Empty(problems);
     }
 
     // ----- harness -----
@@ -642,16 +1032,16 @@ public sealed class PlaceholderEngineTests : IDisposable
         }
 
         public void Update(string path, PlaceholderInfo info, bool dehydrate) => inner.Update(path, info, dehydrate);
-        public void Move(string fromPath, string toPath) => inner.Move(fromPath, toPath);
+        public void Move(string fromPath, string toPath)
+        {
+            Check($"Move {fromPath} -> {toPath}");
+            inner.Move(fromPath, toPath);
+        }
+
         public void Delete(string path) => inner.Delete(path);
         public void Revert(string path) => inner.Revert(path);
         public void ConvertToPlaceholder(string path, PlaceholderInfo info) => inner.ConvertToPlaceholder(path, info);
         public void SetReadOnly(string path, bool readOnly) => inner.SetReadOnly(path, readOnly);
         public void SetInSync(string path, bool inSync) => inner.SetInSync(path, inSync);
-    }
-
-    private sealed class FixedTime(DateTimeOffset now) : TimeProvider
-    {
-        public override DateTimeOffset GetUtcNow() => now;
     }
 }

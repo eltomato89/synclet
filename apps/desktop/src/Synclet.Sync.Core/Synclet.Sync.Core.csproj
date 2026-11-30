@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Synclet.Sync.Core</RootNamespace>
+    <!-- Localization/CoreStrings.resx is German; CoreStrings.en.resx the English satellite. -->
+    <NeutralLanguage>de</NeutralLanguage>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="11.0.0" />

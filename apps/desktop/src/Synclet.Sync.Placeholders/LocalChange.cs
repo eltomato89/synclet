@@ -50,4 +50,23 @@ public static class LocalProblemCodes
     public const string LocalMoveWins = "local_move_wins";
     /// <summary>The server refused to create a folder; it stays local.</summary>
     public const string CreateFailed = "create_failed";
+    /// <summary>
+    /// A space was removed (or access to it ended) while it held locally changed or not yet uploaded files: they stay
+    /// where they are, as local files (one problem per kept path, reported once).
+    /// </summary>
+    public const string SpaceRemovedLocalFiles = "space_removed_local_files";
+    /// <summary>The server refused the upload (403): the file stays local; its next change tries again.</summary>
+    public const string UploadForbidden = "upload_forbidden";
+    /// <summary>The upload was given up (refused or retries exhausted): the file stays local; its next change tries again.</summary>
+    public const string UploadFailed = "upload_failed";
+    /// <summary>
+    /// The server deleted an item whose file was uploaded from here but not yet taken over as its placeholder: the
+    /// file stays on this device and is uploaded again (as a new item) only when it changes.
+    /// </summary>
+    public const string DeletedOnServerKeptLocal = "deleted_on_server_kept_local";
+    /// <summary>
+    /// An uploaded file could not be taken over as the server item's placeholder (it is tried again, every minute);
+    /// it is on the server already and is not uploaded twice.
+    /// </summary>
+    public const string AdoptFailed = "adopt_failed";
 }

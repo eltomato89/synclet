@@ -38,8 +38,17 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
         if (dehydrate) n.Content = null;
     }
 
+    /// <summary>When it returns an exception for a call ("Convert path", "Move from -> to"), the call throws it.</summary>
+    public Func<string, Exception?>? FailCall { get; set; }
+
+    private void Check(string call)
+    {
+        if (FailCall?.Invoke(call) is { } error) throw error;
+    }
+
     public void Move(string fromPath, string toPath)
     {
+        Check($"Move {fromPath} -> {toPath}");
         Calls.Add($"Move {fromPath} -> {toPath}");
         fs.Move(fromPath, toPath);
     }
@@ -103,6 +112,7 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
 
     public void ConvertToPlaceholder(string path, PlaceholderInfo info)
     {
+        Check($"Convert {path}");
         Calls.Add($"Convert {path}");
         var n = Get(path);
         n.PlaceholderId = info.Id;

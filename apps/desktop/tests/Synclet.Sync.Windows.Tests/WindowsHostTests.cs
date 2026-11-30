@@ -91,7 +91,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
     private static void RequireWindows() => CloudFilesAvailability.Require();
 
-    private async Task<WindowsAccountHost> StartAsync()
+    private async Task<WindowsAccountHost> StartAsync(IReadOnlyList<TimeSpan>? applyRetryDelays = null)
     {
         _host = await WindowsAccountHost.StartAsync(_account, _vault, _paths, (db, host, _) =>
         {
@@ -99,7 +99,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
             var runtime = new SyncAccountRuntime(_account, _api, _events, db, host, TimeProvider.System,
                 new CultureInfo("de-DE"), _account.DeviceName, WindowsAccountHost.FallbackDevice);
             return (runtime, _api);
-        }, _log, Ct);
+        }, _log, Ct, applyRetryDelays);
         _host.Problem += p =>
         {
             lock (_problems) _problems.Add(p);
@@ -691,7 +691,8 @@ public sealed class WindowsHostTests : IAsyncLifetime
     {
         RequireWindows();
         var file = _server.AddFile(SyncIds.PersonalRoot, "held.txt", "held open");
-        await StartAsync();
+        TimeSpan[] delays = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2)];
+        await StartAsync(delays);
         Reader.List(Local(Personal));
         var path = Local(Personal, "held.txt");
         Reader.Hash(path);
@@ -707,10 +708,12 @@ public sealed class WindowsHostTests : IAsyncLifetime
             });
             _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
 
-            // Every attempt fails (2 + 4 + 8 s): the user is told instead of the delete being dropped silently.
+            // Every attempt fails (the engine's retries, here 1 + 1 + 2 s): the user is told instead of the delete being
+            // dropped silently.
             var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.ApplyFailed));
             Assert.Equal($"{Personal}/held.txt", problem.Path);
-            Assert.Equal(WindowsAccountHost.ApplyAttempts, _log.Count("Applying a remote change of " + file.Id));
+            Assert.Equal(delays.Length + 1, _log.Count("Applying a remote change of " + file.Id));
+            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} failed; given up."));
             Assert.True(File.Exists(path));
         }
         finally
@@ -757,9 +760,24 @@ public sealed class WindowsHostTests : IAsyncLifetime
             }
         }
 
-        Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size));
+        // A scanner (Defender on CI runners) may hold the file briefly after the holder exits; the host retries
+        // sharing violations, so does the test.
+        Assert.True(await DeleteRetryingSharingViolationsAsync(placeholders, "Team/info.txt", mtime, size));
         Assert.False(File.Exists(path));
         Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size)); // nothing there
+    }
+
+    private static async Task<bool> DeleteRetryingSharingViolationsAsync(
+        CloudFilesPlaceholders placeholders, string relative, long mtime, long size)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return placeholders.DeleteIfUnchanged(relative, mtime, size); }
+            catch (IOException e) when (e.HResult == unchecked((int)0x80070020) && attempt < 50)
+            {
+                await Task.Delay(100, TestContext.Current.CancellationToken);
+            }
+        }
     }
 
     // ------------------------------------------------------------ dehydration is safe
@@ -835,7 +853,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
     // ------------------------------------------------------------ pins inside pinned folders
 
     [Fact]
-    public async Task Free_up_space_inside_pinned_folder_demotes_the_folder_pin()
+    public async Task Free_up_space_inside_pinned_folder_excludes_the_child()
     {
         RequireWindows();
         var docs = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
@@ -851,17 +869,24 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
         Reader.Run($"attrib -P +U '{pathA}'");
 
-        await Eventually(() => !_host.Runtime.IsPinned(a.Id));
-        await Eventually(() => IsDehydrated(pathA));
-        Assert.True(_host.Runtime.IsPinned(b.Id));
-        Assert.False(_host.Runtime.IsPinned(docs.Id));
-        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs/b.txt"));
-        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED, _host.Placeholders.GetPinState($"{Personal}/Docs"));
+        // Unspecified is the bridge's last step for a.txt: the core decision is made by then.
         await Eventually(() => _host.Placeholders.GetPinState($"{Personal}/Docs/a.txt") == CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
-        // Nothing downloads it again.
-        await Task.Delay(3000, Ct);
         Assert.True(IsDehydrated(pathA));
+        Assert.False(_host.Runtime.IsPinned(a.Id));
+        Assert.True(_host.Runtime.IsPinned(docs.Id));
+        Assert.True(_host.Runtime.IsPinned(b.Id));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs"));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState($"{Personal}/Docs/b.txt"));
         Assert.False(IsDehydrated(pathB));
+
+        // A file added to the folder later is kept on the device; the freed one is not downloaded with it.
+        var c = _api.Locked(() => _server.AddFile(docs.Id, "c.txt", "ccc"));
+        _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+        var pathC = Local(Personal, "Docs", "c.txt");
+        await Eventually(() => File.Exists(pathC) && !IsDehydrated(pathC));
+        Assert.True(_host.Runtime.IsPinned(c.Id));
+        Assert.True(IsDehydrated(pathA));
+        Assert.False(_host.Runtime.IsPinned(a.Id));
     }
 
     // ------------------------------------------------------------ stopping

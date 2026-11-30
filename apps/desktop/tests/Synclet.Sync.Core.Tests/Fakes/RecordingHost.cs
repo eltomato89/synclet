@@ -13,6 +13,9 @@ public sealed class RecordingHost : ISyncHost
     /// <summary>Runs inside <see cref="OnRemoteChanged"/> after recording (e.g. to call back into the mirror).</summary>
     public Action<IReadOnlyList<ItemChange>>? OnChanges { get; set; }
 
+    /// <summary>Raised after every recorded notification (a waiting test re-checks its condition).</summary>
+    public event Action? Notified;
+
     /// <summary>All reported item changes, flattened.</summary>
     public List<ItemChange> Changes
     {
@@ -22,12 +25,14 @@ public sealed class RecordingHost : ISyncHost
     public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces)
     {
         lock (_gate) SpaceEvents.Add(spaces);
+        Notified?.Invoke();
     }
 
     public void OnRemoteChanged(IReadOnlyList<ItemChange> changes)
     {
         if (changes.Count == 0) throw new InvalidOperationException("OnRemoteChanged with an empty list");
         lock (_gate) ChangeEvents.Add(changes);
+        Notified?.Invoke();
         OnChanges?.Invoke(changes);
     }
 

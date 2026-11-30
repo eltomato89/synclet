@@ -433,6 +433,12 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         if (opts.prepared) opts.prepared.replaced = false; // rename(2) failed: nothing was replaced
         throw e;
       }
+      // Some file systems (network/bind mounts) change mtime or inode on rename: re-stat the target so the
+      // row describes the published file (If-Range resumes via onDiskMatchesRow at once, not after a reindex).
+      const now = await statEntry(target).catch(() => null);
+      if (now && (now.size !== updated.size || now.mtime.getTime() !== updated.mtime.getTime() || now.ino !== updated.ino || now.dev !== updated.dev)) {
+        return tx.item.update({ where: { id: item.id }, data: { size: now.size, mtime: now.mtime, ino: now.ino, dev: now.dev } });
+      }
       return updated;
     } finally {
       if (src !== tmp) await rm(src, { force: true });
