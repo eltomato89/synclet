@@ -89,6 +89,8 @@ public sealed class LocalState : IDisposable
               name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL, mtime INTEGER NOT NULL,
               size INTEGER NOT NULL, current_path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS pending_moves(item_id TEXT PRIMARY KEY, path TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS apply_retries(item_id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS spaces_state(space_id TEXT PRIMARY KEY, read_only INTEGER NOT NULL);
             """);
     }
 
@@ -273,6 +275,62 @@ public sealed class LocalState : IDisposable
     }
 
     public void RemovePendingMove(string itemId) => Exec("DELETE FROM pending_moves WHERE item_id=$i", ("$i", itemId));
+
+    // ----- failed applies -----
+
+    /// <summary>
+    /// Remembers that a remote change of <paramref name="itemId"/> could not be applied locally and is to be tried
+    /// again (also after a restart).
+    /// </summary>
+    public void MarkRetry(string itemId) =>
+        Exec("INSERT OR IGNORE INTO apply_retries(item_id) VALUES($i)", ("$i", itemId));
+
+    /// <summary>The change of <paramref name="itemId"/> was applied (or given up).</summary>
+    public void ClearRetry(string itemId) => Exec("DELETE FROM apply_retries WHERE item_id=$i", ("$i", itemId));
+
+    /// <summary>The items marked by <see cref="MarkRetry"/>, ordered by id.</summary>
+    public IReadOnlyList<string> Retries()
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT item_id FROM apply_retries ORDER BY item_id", []);
+            using var r = cmd.ExecuteReader();
+            var list = new List<string>();
+            while (r.Read()) list.Add(r.GetString(0));
+            return list;
+        }
+    }
+
+    // ----- spaces -----
+
+    /// <summary>The read-only state last applied to the tree of space <paramref name="spaceId"/>, or null (never).</summary>
+    public bool? SpaceReadOnly(string spaceId)
+    {
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT read_only FROM spaces_state WHERE space_id=$s", [("$s", spaceId)]);
+            return cmd.ExecuteScalar() is long v ? v != 0 : null;
+        }
+    }
+
+    public void SetSpaceReadOnly(string spaceId, bool readOnly) =>
+        Exec("INSERT INTO spaces_state(space_id, read_only) VALUES($s, $r) ON CONFLICT(space_id) DO UPDATE SET read_only=excluded.read_only",
+            ("$s", spaceId), ("$r", readOnly ? 1 : 0));
+
+    /// <summary>Forgets the state of every space not in <paramref name="spaceIds"/>.</summary>
+    public void RetainSpaces(IReadOnlySet<string> spaceIds) => RunInTransaction(() =>
+    {
+        List<string> stored;
+        lock (_gate)
+        {
+            using var cmd = Cmd("SELECT space_id FROM spaces_state", []);
+            using var r = cmd.ExecuteReader();
+            stored = [];
+            while (r.Read()) stored.Add(r.GetString(0));
+        }
+        foreach (var id in stored.Where(id => !spaceIds.Contains(id)))
+            Exec("DELETE FROM spaces_state WHERE space_id=$s", ("$s", id));
+    });
 
     // ----- infrastructure -----
 

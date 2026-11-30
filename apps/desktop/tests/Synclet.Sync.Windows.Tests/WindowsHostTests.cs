@@ -91,7 +91,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
     private static void RequireWindows() => CloudFilesAvailability.Require();
 
-    private async Task<WindowsAccountHost> StartAsync()
+    private async Task<WindowsAccountHost> StartAsync(IReadOnlyList<TimeSpan>? applyRetryDelays = null)
     {
         _host = await WindowsAccountHost.StartAsync(_account, _vault, _paths, (db, host, _) =>
         {
@@ -99,7 +99,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
             var runtime = new SyncAccountRuntime(_account, _api, _events, db, host, TimeProvider.System,
                 new CultureInfo("de-DE"), _account.DeviceName, WindowsAccountHost.FallbackDevice);
             return (runtime, _api);
-        }, _log, Ct);
+        }, _log, Ct, applyRetryDelays);
         _host.Problem += p =>
         {
             lock (_problems) _problems.Add(p);
@@ -691,7 +691,8 @@ public sealed class WindowsHostTests : IAsyncLifetime
     {
         RequireWindows();
         var file = _server.AddFile(SyncIds.PersonalRoot, "held.txt", "held open");
-        await StartAsync();
+        TimeSpan[] delays = [TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2)];
+        await StartAsync(delays);
         Reader.List(Local(Personal));
         var path = Local(Personal, "held.txt");
         Reader.Hash(path);
@@ -707,10 +708,12 @@ public sealed class WindowsHostTests : IAsyncLifetime
             });
             _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
 
-            // Every attempt fails (2 + 4 + 8 s): the user is told instead of the delete being dropped silently.
+            // Every attempt fails (the engine's retries, here 1 + 1 + 2 s): the user is told instead of the delete being
+            // dropped silently.
             var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.ApplyFailed));
             Assert.Equal($"{Personal}/held.txt", problem.Path);
-            Assert.Equal(WindowsAccountHost.ApplyAttempts, _log.Count("Applying a remote change of " + file.Id));
+            Assert.Equal(delays.Length + 1, _log.Count("Applying a remote change of " + file.Id));
+            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} failed; given up."));
             Assert.True(File.Exists(path));
         }
         finally

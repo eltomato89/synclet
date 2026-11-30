@@ -51,18 +51,13 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private readonly object _backgroundLock = new();
     private readonly HostRelay _relay = new();
     private bool _closing; // under _backgroundLock: no new background work
-    private readonly CancellationTokenSource _shutdown = new();
-    private readonly ConcurrentDictionary<string, int> _applyRetries = new(StringComparer.Ordinal);
-
-    /// <summary>A remote change that failed because the file was open is applied again after this (doubling).</summary>
-    internal static readonly TimeSpan ApplyRetryDelay = TimeSpan.FromSeconds(2);
-    internal const int ApplyAttempts = 4;
     private readonly AsyncLocal<List<string>?> _capture = new();
     private readonly ConcurrentDictionary<string, List<string>> _deferred = new(StringComparer.Ordinal);
     private bool _stopped;
 
     private WindowsAccountHost(Account account, ITokenVault vault, AppPaths paths, ISyncLog log, string rootPath,
-        string syncRootId, SyncStateDb db, LocalState state, RuntimeFactory factory, string token)
+        string syncRootId, SyncStateDb db, LocalState state, RuntimeFactory factory, string token,
+        IReadOnlyList<TimeSpan>? applyRetryDelays)
     {
         Account = account;
         _vault = vault;
@@ -77,7 +72,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
         (Runtime, _api) = factory(db, _relay, token);
         _adapter = new RuntimeAdapter(Runtime);
-        Engine = new PlaceholderEngine(FileSystem, Placeholders, state, _adapter);
+        Engine = new PlaceholderEngine(FileSystem, Placeholders, state, _adapter, retryDelays: applyRetryDelays);
         _relay.Target = Engine;
         Processor = new LocalChangeProcessor(FileSystem, Engine, state, _adapter, _adapter, FileSystem.ToFullPath,
             key => db.GetUploadByKey(key) is not null);
@@ -87,7 +82,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         _watcher = new LocalWatcher(FileSystem, Processor.Add, Pins.OnAttributesChanged, OnEventsLost, log);
 
         Engine.ContentNeeded += OnEngineContentNeeded;
+        Engine.ApplyDeferred += (itemId, error, delay) =>
+            _log.Warn($"Applying a remote change of {itemId} failed; tried again in {delay.TotalSeconds:0} s.", error);
         Engine.ApplyFailed += OnApplyFailed;
+        Engine.Problem += RaiseProblem;
         _hydrator.Failed += (path, e) =>
         {
             _log.Warn($"Download of {path} given up.", e);
@@ -101,32 +99,15 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         Runtime.ContentNeeded += OnRuntimeContentNeeded;
     }
 
+    /// <summary>
+    /// The engine retried a failed apply (file open in a program, access denied, …; see
+    /// <see cref="PlaceholderEngine.DefaultRetryDelays"/>) and gave up: the user is told.
+    /// </summary>
     private void OnApplyFailed(string itemId, Exception error)
     {
-        _log.Warn($"Applying a remote change of {itemId} failed.", error);
-        // Open in a program (the exclusive open for a dehydration failed): applied again later, with backoff, instead
-        // of waiting for the next remote change of the item.
-        var attempt = _applyRetries.AddOrUpdate(itemId, 1, (_, n) => n + 1);
-        if (IsSharingViolation(error) && attempt < ApplyAttempts)
-        {
-            var delay = ApplyRetryDelay * (1 << (attempt - 1));
-            Background(async () =>
-            {
-                await Task.Delay(delay, _shutdown.Token).ConfigureAwait(false);
-                if (Runtime.GetItem(itemId) is { } current) Engine.OnRemoteChanged([new ItemChange(current, current)]);
-                // Gone on the server (a remote delete of an open file): the removal is applied again.
-                else if (State.GetByItem(itemId) is not null) Engine.RemoveGone(itemId);
-                // No new failure since: done.
-                if (_applyRetries.TryGetValue(itemId, out var n) && n == attempt) _applyRetries.TryRemove(itemId, out _);
-            });
-            return;
-        }
-        _applyRetries.TryRemove(itemId, out _);
+        _log.Warn($"Applying a remote change of {itemId} failed; given up.", error);
         RaiseProblem(new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed));
     }
-
-    private static bool IsSharingViolation(Exception e) =>
-        e is IOException { HResult: unchecked((int)0x80070020) } || (e.InnerException is { } inner && IsSharingViolation(inner));
 
     private void OnEventsLost()
     {
@@ -186,7 +167,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         }, log ?? NullSyncLog.Instance, ct);
 
     internal static async Task<WindowsAccountHost> StartAsync(Account account, ITokenVault vault, AppPaths paths,
-        RuntimeFactory factory, ISyncLog log, CancellationToken ct = default)
+        RuntimeFactory factory, ISyncLog log, CancellationToken ct = default, IReadOnlyList<TimeSpan>? applyRetryDelays = null)
     {
         var token = await vault.GetAsync(account.Key).ConfigureAwait(false)
             ?? throw new InvalidOperationException($"No device token stored for {account.Slug}@{account.Origin.Host}.");
@@ -207,7 +188,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         {
             db = SyncStateDb.Open(Path.Combine(dir, "sync.db"));
             state = LocalState.Open(Path.Combine(dir, "placeholders.db"));
-            host = new WindowsAccountHost(account, vault, paths, log, root, id, db, state, factory, token);
+            host = new WindowsAccountHost(account, vault, paths, log, root, id, db, state, factory, token, applyRetryDelays);
             host.Provider.Connect();
             host._watcher.Start();
             host.Engine.RefreshSpaces(); // the spaces known from the last run
@@ -262,7 +243,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     {
         Runtime.ContentNeeded -= OnRuntimeContentNeeded;
         lock (_backgroundLock) _closing = true;
-        _shutdown.Cancel(); // pending retries
+        Engine.Dispose(); // pending retries of failed applies (remembered for the next start)
         _watcher.Dispose();
         await Pins.DisposeAsync().ConfigureAwait(false);
         _hydrator.Complete();
@@ -934,7 +915,10 @@ public static class SignOutReasons
 /// <summary>Problem codes the Windows host adds to <see cref="LocalProblemCodes"/>.</summary>
 public static class HostProblemCodes
 {
-    /// <summary>A remote change could not be applied locally (file open, access denied, …); it is tried on the next change.</summary>
+    /// <summary>
+    /// A remote change could not be applied locally (file open, access denied, …), not even by the engine's retries; it
+    /// is tried on the next change of the item.
+    /// </summary>
     public const string ApplyFailed = "apply_failed";
     /// <summary>A pinned file could not be downloaded.</summary>
     public const string DownloadFailed = "download_failed";

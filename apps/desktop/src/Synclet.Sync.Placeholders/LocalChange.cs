@@ -50,4 +50,9 @@ public static class LocalProblemCodes
     public const string LocalMoveWins = "local_move_wins";
     /// <summary>The server refused to create a folder; it stays local.</summary>
     public const string CreateFailed = "create_failed";
+    /// <summary>
+    /// A space was removed (or access to it ended) while it held locally changed or not yet uploaded files: they stay
+    /// where they are, as local files (one problem per kept path, reported once).
+    /// </summary>
+    public const string SpaceRemovedLocalFiles = "space_removed_local_files";
 }

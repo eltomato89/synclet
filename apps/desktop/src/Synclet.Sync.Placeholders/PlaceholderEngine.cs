@@ -18,16 +18,22 @@ namespace Synclet.Sync.Placeholders;
 /// <item>moved into a folder that is not populated → handled like removed (it reappears when that folder is populated).</item>
 /// </list>
 /// Server names are mapped to Windows names with <see cref="WindowsNames.ToLocal"/>; a name that is still taken by a
-/// sibling (case-insensitive) gets <c>" (&lt;last 6 chars of the id&gt;)"</c> before its extension. Placeholders of
-/// read-only spaces are read-only. A file is dirty when its local mtime or size differs from the remembered values.
+/// sibling (case-insensitive) gets <c>" (&lt;last 6 chars of the id&gt;)"</c> before its extension, unless that sibling
+/// leaves the name in the same batch (names swapped or rotated): then it is moved to a temporary name first. Placeholders
+/// of read-only spaces are read-only; the state applied per space is remembered (<see cref="LocalState.SpaceReadOnly"/>),
+/// so a tree is only changed when it changes. A file is dirty when its local mtime or size differs from the remembered
+/// values. A removed space's locally changed or new files stay as local files and are reported once
+/// (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>).
 /// </summary>
 /// <remarks>
 /// Thread-safe: callbacks and <see cref="PopulateAsync"/> are serialized by one lock. The lock is never held while the
 /// server is asked: <see cref="PopulateAsync"/> first lists the folder (warming the mirror), then reads the stored
 /// children under the lock, so a change committed in between is either part of that read or delivered afterwards.
-/// Provider calls run under the lock (see <see cref="IPlaceholderProvider"/>). Each change is applied on its own: a
-/// failure is reported through <see cref="ApplyFailed"/> and the rest of the batch continues.
-/// <see cref="ContentNeeded"/> and <see cref="ApplyFailed"/> are raised after the lock was released.
+/// Provider calls run under the lock (see <see cref="IPlaceholderProvider"/>). Each change is applied on its own and the
+/// rest of the batch continues when one fails. A failed item is tried again (the mirror's current state of it) after
+/// <see cref="DefaultRetryDelays"/> (a timer of the <see cref="TimeProvider"/>, outside the lock; remembered in
+/// <see cref="LocalState.MarkRetry"/>, so a restart tries again too); <see cref="ApplyDeferred"/> tells about each
+/// retry, <see cref="ApplyFailed"/> about giving up. Events are raised after the lock was released.
 /// <para>
 /// Local to remote (<see cref="LocalChangeProcessor"/>) shares the lock and the state. Every provider call is first
 /// registered in <see cref="Echoes"/>, so the events Windows reports for it are not taken for user changes. A local
@@ -37,7 +43,7 @@ namespace Synclet.Sync.Placeholders;
 /// renamed or moved while it was uploaded) is not moved or renamed by remote changes until the processor sent the move.
 /// </para>
 /// </remarks>
-public sealed class PlaceholderEngine : ISyncHost
+public sealed class PlaceholderEngine : ISyncHost, IDisposable
 {
     private const int TagLength = 6;
 
@@ -47,18 +53,26 @@ public sealed class PlaceholderEngine : ISyncHost
     private readonly IAccountView _runtime;
     private readonly TimeProvider _time;
     private readonly object _lock = new();
-    /// <summary>Read-only state per space id as last applied to its tree (unknown after a start: applied once).</summary>
-    private readonly Dictionary<string, bool> _appliedReadOnly = new(StringComparer.Ordinal);
+    private readonly IReadOnlyList<TimeSpan> _retryDelays;
+    /// <summary>Items whose last apply failed → their pending retry (under the lock).</summary>
+    private readonly Dictionary<string, PendingRetry> _retries = new(StringComparer.Ordinal);
+    private bool _disposed;
     /// <summary>Claimed local paths (new local items being uploaded) → ids of remote items skipped for them.</summary>
     private readonly Dictionary<string, List<string>> _claims = new(StringComparer.Ordinal);
 
+    /// <summary>Delays of the retries of a failed apply (then it is given up).</summary>
+    public static IReadOnlyList<TimeSpan> DefaultRetryDelays { get; } =
+        [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60)];
+
+    /// <param name="retryDelays">Delays of the retries of a failed apply; <see cref="DefaultRetryDelays"/> when null.</param>
     public PlaceholderEngine(ILocalFileSystem fs, IPlaceholderProvider placeholders, LocalState state, IAccountView runtime,
-        TimeProvider? time = null)
+        TimeProvider? time = null, IReadOnlyList<TimeSpan>? retryDelays = null)
     {
         _fs = fs;
         _state = state;
         _runtime = runtime;
         _time = time ?? TimeProvider.System;
+        _retryDelays = retryDelays ?? DefaultRetryDelays;
         Echoes = new LocalEchoes(_time);
         _ph = new EchoMarkingPlaceholders(placeholders, Echoes);
     }
@@ -73,8 +87,17 @@ public sealed class PlaceholderEngine : ISyncHost
     /// </summary>
     public event Action<string>? ContentNeeded;
 
-    /// <summary>A change could not be applied locally (file locked, access denied, any other error). Arguments: item id, the error.</summary>
+    /// <summary>
+    /// A change could not be applied locally (file locked, access denied, any other error) and every retry failed too:
+    /// it is given up until the item changes again. Arguments: item id, the last error.
+    /// </summary>
     public event Action<string, Exception>? ApplyFailed;
+
+    /// <summary>A change could not be applied locally and is tried again. Arguments: item id, the error, the delay.</summary>
+    public event Action<string, Exception, TimeSpan>? ApplyDeferred;
+
+    /// <summary>A problem the user should see (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>); raised after the lock was released.</summary>
+    public event Action<LocalProblem>? Problem;
 
     /// <summary>
     /// A remote rename or move of an item was not applied because its pending local move wins (see
@@ -85,8 +108,31 @@ public sealed class PlaceholderEngine : ISyncHost
     /// <summary>The spaces were applied (<see cref="OnSpacesChanged"/>); raised after the lock was released.</summary>
     public event Action<IReadOnlyList<SpaceView>>? SpacesApplied;
 
-    /// <summary>Applies the runtime's current spaces (call once at startup; later updates arrive as callbacks).</summary>
-    public void RefreshSpaces() => OnSpacesChanged(_runtime.GetSpaceViews());
+    /// <summary>
+    /// Applies the runtime's current spaces (call once at startup; later updates arrive as callbacks) and schedules the
+    /// retries of applies that failed before the last stop.
+    /// </summary>
+    public void RefreshSpaces()
+    {
+        OnSpacesChanged(_runtime.GetSpaceViews());
+        lock (_lock)
+        {
+            if (_disposed) return;
+            foreach (var id in _state.Retries())
+                if (!_retries.ContainsKey(id)) Arm(id, _retries[id] = new PendingRetry(null));
+        }
+    }
+
+    /// <summary>Stops the pending retries (they stay remembered for the next start); safe to call more than once.</summary>
+    public void Dispose()
+    {
+        lock (_lock)
+        {
+            _disposed = true;
+            foreach (var retry in _retries.Values) retry.Timer?.Dispose();
+            _retries.Clear();
+        }
+    }
 
     /// <summary>
     /// The children of <paramref name="folderId"/> (a space root or a folder that has a placeholder) that need a new
@@ -100,45 +146,37 @@ public sealed class PlaceholderEngine : ISyncHost
             throw new InvalidOperationException($"Folder {folderId} has no local placeholder.");
         await _runtime.ListChildrenAsync(folderId, ct).ConfigureAwait(false);
 
-        var batch = new Batch();
         var result = new List<PlaceholderInfo>();
-        try
+        Run(batch =>
         {
-            lock (_lock)
-            {
-                var folder = _state.GetByItem(folderId);
-                if (folder is not { IsFolder: true })
-                    throw new InvalidOperationException($"Folder {folderId} has no local placeholder.");
-                var children = _runtime.GetChildren(folderId);
-                var readOnly = ReadOnlySpaces();
+            var folder = _state.GetByItem(folderId);
+            if (folder is not { IsFolder: true })
+                throw new InvalidOperationException($"Folder {folderId} has no local placeholder.");
+            var children = _runtime.GetChildren(folderId);
+            var readOnly = ReadOnlySpaces();
 
-                _state.SetPopulated(folder.Path, true);
-                batch.Populating = folder.Path;
-                var listed = children.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-                // An item with a pending local move is here because the user put it here; its move is not sent yet.
-                foreach (var stale in _state.Children(folder.Path).Where(e =>
-                             e.ItemId is not null && !listed.Contains(e.ItemId) && _state.PendingMove(e.ItemId) is null))
-                    Guard(stale.ItemId!, batch, () => RemoveLocal(stale.Path, batch));
+            _state.SetPopulated(folder.Path, true);
+            batch.Populating = folder.Path;
+            var listed = children.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+            // An item with a pending local move is here because the user put it here; its move is not sent yet.
+            foreach (var stale in _state.Children(folder.Path).Where(e =>
+                         e.ItemId is not null && !listed.Contains(e.ItemId) && _state.PendingMove(e.ItemId) is null))
+                Guard(stale.ItemId!, batch, () => RemoveLocal(stale.Path, batch));
 
-                // Known items first, so they keep their names; then the new ones.
-                foreach (var child in children.Where(c => _state.GetByItem(c.Id) is not null))
-                    Guard(child.Id, batch, () => ApplyUpsert(null, child, readOnly, batch));
-                foreach (var child in children.Where(c => _state.GetByItem(c.Id) is null))
-                    Guard(child.Id, batch, () =>
-                    {
-                        if (SkipClaimed(folder.Path, child)) return;
-                        var (info, entry) = Plan(folder, child, readOnly, batch);
-                        _state.Upsert(entry); // Windows creates it from the result
-                        _state.MarkUnconfirmed(child.Id);
-                        result.Add(info);
-                        if (!child.IsFolder && _runtime.IsPinned(child.Id)) batch.ContentNeeded.Add(entry.Path);
-                    });
-            }
-        }
-        finally
-        {
-            Raise(batch);
-        }
+            // Known items first, so they keep their names; then the new ones.
+            foreach (var child in children.Where(c => _state.GetByItem(c.Id) is not null))
+                Guard(child.Id, batch, () => ApplyUpsert(null, child, readOnly, batch));
+            foreach (var child in children.Where(c => _state.GetByItem(c.Id) is null))
+                Guard(child.Id, batch, () =>
+                {
+                    if (SkipClaimed(folder.Path, child)) return;
+                    var (info, entry) = Plan(folder, child, readOnly, batch);
+                    _state.Upsert(entry); // Windows creates it from the result
+                    _state.MarkUnconfirmed(child.Id);
+                    result.Add(info);
+                    if (!child.IsFolder && _runtime.IsPinned(child.Id)) batch.ContentNeeded.Add(entry.Path);
+                });
+        });
         return result;
     }
 
@@ -182,83 +220,63 @@ public sealed class PlaceholderEngine : ISyncHost
 
     public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces)
     {
-        var batch = new Batch();
-        try
-        {
-            lock (_lock) ApplySpaces(spaces, batch);
-        }
-        finally
-        {
-            Raise(batch);
-        }
+        Run(batch => ApplySpaces(spaces, batch));
         SpacesApplied?.Invoke(spaces);
     }
 
-    public void OnRemoteChanged(IReadOnlyList<ItemChange> changes)
+    public void OnRemoteChanged(IReadOnlyList<ItemChange> changes) => Run(batch =>
     {
-        var batch = new Batch();
-        try
-        {
-            lock (_lock)
+        var readOnly = ReadOnlySpaces();
+        // A move to another space can arrive as a delete (old space) plus an upsert (new space) of the same
+        // id: that is a move, the local item (and its content) moves along.
+        var upserted = changes.Where(c => c.New is not null).Select(c => c.New!.Id).ToHashSet(StringComparer.Ordinal);
+        var deleted = new Dictionary<string, ItemRecord>(StringComparer.Ordinal);
+        foreach (var c in changes)
+            if (c.New is null && c.Old is { } gone)
             {
-                var readOnly = ReadOnlySpaces();
-                // A move to another space can arrive as a delete (old space) plus an upsert (new space) of the same
-                // id: that is a move, the local item (and its content) moves along.
-                var upserted = changes.Where(c => c.New is not null).Select(c => c.New!.Id).ToHashSet(StringComparer.Ordinal);
-                var deleted = new Dictionary<string, ItemRecord>(StringComparer.Ordinal);
-                foreach (var c in changes)
-                    if (c.New is null && c.Old is { } gone)
-                    {
-                        deleted.TryAdd(gone.Id, gone);
-                        if (!upserted.Contains(gone.Id)) batch.PendingRemovals.Add(gone.Id);
-                    }
-                foreach (var c in changes)
-                {
-                    if (c.New is { } now)
-                        Guard(now.Id, batch, () => ApplyUpsert(c.Old ?? deleted.GetValueOrDefault(now.Id), now, readOnly, batch));
-                    else if (c.Old is { } gone && batch.PendingRemovals.Remove(gone.Id))
-                        Guard(gone.Id, batch, () => RemoveItem(gone.Id, batch));
-                }
+                deleted.TryAdd(gone.Id, gone);
+                if (!upserted.Contains(gone.Id)) batch.PendingRemovals.Add(gone.Id);
             }
-        }
-        finally
+        // Items that leave their place in this batch: a name they hold is free for the others (swaps).
+        foreach (var c in changes)
+            if (c.New is { } now && Vacates(now)) batch.Vacating.Add(now.Id);
+        foreach (var c in changes)
         {
-            Raise(batch);
+            if (c.New is { } now)
+            {
+                batch.Vacating.Remove(now.Id);
+                var old = c.Old ?? deleted.GetValueOrDefault(now.Id);
+                Guard(now.Id, batch, () => ApplyUpsert(old, now, readOnly, batch), old);
+            }
+            else if (c.Old is { } gone && batch.PendingRemovals.Remove(gone.Id))
+                Guard(gone.Id, batch, () => RemoveItem(gone.Id, batch));
         }
-    }
+    });
 
     /// <summary>
     /// Applies the removal of an item the server no longer has (it is not in the mirror) again, e.g. after its local
     /// removal failed because a program held the file open. Does nothing when the mirror has the item again or nothing
-    /// is shown for it. Failures are reported through <see cref="ApplyFailed"/>.
+    /// is shown for it. A failure is retried like any other.
     /// </summary>
-    public void RemoveGone(string itemId)
+    public void RemoveGone(string itemId) => Run(batch =>
     {
-        var batch = new Batch();
-        try
-        {
-            lock (_lock)
-            {
-                if (_runtime.GetItem(itemId) is not null) return;
-                Guard(itemId, batch, () => RemoveItem(itemId, batch));
-            }
-        }
-        finally
-        {
-            Raise(batch);
-        }
-    }
+        if (_runtime.GetItem(itemId) is not null) return;
+        Guard(itemId, batch, () => RemoveItem(itemId, batch));
+    });
 
     // ----- spaces -----
 
     private void ApplySpaces(IReadOnlyList<SpaceView> spaces, Batch batch)
     {
         var wanted = spaces.Select(v => v.Space.RootId).ToHashSet(StringComparer.Ordinal);
-        var spaceIds = spaces.Select(v => v.Space.Id).ToHashSet(StringComparer.Ordinal);
-        foreach (var gone in _appliedReadOnly.Keys.Where(id => !spaceIds.Contains(id)).ToList()) _appliedReadOnly.Remove(gone);
+        _state.RetainSpaces(spaces.Select(v => v.Space.Id).ToHashSet(StringComparer.Ordinal));
         foreach (var top in _state.Children(""))
             if (top.ItemId is not null && !wanted.Contains(top.ItemId))
-                Guard(top.ItemId, batch, () => RemoveLocal(top.Path, batch));
+                Guard(top.ItemId, batch, () =>
+                {
+                    // What stays is local only from now on (not tracked as the space any more): reported this once.
+                    if (!RemoveLocal(top.Path, batch)) ReportKept(top.Path, batch);
+                });
 
         foreach (var view in spaces)
         {
@@ -279,12 +297,22 @@ public sealed class PlaceholderEngine : ISyncHost
                 else
                 {
                     if (entry.ServerName != view.DisplayName) Rename(entry, "", view.DisplayName, space.RootId, batch);
-                    if (!_appliedReadOnly.TryGetValue(space.Id, out var applied) || applied != readOnly)
+                    if (_state.SpaceReadOnly(space.Id) != readOnly)
                         SetReadOnlyTree(_state.GetByItem(space.RootId)!.Path, readOnly);
                 }
-                _appliedReadOnly[space.Id] = readOnly;
+                _state.SetSpaceReadOnly(space.Id, readOnly);
             });
         }
+    }
+
+    /// <summary>Reports the local-only files (and empty folders) left below a removed space's folder.</summary>
+    private void ReportKept(string path, Batch batch)
+    {
+        var kept = _state.Subtree(path).Where(e => e.ItemId is null).ToList();
+        var parents = kept.Select(e => RelPath.Parent(e.Path)).ToHashSet(StringComparer.Ordinal);
+        foreach (var e in kept)
+            if (!e.IsFolder || !parents.Contains(e.Path))
+                batch.Problems.Add(new LocalProblem(e.Path, LocalProblemCodes.SpaceRemovedLocalFiles));
     }
 
     // ----- items -----
@@ -321,10 +349,10 @@ public sealed class PlaceholderEngine : ISyncHost
         {
             if (!parentShown)
             {
-                RemoveLocal(entry.Path, batch);
+                RemoveLocal(Unaside(entry, batch).Path, batch);
                 return;
             }
-            if (RelPath.Parent(entry.Path) != parent!.Path || entry.ServerName != item.Name)
+            if (RelPath.Parent(entry.Path) != parent!.Path || entry.ServerName != item.Name || IsAsideName(entry.LocalName))
                 entry = Rename(entry, parent.Path, item.Name, item.Id, batch);
         }
 
@@ -371,7 +399,7 @@ public sealed class PlaceholderEngine : ISyncHost
 
     private void RemoveItem(string itemId, Batch batch)
     {
-        if (_state.GetByItem(itemId) is { } entry) RemoveLocal(entry.Path, batch);
+        if (_state.GetByItem(itemId) is { } entry) RemoveLocal(Unaside(entry, batch).Path, batch);
     }
 
     /// <summary>
@@ -478,6 +506,11 @@ public sealed class PlaceholderEngine : ISyncHost
 
         foreach (var sibling in _state.Children(parentPath).Where(e => Clashes(e.Path)))
         {
+            if (sibling.ItemId is not null && batch.Vacating.Remove(sibling.ItemId))
+            {
+                MoveAside(sibling, batch); // its own change moves it on later in this batch
+                continue;
+            }
             if (sibling.ItemId is null || !batch.PendingRemovals.Remove(sibling.ItemId)) return false;
             RemoveLocal(sibling.Path, batch);
             if (_state.Get(sibling.Path) is not null) return false;
@@ -488,6 +521,59 @@ public sealed class PlaceholderEngine : ISyncHost
         return !MatchChildren(parentPath).Any(m => m.Stored is null && NameKey.Of(RelPath.Name(m.Disk.Path)) == key
             && !string.Equals(m.Disk.Path, selfPath, StringComparison.OrdinalIgnoreCase));
     }
+
+    /// <summary>
+    /// Will the upsert of <paramref name="item"/> move its local item away from its current name (another folder or
+    /// another name key)? Not when a pending local move keeps it or its new folder is not shown (then it is removed).
+    /// </summary>
+    private bool Vacates(ItemRecord item)
+    {
+        if (item.ParentId is null || _state.GetByItem(item.Id) is not { } entry || _state.PendingMove(item.Id) is not null)
+            return false;
+        if (_state.GetByItem(item.ParentId) is not { IsFolder: true, Populated: true } parent) return false;
+        return RelPath.Parent(entry.Path) != parent.Path
+            || NameKey.Of(entry.LocalName) != NameKey.Of(WindowsNames.ToLocal(item.Name));
+    }
+
+    /// <summary>
+    /// Moves <paramref name="entry"/> to a free temporary name in its folder, freeing its name for a sibling; its own
+    /// change later in the batch moves it on. Remembered for a retry until then, so it never stays at that name (a
+    /// stop in between, a failure of its change).
+    /// </summary>
+    private void MoveAside(StateEntry entry, Batch batch)
+    {
+        var parent = RelPath.Parent(entry.Path);
+        var id = entry.ItemId!;
+        var tag = WindowsNames.ToLocal(id.Length <= TagLength ? id : id[^TagLength..]);
+        var children = _state.Children(parent);
+        string name;
+        for (var n = 1; ; n++)
+        {
+            name = AsidePrefix + tag + (n == 1 ? "" : $"-{n}");
+            var key = NameKey.Of(name);
+            if (children.All(e => NameKey.Of(e.LocalName) != key) && _fs.GetEntry(RelPath.Combine(parent, name)) is null) break;
+        }
+        _state.MarkRetry(id);
+        batch.MovedAside.Add(id);
+        var path = RelPath.Combine(parent, name);
+        if (_fs.GetEntry(entry.Path) is not null) _ph.Move(entry.Path, path);
+        _state.Rebase(entry.Path, path);
+        _state.Upsert(_state.Get(path)! with { LocalName = name });
+    }
+
+    /// <summary>Temporary names of <see cref="MoveAside"/>; ignored names (<see cref="IgnoreRules.IsIgnored"/>), never uploaded.</summary>
+    private const string AsidePrefix = ".synclet-tmp-swap-";
+
+    private static bool IsAsideName(string name) => name.StartsWith(AsidePrefix, StringComparison.Ordinal);
+
+    /// <summary>
+    /// An entry at a temporary name that is about to be removed goes back to its server name first: what is kept of
+    /// it (a dirty file) must not stay at an ignored name.
+    /// </summary>
+    private StateEntry Unaside(StateEntry entry, Batch batch) =>
+        IsAsideName(entry.LocalName) && entry.ItemId is { } id
+            ? Rename(entry, RelPath.Parent(entry.Path), entry.ServerName, id, batch)
+            : entry;
 
     /// <summary>
     /// Pairs the disk children of a folder with their stored entries: by exact name first, then (for the rest) by
@@ -707,17 +793,132 @@ public sealed class PlaceholderEngine : ISyncHost
                 Guard(id, batch, () => ApplyUpsert(null, item, readOnly, batch));
     }
 
+    /// <summary>Runs <paramref name="work"/> under the lock, schedules retries of what failed, then raises the events.</summary>
     private void Run(Action<Batch> work)
     {
         var batch = new Batch();
         try
         {
-            lock (_lock) work(batch);
+            lock (_lock)
+            {
+                try
+                {
+                    work(batch);
+                }
+                finally
+                {
+                    ScheduleRetries(batch);
+                }
+            }
         }
         finally
         {
             Raise(batch);
         }
+    }
+
+    // ----- retries -----
+
+    /// <summary>
+    /// Under the lock, after a batch: a failed item gets a retry (unless one is pending: it applies the current state
+    /// anyway). The retry's own item is rescheduled with the next delay, given up after the last, or done.
+    /// </summary>
+    private void ScheduleRetries(Batch batch)
+    {
+        var failed = new Dictionary<string, (Exception Error, ItemRecord? Old)>(StringComparer.Ordinal);
+        foreach (var (id, error, old) in batch.Failures) failed.TryAdd(id, (error, old));
+
+        foreach (var (id, (error, old)) in failed)
+        {
+            if (id == batch.Retrying) continue;
+            if (_retries.TryGetValue(id, out var pending))
+            {
+                pending.Old ??= old;
+                continue;
+            }
+            if (_retryDelays.Count == 0)
+            {
+                _state.ClearRetry(id);
+                batch.GivenUp.Add((id, error));
+                continue;
+            }
+            _state.MarkRetry(id);
+            if (_disposed) continue; // tried at the next start
+            var retry = _retries[id] = new PendingRetry(old);
+            Arm(id, retry);
+            batch.Deferred.Add((id, error, _retryDelays[0]));
+        }
+        // Moved to a temporary name and moved on since: nothing left to repair.
+        foreach (var id in batch.MovedAside)
+            if (!failed.ContainsKey(id) && !_retries.ContainsKey(id)) _state.ClearRetry(id);
+
+        if (batch.Retrying is not { } retried || !_retries.TryGetValue(retried, out var current)) return;
+        if (!failed.TryGetValue(retried, out var failure))
+        {
+            _retries.Remove(retried);
+            _state.ClearRetry(retried);
+        }
+        else if (++current.Attempt >= _retryDelays.Count)
+        {
+            _retries.Remove(retried);
+            _state.ClearRetry(retried);
+            batch.GivenUp.Add((retried, failure.Error));
+        }
+        else
+        {
+            Arm(retried, current);
+            batch.Deferred.Add((retried, failure.Error, _retryDelays[current.Attempt]));
+        }
+    }
+
+    private void Arm(string itemId, PendingRetry retry)
+    {
+        retry.Timer?.Dispose();
+        retry.Timer = _time.CreateTimer(_ => RetryNow(itemId, retry), null, _retryDelays[retry.Attempt], Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>A retry's timer (outside the lock): applies the mirror's current state of the item again.</summary>
+    private void RetryNow(string itemId, PendingRetry retry)
+    {
+        try
+        {
+            Run(batch =>
+            {
+                if (_disposed || !_retries.TryGetValue(itemId, out var current) || current != retry) return;
+                batch.Retrying = itemId;
+                retry.Timer?.Dispose();
+                retry.Timer = null;
+                Reapply(itemId, retry.Old, batch);
+            });
+        }
+        catch (Exception)
+        {
+            // A timer thread must not throw (e.g. the state was closed while stopping); the mark stays for the next start.
+        }
+    }
+
+    private void Reapply(string itemId, ItemRecord? old, Batch batch)
+    {
+        var views = _runtime.GetSpaceViews();
+        // A space folder (added, renamed, read-only changed or removed) follows the space list.
+        if (views.Any(v => v.Space.RootId == itemId) || _state.GetByItem(itemId) is { } e && RelPath.Parent(e.Path).Length == 0)
+        {
+            ApplySpaces(views, batch);
+            return;
+        }
+        if (_runtime.GetItem(itemId) is { } item)
+            Guard(itemId, batch, () => ApplyUpsert(old, item, ReadOnlySpaces(), batch), old);
+        else
+            Guard(itemId, batch, () => RemoveItem(itemId, batch));
+    }
+
+    private sealed class PendingRetry(ItemRecord? old)
+    {
+        /// <summary>The change's old record, when known (a move between spaces changes the read-only state).</summary>
+        public ItemRecord? Old { get; set; } = old;
+        /// <summary>Retries that failed so far; the next one waits <c>_retryDelays[Attempt]</c>.</summary>
+        public int Attempt { get; set; }
+        public ITimer? Timer { get; set; }
     }
 
     // ----- helpers -----
@@ -740,7 +941,7 @@ public sealed class PlaceholderEngine : ISyncHost
     private static bool IsDirty(StateEntry entry, FileEntry local) =>
         !entry.IsFolder && (local.ModifiedTicksUtc != entry.LocalMtime || local.Size != entry.LocalSize);
 
-    private static void Guard(string itemId, Batch batch, Action work)
+    private static void Guard(string itemId, Batch batch, Action work, ItemRecord? old = null)
     {
         try
         {
@@ -748,13 +949,15 @@ public sealed class PlaceholderEngine : ISyncHost
         }
         catch (Exception ex)
         {
-            batch.Failures.Add((itemId, ex));
+            batch.Failures.Add((itemId, ex, old));
         }
     }
 
     private void Raise(Batch batch)
     {
-        foreach (var (id, ex) in batch.Failures) ApplyFailed?.Invoke(id, ex);
+        foreach (var (id, ex, delay) in batch.Deferred) ApplyDeferred?.Invoke(id, ex, delay);
+        foreach (var (id, ex) in batch.GivenUp) ApplyFailed?.Invoke(id, ex);
+        foreach (var problem in batch.Problems) Problem?.Invoke(problem);
         foreach (var path in batch.ContentNeeded.Distinct(StringComparer.Ordinal)) ContentNeeded?.Invoke(path);
         foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
     }
@@ -767,6 +970,15 @@ public sealed class PlaceholderEngine : ISyncHost
         public List<string> LocalMoveWins { get; } = [];
         /// <summary>The folder <see cref="Populate"/> fills: it has no untracked local children.</summary>
         public string? Populating { get; set; }
-        public List<(string ItemId, Exception Error)> Failures { get; } = [];
+        public List<(string ItemId, Exception Error, ItemRecord? Old)> Failures { get; } = [];
+        /// <summary>Items whose upsert comes later in this batch and moves them away from their name.</summary>
+        public HashSet<string> Vacating { get; } = new(StringComparer.Ordinal);
+        /// <summary>Items moved to a temporary name (<see cref="MoveAside"/>).</summary>
+        public List<string> MovedAside { get; } = [];
+        /// <summary>The item this batch retries, or null.</summary>
+        public string? Retrying { get; set; }
+        public List<(string ItemId, Exception Error, TimeSpan Delay)> Deferred { get; } = [];
+        public List<(string ItemId, Exception Error)> GivenUp { get; } = [];
+        public List<LocalProblem> Problems { get; } = [];
     }
 }

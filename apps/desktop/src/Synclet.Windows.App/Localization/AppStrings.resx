@@ -14,6 +14,7 @@
   <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Dateien mit diesem Namen werden nicht synchronisiert – die Datei bleibt nur auf diesem Gerät.</value></data>
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: Das Element wurde auf dem Server umbenannt oder verschoben. Der Name und Ort auf diesem Gerät gelten und werden übertragen.</value></data>
   <data name="LocalProblem_create_failed" xml:space="preserve"><value>Der Server hat das Anlegen des Ordners abgelehnt – er bleibt nur auf diesem Gerät.</value></data>
+  <data name="LocalProblem_space_removed_local_files" xml:space="preserve"><value>Der Bereich ist nicht mehr verfügbar. Diese Datei wurde auf diesem Gerät geändert oder neu angelegt und bleibt erhalten, wird aber nicht mehr synchronisiert.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>Die Änderung wurde nicht synchronisiert ({0}).</value></data>
   <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden. Details stehen im Protokoll.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>Das Konto wird noch gestartet.</value></data>
@@ -31,7 +32,7 @@
   <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>Es gab nicht hochgeladene Dateien und keinen Sicherungsordner.</value></data>
   <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Nicht alle nicht hochgeladenen Dateien konnten gesichert werden.</value></data>
   <data name="SignOut_KeptFiles" xml:space="preserve"><value>Nicht hochgeladen: {0} Datei(en).</value></data>
-  <data name="LocalProblem_apply_failed" xml:space="preserve"><value>Eine Änderung vom Server konnte hier nicht übernommen werden (Datei geöffnet oder kein Zugriff) – sie wird beim nächsten Mal erneut versucht.</value></data>
+  <data name="LocalProblem_apply_failed" xml:space="preserve"><value>Eine Änderung vom Server konnte hier auch nach mehreren Versuchen nicht übernommen werden (Datei geöffnet oder kein Zugriff) – sie wird bei der nächsten Änderung erneut versucht.</value></data>
   <data name="LocalProblem_download_failed" xml:space="preserve"><value>Die Datei konnte nicht für die Offline-Nutzung heruntergeladen werden.</value></data>
   <data name="Accounts_CorruptTitle" xml:space="preserve"><value>Synclet – Kontenliste beschädigt</value></data>
   <data name="Accounts_Corrupt" xml:space="preserve"><value>Die Liste der Konten war beschädigt und wurde nach „{0}“ verschoben. Bitte melde deine Konten erneut an.</value></data>

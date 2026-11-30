@@ -38,6 +38,8 @@ public sealed class LocalChangeProcessorTests : IDisposable
     public void Dispose()
     {
         _processor.Dispose();
+        _engine.Dispose();
+        Assert.Empty(_state.Retries()); // no failed apply waiting for a retry
         _state.Dispose();
         Assert.Empty(_failures);
     }
@@ -1168,6 +1170,7 @@ public sealed class LocalChangeProcessorTests : IDisposable
     private void Restart()
     {
         _processor.Dispose();
+        _engine.Dispose();
         (_engine, _processor) = Create();
         _engine.RefreshSpaces();
     }
