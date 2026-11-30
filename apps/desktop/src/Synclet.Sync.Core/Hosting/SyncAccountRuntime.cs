@@ -82,6 +82,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         _ui = ui;
         _mirror = new MirrorSync(api, db, new HostProxy(this, host));
         _mirror.HostCallbackFailed += e => AddProblem(null, "host_callback", e.Message);
+        _mirror.RefetchAbandoned += (_, e) => AddProblem(null, CodeOf(e), e.Message);
         _pins = new PinManager(_mirror, db);
         _uploads = new UploadQueue(api, db, time, deviceName, fallbackDevice);
         _uploads.Changed += OnUploadsChanged;
