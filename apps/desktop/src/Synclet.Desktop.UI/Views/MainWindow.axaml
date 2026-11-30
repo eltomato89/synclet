@@ -1,0 +1,40 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:vm="using:Synclet.Desktop.UI.ViewModels"
+        xmlns:v="using:Synclet.Desktop.UI.Views"
+        xmlns:l="using:Synclet.Desktop.UI.Localization"
+        x:Class="Synclet.Desktop.UI.Views.MainWindow"
+        x:DataType="vm:MainViewModel"
+        Title="{l:Loc App_Title}"
+        Icon="/Assets/synclet.ico"
+        Width="880" Height="620" MinWidth="640" MinHeight="440"
+        WindowStartupLocation="CenterScreen">
+  <Window.DataTemplates>
+    <DataTemplate DataType="vm:AccountViewModel"><v:AccountView /></DataTemplate>
+    <DataTemplate DataType="vm:AddAccountViewModel"><v:AddAccountView /></DataTemplate>
+    <DataTemplate DataType="vm:SettingsViewModel"><v:SettingsView /></DataTemplate>
+    <DataTemplate DataType="vm:SignOutViewModel"><v:SignOutView /></DataTemplate>
+  </Window.DataTemplates>
+  <Grid ColumnDefinitions="240,*">
+    <Border Grid.Column="0" Background="{DynamicResource SidebarBrush}" Padding="12" IsEnabled="{Binding !IsModalOpen}">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Bottom" Spacing="6">
+          <Button Content="{l:Loc Main_AddAccount}" Command="{Binding AddAccountCommand}" HorizontalAlignment="Stretch" />
+          <Button Content="{l:Loc Main_Settings}" Command="{Binding ShowSettingsCommand}" HorizontalAlignment="Stretch" />
+        </StackPanel>
+        <TextBlock DockPanel.Dock="Top" Classes="section" Margin="4,0,0,8" Text="{l:Loc Main_Accounts}" />
+        <ListBox ItemsSource="{Binding Accounts}" SelectedItem="{Binding SelectedAccount}" Background="Transparent">
+          <ListBox.ItemTemplate>
+            <DataTemplate DataType="vm:AccountViewModel">
+              <StackPanel Spacing="2">
+                <TextBlock Text="{Binding DisplayName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                <TextBlock Classes="muted" FontSize="12" Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" />
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+      </DockPanel>
+    </Border>
+    <ContentControl Grid.Column="1" Margin="24" Content="{Binding Page}" />
+  </Grid>
+</Window>
