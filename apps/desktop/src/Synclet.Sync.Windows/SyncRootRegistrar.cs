@@ -100,11 +100,32 @@ public static partial class SyncRootRegistrar
             var hr = CfUnregisterSyncRoot(rootPath);
             if (hr.Failed) log?.Warn($"Unregistering sync root {id} failed; CfUnregisterSyncRoot({rootPath}) returned {hr}", ex);
         }
-        if (deleteFolder && Directory.Exists(rootPath))
+        if (deleteFolder && Directory.Exists(rootPath)) DeleteTree(rootPath);
+    }
+
+    /// <summary>
+    /// Deletes a folder and everything in it without ever crossing a junction or symbolic link: a link (it may point
+    /// out of the root) is removed as a link, its target is never entered or changed. Read-only files are made writable
+    /// first. (Directory.Delete(recursive) fails on a junction inside, and enumerating with AllDirectories follows it.)
+    /// </summary>
+    internal static void DeleteTree(string dir)
+    {
+        var options = new EnumerationOptions { AttributesToSkip = 0, RecurseSubdirectories = false, IgnoreInaccessible = false };
+        foreach (var entry in new DirectoryInfo(dir).EnumerateFileSystemInfos("*", options))
         {
-            foreach (var file in Directory.EnumerateFiles(rootPath, "*", SearchOption.AllDirectories))
-                File.SetAttributes(file, System.IO.FileAttributes.Normal);
-            Directory.Delete(rootPath, recursive: true);
+            var isLink = entry.LinkTarget is not null; // junction or symbolic link (not a Cloud Files placeholder)
+            if (entry is DirectoryInfo sub)
+            {
+                if (isLink) sub.Delete(); // only the link
+                else DeleteTree(sub.FullName);
+            }
+            else
+            {
+                if (!isLink && (entry.Attributes & System.IO.FileAttributes.ReadOnly) != 0)
+                    entry.Attributes &= ~System.IO.FileAttributes.ReadOnly;
+                entry.Delete();
+            }
         }
+        Directory.Delete(dir, recursive: false);
     }
 }

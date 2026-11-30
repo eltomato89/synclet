@@ -15,7 +15,7 @@
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: The item was renamed or moved on the server. The name and place on this device win and are sent to the server.</value></data>
   <data name="LocalProblem_create_failed" xml:space="preserve"><value>The server refused to create the folder – it stays on this device only.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>The change was not synced ({0}).</value></data>
-  <data name="Start_Failed" xml:space="preserve"><value>The account could not be started: {0}</value></data>
+  <data name="Start_Failed" xml:space="preserve"><value>The account could not be started. Details are in the log.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>The account is still starting.</value></data>
   <data name="Revoked_Title" xml:space="preserve"><value>Synclet – device signed out</value></data>
   <data name="Revoked_Message" xml:space="preserve"><value>This device was signed out of {0} on the server. The Synclet folder was removed.</value></data>
@@ -25,6 +25,8 @@
   <data name="SignOut_KeptNoReason" xml:space="preserve"><value>The folder “{0}” was not deleted. The files stay there as normal files.</value></data>
   <data name="SignOut_NotStarted" xml:space="preserve"><value>The account was not running, so it could not be checked which files were not uploaded yet.</value></data>
   <data name="Notice_Ok" xml:space="preserve"><value>OK</value></data>
+  <data name="SignOutReason_busy" xml:space="preserve"><value>A transfer was still running when the account stopped, so nothing was deleted.</value></data>
+  <data name="SignOutReason_changed_during_signout" xml:space="preserve"><value>Files were added or changed while signing out.</value></data>
   <data name="SignOutReason_listing_failed" xml:space="preserve"><value>It could not be determined which files were not uploaded yet.</value></data>
   <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>There were files that were not uploaded and no backup folder.</value></data>
   <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Not all files that were not uploaded could be saved.</value></data>

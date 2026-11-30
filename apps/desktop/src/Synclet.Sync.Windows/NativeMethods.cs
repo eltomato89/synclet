@@ -117,6 +117,38 @@ internal static class NativeMethods
 
     public static long GetFileId(SafeFileHandle handle) => GetFileInfo(handle).FileId;
 
+    /// <summary>
+    /// Last write time (UTC ticks, as <see cref="FileInfo.LastWriteTimeUtc"/>) and size of an open file, read from the
+    /// handle itself.
+    /// </summary>
+    public static (long MtimeTicksUtc, long Size) GetFileStamps(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info))
+            throw new IOException("GetFileInformationByHandle failed.", HResultFromWin32(Marshal.GetLastWin32Error()));
+        var write = ((long)info.WriteHigh << 32) | info.WriteLow;
+        return (DateTime.FromFileTimeUtc(write).Ticks, ((long)info.FileSizeHigh << 32) | info.FileSizeLow);
+    }
+
+    /// <summary>
+    /// Opens the item itself (no follow, never hydrates) with DELETE access and no sharing: fails (sharing violation)
+    /// while any other program has it open, and keeps every other program from opening it until the handle is closed.
+    /// What is checked on this handle cannot change before <see cref="DeleteIgnoringReadOnly"/> through it.
+    /// </summary>
+    public static SafeFileHandle OpenExclusiveForDelete(string fullPath)
+    {
+        var handle = CreateFile(@"\\?\" + fullPath, FileReadAttributes | Delete, 0,
+            IntPtr.Zero, OpenExisting, FileFlagBackupSemantics | FileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException(error == SharingViolation
+                ? $"{fullPath} is open in another program."
+                : $"Opening {fullPath} for deletion failed (Win32 error {error}).", HResultFromWin32(error));
+        }
+        return handle;
+    }
+
     private const int FileDispositionInfoEx = 21;
     private const uint DispositionDelete = 0x1;
     private const uint DispositionIgnoreReadOnly = 0x10;

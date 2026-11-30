@@ -38,6 +38,18 @@ public interface IPlaceholderProvider
     /// <summary>Deletes a file or an empty folder.</summary>
     void Delete(string path);
 
+    /// <summary>
+    /// After a remote delete: deletes the file at <paramref name="path"/>, but only if it still has the stamps
+    /// <paramref name="mtime"/> and <paramref name="size"/> (what was last synced). Returns false and changes nothing
+    /// when the file changed. A real file system checks the stamps and deletes through one exclusive handle (no write
+    /// may slip in between); the default suits simulations whose caller checked the stamps itself.
+    /// </summary>
+    bool DeleteIfUnchanged(string path, long mtime, long size)
+    {
+        Delete(path);
+        return true;
+    }
+
     /// <summary>Turns a placeholder back into a regular file or folder (content stays, no longer synced).</summary>
     void Revert(string path);
 

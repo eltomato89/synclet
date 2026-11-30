@@ -17,7 +17,7 @@ public sealed class StressTests
     [Fact(Explicit = true)]
     public async Task Two_roots_cancel_waiting_reads_cleanly()
     {
-        Assert.SkipUnless(OperatingSystem.IsWindows(), "Cloud Files API is Windows only");
+        CloudFilesAvailability.Require();
         var roots = Enumerable.Range(0, 2).Select(_ => new Root()).ToArray();
         try
         {

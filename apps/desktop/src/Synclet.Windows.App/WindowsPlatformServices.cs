@@ -279,7 +279,7 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         {
             _log.Error($"Starting {entry.Account.Slug}@{entry.Account.Origin.Host} failed.", e);
             entry.View.Fail(SyncState.Error,
-                new SyncProblem(_time.GetUtcNow(), null, "start_failed", AppStrings.Format("Start_Failed", e.Message)), e);
+                new SyncProblem(_time.GetUtcNow(), null, "start_failed", AppStrings.Get("Start_Failed")), e); // details: the log
         }
     }
 
@@ -354,13 +354,29 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         }
     }
 
-    /// <summary>An account whose host never ran: no unsynced list is possible, so its folder is kept (unregistered).</summary>
+    /// <summary>
+    /// An account whose host never ran: no unsynced list is possible, so its folder is kept (unregistered). Before
+    /// unregistering, the stubs whose content is only on the server are removed (<see cref="SyncRootCleanup"/>): without
+    /// the provider they could never be opened again; files with local content stay as normal files.
+    /// </summary>
     private async Task<HostSignOut> SignOutWithoutHostAsync(AccountEntry entry)
     {
         await _signOutWithoutHost(entry.Account).ConfigureAwait(false);
         var root = entry.View.RootPath;
         var id = SyncRootRegistrar.SyncRootId(AccountStore.Key16(entry.Account.Key));
-        if (SyncRootRegistrar.IsRegistered(id)) SyncRootRegistrar.Unregister(id, root, deleteFolder: false, _log);
+        if (SyncRootRegistrar.IsRegistered(id))
+        {
+            try
+            {
+                var cleaned = SyncRootCleanup.Run(root, dryRun: false, _log);
+                _log.Info($"Cleanup of {root}: {cleaned}");
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                _log.Warn($"Cleaning up {root} before unregistering failed; its files stay.", e);
+            }
+            SyncRootRegistrar.Unregister(id, root, deleteFolder: false, _log);
+        }
         if (Directory.Exists(root) && !Directory.EnumerateFileSystemEntries(root).Any()) Directory.Delete(root);
         _log.Info($"Signed out (not running): {entry.Account.Slug}@{entry.Account.Origin.Host}");
         return Directory.Exists(root)

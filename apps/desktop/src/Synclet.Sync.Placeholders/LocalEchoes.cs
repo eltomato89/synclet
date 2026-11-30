@@ -44,6 +44,19 @@ public sealed class LocalEchoes(TimeProvider time)
         }
     }
 
+    /// <summary>Takes back one expectation of <paramref name="kind"/> for <paramref name="path"/> (the operation did not happen).</summary>
+    public void Withdraw(string path, LocalChangeKind kind)
+    {
+        path = RelPath.Normalize(path);
+        lock (_expected)
+        {
+            if (!_expected.TryGetValue(path, out var list)) return;
+            var hit = list.FindLastIndex(e => e.Kinds.Contains(kind));
+            if (hit >= 0) list.RemoveAt(hit);
+            if (list.Count == 0) _expected.Remove(path);
+        }
+    }
+
     private void Prune(DateTimeOffset now)
     {
         foreach (var (path, list) in _expected.ToList())
@@ -79,6 +92,22 @@ internal sealed class EchoMarkingPlaceholders(IPlaceholderProvider inner, LocalE
     {
         echoes.Expect(path, LocalChangeKind.Deleted);
         inner.Delete(path);
+    }
+
+    public bool DeleteIfUnchanged(string path, long mtime, long size)
+    {
+        echoes.Expect(path, LocalChangeKind.Deleted);
+        var deleted = false;
+        try
+        {
+            deleted = inner.DeleteIfUnchanged(path, mtime, size);
+            return deleted;
+        }
+        finally
+        {
+            // Kept (changed or open): a delete the user makes next must not be taken for this one's echo.
+            if (!deleted) echoes.Withdraw(path, LocalChangeKind.Deleted);
+        }
     }
 
     public void Revert(string path)

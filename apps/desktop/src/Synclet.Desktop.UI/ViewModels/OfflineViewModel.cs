@@ -66,7 +66,14 @@ public sealed partial class OfflineViewModel : ObservableObject
         _signature = signature;
         ErrorText = null;
 
-        var existing = Roots.ToDictionary(r => r.ItemId, StringComparer.Ordinal);
+        // Two spaces with the same root (a broken server answer) show once; a duplicate node goes.
+        var existing = new Dictionary<string, OfflineNodeViewModel>(StringComparer.Ordinal);
+        var duplicates = new List<OfflineNodeViewModel>();
+        foreach (var root in Roots)
+            if (!existing.TryAdd(root.ItemId, root)) duplicates.Add(root);
+        foreach (var duplicate in duplicates) Roots.Remove(duplicate);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        spaces = spaces.Where(v => seen.Add(v.Space.RootId)).ToList();
         for (var i = 0; i < spaces.Count; i++)
         {
             var view = spaces[i];

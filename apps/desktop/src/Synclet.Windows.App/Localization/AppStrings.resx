@@ -15,7 +15,7 @@
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: Das Element wurde auf dem Server umbenannt oder verschoben. Der Name und Ort auf diesem Gerät gelten und werden übertragen.</value></data>
   <data name="LocalProblem_create_failed" xml:space="preserve"><value>Der Server hat das Anlegen des Ordners abgelehnt – er bleibt nur auf diesem Gerät.</value></data>
   <data name="LocalProblem_Other" xml:space="preserve"><value>Die Änderung wurde nicht synchronisiert ({0}).</value></data>
-  <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden: {0}</value></data>
+  <data name="Start_Failed" xml:space="preserve"><value>Das Konto konnte nicht gestartet werden. Details stehen im Protokoll.</value></data>
   <data name="Start_NotReady" xml:space="preserve"><value>Das Konto wird noch gestartet.</value></data>
   <data name="Revoked_Title" xml:space="preserve"><value>Synclet – Gerät abgemeldet</value></data>
   <data name="Revoked_Message" xml:space="preserve"><value>Dieses Gerät wurde für {0} auf dem Server abgemeldet. Der Synclet-Ordner wurde entfernt.</value></data>
@@ -25,6 +25,8 @@
   <data name="SignOut_KeptNoReason" xml:space="preserve"><value>Der Ordner „{0}“ wurde nicht gelöscht. Die Dateien liegen dort weiterhin als normale Dateien.</value></data>
   <data name="SignOut_NotStarted" xml:space="preserve"><value>Das Konto lief nicht, daher konnte nicht geprüft werden, welche Dateien noch nicht hochgeladen sind.</value></data>
   <data name="Notice_Ok" xml:space="preserve"><value>OK</value></data>
+  <data name="SignOutReason_busy" xml:space="preserve"><value>Beim Anhalten des Kontos lief noch eine Übertragung – deshalb wurde nichts gelöscht.</value></data>
+  <data name="SignOutReason_changed_during_signout" xml:space="preserve"><value>Während der Abmeldung wurden Dateien hinzugefügt oder geändert.</value></data>
   <data name="SignOutReason_listing_failed" xml:space="preserve"><value>Es konnte nicht ermittelt werden, welche Dateien noch nicht hochgeladen sind.</value></data>
   <data name="SignOutReason_no_rescue_folder" xml:space="preserve"><value>Es gab nicht hochgeladene Dateien und keinen Sicherungsordner.</value></data>
   <data name="SignOutReason_copy_failed" xml:space="preserve"><value>Nicht alle nicht hochgeladenen Dateien konnten gesichert werden.</value></data>

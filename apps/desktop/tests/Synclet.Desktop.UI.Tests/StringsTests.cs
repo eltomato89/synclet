@@ -44,6 +44,23 @@ public class StringsTests
     }
 
     [Fact]
+    public void Core_error_codes_the_ui_translates_have_texts_in_de_and_en()
+    {
+        var de = Load(CultureInfo.InvariantCulture);
+        var en = Load(CultureInfo.GetCultureInfo("en"));
+        string[] mapped =
+        [
+            SyncErrorCodes.TooLarge, SyncErrorCodes.InsufficientStorage, SyncErrorCodes.InvalidName,
+            SyncErrorCodes.Forbidden, SyncErrorCodes.NameConflict, SyncErrorCodes.SpaceUnavailable,
+        ];
+        foreach (var code in mapped)
+        {
+            Assert.True(de.ContainsKey("Problem_" + code), $"Missing German text for '{code}'.");
+            Assert.True(en.ContainsKey("Problem_" + code), $"Missing English text for '{code}'.");
+        }
+    }
+
+    [Fact]
     public void Culture_follows_the_system_language()
     {
         Assert.Equal(CultureInfo.InvariantCulture, Strings.Resolve(CultureInfo.GetCultureInfo("de-AT")));

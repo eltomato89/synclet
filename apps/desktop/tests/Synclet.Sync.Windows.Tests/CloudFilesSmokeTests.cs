@@ -26,7 +26,7 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
 
     public async ValueTask InitializeAsync()
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!CloudFilesAvailability.Available) return; // the tests skip (CI runner) or fail (elsewhere) in Require
         _id = SyncRootRegistrar.SyncRootId(_key, provider: "SyncletTest");
         _root = Path.Combine(Path.GetTempPath(), $"SyncletTest-{_key}");
         await SyncRootRegistrar.RegisterAsync(new SyncRootSettings(
@@ -68,7 +68,7 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
         return ValueTask.CompletedTask;
     }
 
-    private static void RequireWindows() => Assert.SkipUnless(OperatingSystem.IsWindows(), "Cloud Files API is Windows only");
+    private static void RequireWindows() => CloudFilesAvailability.Require();
 
     [Fact]
     public void Registers_root_from_ssh_session()
@@ -225,6 +225,39 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
 
         Assert.False(SyncRootRegistrar.IsRegistered(_id));
         Assert.False(Directory.Exists(_root));
+    }
+
+    [Fact]
+    public void Unregister_with_folder_never_enters_a_junction()
+    {
+        RequireWindows();
+        Assert.Equal(["big.bin", "Docs", "readme.txt", "slow.bin"], Reader.List(_root));
+        // A read-only placeholder in the root, and a junction to a folder outside with a read-only file of its own.
+        new CloudFilesPlaceholders(new WindowsFileSystem(_root), _log).SetReadOnly("readme.txt", true);
+        var outside = Path.Combine(Path.GetTempPath(), $"SyncletOutside-{_key}");
+        var theirs = Path.Combine(outside, "theirs.txt");
+        Directory.CreateDirectory(outside);
+        File.WriteAllText(theirs, "not ours");
+        File.SetAttributes(theirs, FileAttributes.ReadOnly);
+        var junction = Path.Combine(_root, "link");
+        try
+        {
+            Reader.Run($"cmd /c mklink /J '{junction}' '{outside}'");
+            Assert.True(File.GetAttributes(junction).HasFlag(FileAttributes.ReparsePoint));
+            _provider!.Disconnect();
+
+            SyncRootRegistrar.Unregister(_id, _root, deleteFolder: true, _log);
+
+            Assert.False(Directory.Exists(_root));
+            Assert.Equal("not ours", File.ReadAllText(theirs));
+            Assert.True(File.GetAttributes(theirs).HasFlag(FileAttributes.ReadOnly)); // untouched behind the junction
+        }
+        finally
+        {
+            if (Directory.Exists(junction)) Directory.Delete(junction); // only the link
+            if (File.Exists(theirs)) File.SetAttributes(theirs, FileAttributes.Normal);
+            if (Directory.Exists(outside)) Directory.Delete(outside, recursive: true);
+        }
     }
 
     private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data));

@@ -348,7 +348,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
     [Fact]
     public async Task Sign_out_rescues_unsynced_files()
     {
-        RequireWindows();
+        CloudFilesAvailability.Require();
         _server.AddFile(SyncIds.PersonalRoot, "plan.txt", "from the server");
         var session = await StartPlatformAsync();
         var plan = Path.Combine(Root, Personal, "plan.txt");
@@ -376,7 +376,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
     [Fact]
     public async Task Sign_out_without_backup_keeps_folder_and_says_why()
     {
-        RequireWindows();
+        CloudFilesAvailability.Require();
         var session = await StartPlatformAsync();
         Reader.List(Path.Combine(Root, Personal));
         _api.Locked(() => _server.BeforeCall = _ => throw SyncApiException.Transport(new HttpRequestException("offline")));
@@ -397,6 +397,40 @@ public sealed class WindowsAppTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Sign_out_of_an_account_that_never_ran_removes_its_online_only_stubs()
+    {
+        CloudFilesAvailability.Require();
+        _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        _server.AddFile(SyncIds.PersonalRoot, "local.txt", "downloaded");
+        await _vault.SetAsync(_account.Key, "device-token");
+        new AccountStore(_paths.DataDirectory).Save(_account);
+        // An earlier run left a registered root with a stub and a downloaded file.
+        var earlier = await StartHost(_account, Ct);
+        var stub = Path.Combine(Root, Personal, "stub.txt");
+        var local = Path.Combine(Root, Personal, "local.txt");
+        Reader.List(Path.Combine(Root, Personal));
+        Reader.Hash(local);
+        await earlier.StopAsync();
+        Assert.True(SyncRootRegistrar.IsRegistered(Id, Root));
+        // This run's start fails: the account is signed out without its host.
+        var platform = NewPlatform((_, _) => throw new IOException("disk full"));
+        platform.StartStoredAccounts();
+        var session = Assert.Single(platform.Sessions);
+        await Eventually(() => session.Runtime.Status.State == SyncState.Error);
+
+        await platform.SignOutAsync(session, null);
+
+        Assert.False(SyncRootRegistrar.IsRegistered(Id));
+        // A dead stub without its provider: removed (it is on the server). The build server's Windows also drops
+        // in-sync stubs when a root is unregistered; the cleanup does not rely on that (it ran and removed the stub).
+        Assert.DoesNotContain("stub.txt", Directory.EnumerateFileSystemEntries(Path.Combine(Root, Personal)).Select(Path.GetFileName));
+        Assert.True(_log.Contains("OnlineOnlyFiles = 1"));
+        Assert.Equal("downloaded", await File.ReadAllTextAsync(local, Ct)); // local content stays as a normal file
+        Assert.Empty(platform.Sessions);
+        Assert.Contains(Root, Assert.Single(Notices()).Message);
+    }
+
+    [Fact]
     public void Sign_out_outcome_is_shown_with_full_paths_and_text()
     {
         var root = Path.Combine(_dir, "root");
@@ -410,9 +444,59 @@ public sealed class WindowsAppTests : IAsyncLifetime
     }
 
     [Fact]
+    public void Every_code_the_app_shows_has_a_text_in_german_and_english()
+    {
+        var resources = new System.Resources.ResourceManager("Synclet.Windows.App.Localization.AppStrings",
+            typeof(WindowsPlatformServices).Assembly);
+        var de = Texts(resources, CultureInfo.InvariantCulture);
+        var en = Texts(resources, CultureInfo.GetCultureInfo("en"));
+        Assert.NotEmpty(de);
+        Assert.Equal(de.Keys.Order(), en.Keys.Order());
+        foreach (var (key, value) in de)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(value), key);
+            Assert.False(string.IsNullOrWhiteSpace(en[key]), key);
+            Assert.Equal(Placeholders(value), Placeholders(en[key]));
+        }
+
+        var expected = Codes(typeof(SignOutReasons)).Select(c => "SignOutReason_" + c)
+            .Concat(Codes(typeof(LocalProblemCodes)).Concat(Codes(typeof(HostProblemCodes))).Select(c => "LocalProblem_" + c))
+            .ToList();
+        Assert.True(expected.Count >= 17, string.Join(", ", expected));
+        foreach (var key in expected)
+        {
+            Assert.True(de.ContainsKey(key), $"Missing German text '{key}'.");
+            Assert.True(en.ContainsKey(key), $"Missing English text '{key}'.");
+        }
+
+        static Dictionary<string, string> Texts(System.Resources.ResourceManager resources, CultureInfo culture) =>
+            (resources.GetResourceSet(culture, createIfNotExists: true, tryParents: false)
+                ?? throw new InvalidOperationException($"No resources for '{culture.Name}'."))
+            .Cast<System.Collections.DictionaryEntry>().ToDictionary(e => (string)e.Key, e => (string)e.Value!);
+
+        static IEnumerable<string> Codes(Type type) =>
+            type.GetFields(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
+                .Where(f => f.IsLiteral && f.FieldType == typeof(string)).Select(f => (string)f.GetRawConstantValue()!);
+
+        static string[] Placeholders(string text) =>
+            System.Text.RegularExpressions.Regex.Matches(text, @"\{\d+\}").Select(m => m.Value).Distinct().Order().ToArray();
+    }
+
+    [Fact]
+    public void Sign_out_reasons_are_shown_translated()
+    {
+        foreach (var code in new[] { SignOutReasons.Busy, SignOutReasons.ChangedDuringSignOut })
+        {
+            var shown = HostSignOutAdapter.From(new SignOutOutcome(false, [], code), Path.Combine(_dir, "root"));
+            Assert.NotNull(shown.Reason);
+            Assert.DoesNotContain(code, shown.Reason);
+        }
+    }
+
+    [Fact]
     public async Task Device_revoked_removes_root_and_shows_sign_in()
     {
-        RequireWindows();
+        CloudFilesAvailability.Require();
         _server.AddFile(SyncIds.PersonalRoot, "plan.txt", "from the server");
         var session = await StartPlatformAsync();
         Reader.List(Path.Combine(Root, Personal));
@@ -445,7 +529,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
     [Fact]
     public async Task Host_problems_show_next_to_runtime_problems()
     {
-        RequireWindows();
+        CloudFilesAvailability.Require();
         var session = await StartPlatformAsync();
         var view = (AccountRuntimeView)session.Runtime;
         var raised = new List<SyncStatus>();
@@ -509,7 +593,9 @@ public sealed class WindowsAppTests : IAsyncLifetime
         await Eventually(() => sessions[1].Runtime.Status.State == SyncState.Error);
         var problem = Assert.Single(sessions[1].Runtime.Status.Problems);
         Assert.Equal("start_failed", problem.Code);
-        Assert.Contains("disk full", problem.Message);
+        // A translated text; the (English) exception message only goes to the log.
+        Assert.DoesNotContain("disk full", problem.Message);
+        Assert.True(_log.Contains("disk full"));
         Assert.Equal(SyncState.Starting, sessions[0].Runtime.Status.State);
     }
 
@@ -579,18 +665,21 @@ public sealed class WindowsAppTests : IAsyncLifetime
     {
         await _vault.SetAsync(_account.Key, "device-token");
         new AccountStore(_paths.DataDirectory).Save(_account);
-        NewPlatform((account, ct) => WindowsAccountHost.StartAsync(account, _vault, _paths, (db, host, _) =>
-        {
-            var runtime = new SyncAccountRuntime(account, _api, new FakeEventSource(), db, host, TimeProvider.System,
-                new CultureInfo("de-DE"), account.DeviceName, WindowsAccountHost.FallbackDevice);
-            return (runtime, _api);
-        }, _log, ct));
+        NewPlatform(StartHost);
         _platform!.StartStoredAccounts();
         var session = Assert.Single(_platform.Sessions);
         Assert.Equal(Root, session.RootPath);
         await Eventually(() => session.Runtime.Status.State == SyncState.Idle && ((AccountRuntimeView)session.Runtime).Host is not null);
         return session;
     }
+
+    private Task<WindowsAccountHost> StartHost(Account account, CancellationToken ct) =>
+        WindowsAccountHost.StartAsync(account, _vault, _paths, (db, host, _) =>
+        {
+            var runtime = new SyncAccountRuntime(account, _api, new FakeEventSource(), db, host, TimeProvider.System,
+                new CultureInfo("de-DE"), account.DeviceName, WindowsAccountHost.FallbackDevice);
+            return (runtime, _api);
+        }, _log, ct);
 
     private WindowsPlatformServices NewPlatform(HostStarter starter)
     {

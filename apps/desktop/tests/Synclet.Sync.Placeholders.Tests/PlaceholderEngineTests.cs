@@ -16,13 +16,20 @@ public sealed class PlaceholderEngineTests : IDisposable
     private readonly FakeAccountView _view = new();
     private readonly PlaceholderEngine _engine;
     private readonly List<string> _contentNeeded = [];
+    private readonly List<(string ItemId, Exception Error)> _applyFailures = [];
+    /// <summary>Set by tests that expect <see cref="PlaceholderEngine.ApplyFailed"/>; otherwise it fails the test.</summary>
+    private bool _expectApplyFailures;
 
     public PlaceholderEngineTests()
     {
         _ph = new FakePlaceholders(_fs);
         _engine = new PlaceholderEngine(_fs, _ph, _state, _view, new FixedTime(T0));
         _engine.ContentNeeded += _contentNeeded.Add;
-        _engine.ApplyFailed += (id, ex) => throw new Xunit.Sdk.XunitException($"apply failed for {id}: {ex}");
+        _engine.ApplyFailed += (id, ex) =>
+        {
+            if (!_expectApplyFailures) throw new Xunit.Sdk.XunitException($"apply failed for {id}: {ex}");
+            _applyFailures.Add((id, ex));
+        };
         _view.Spaces.Add(Space(SyncIds.PersonalSpace, Root, Top));
         _fs.Hydrator = id => System.Text.Encoding.UTF8.GetBytes($"{id} v{_view.Items[id].Version}");
     }
@@ -381,6 +388,68 @@ public sealed class PlaceholderEngineTests : IDisposable
         var infos = await populate;
         Assert.Equal(["f1"], infos.Select(i => i.Id));
         Assert.Equal($"{Top}/Docs/a.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public void Remote_delete_keeps_a_file_written_between_check_and_delete()
+    {
+        var file = Add(File("f1", Root, "bericht.txt"));
+        Start();
+        _fs.ReadText($"{Top}/bericht.txt"); // hydrated, clean
+        // A save lands after the engine found the file clean, before the delete: the delete must refuse.
+        _ph.DuringDelete = path => _fs.UserWrite(path, "gerade gespeichert");
+
+        _engine.OnRemoteChanged([new ItemChange(file, null)]);
+
+        var kept = _fs.Find($"{Top}/bericht.txt")!;
+        Assert.Null(kept.PlaceholderId);
+        Assert.Equal("gerade gespeichert", _fs.ReadText($"{Top}/bericht.txt"));
+        Assert.Contains($"Delete {Top}/bericht.txt refused", _ph.Calls);
+        // Not deleted: a delete by the user right after it is not taken for an echo.
+        Assert.False(_engine.Echoes.TryConsume(LocalChangeKind.Deleted, $"{Top}/bericht.txt"));
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.Equal([$"{Top}/bericht.txt"], _engine.UnsyncedLocalPaths()); // uploaded again as a new file
+    }
+
+    [Fact]
+    public void Failed_remote_delete_is_applied_again_by_remove_gone()
+    {
+        var file = Add(File("f1", Root, "offen.txt"));
+        Start();
+        _expectApplyFailures = true;
+        var open = true;
+        _ph.FailDelete = _ => open ? new IOException("open in another program", unchecked((int)0x80070020)) : null;
+
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(file, null)]);
+
+        Assert.Equal("f1", Assert.Single(_applyFailures).ItemId);
+        Assert.NotNull(_fs.Find($"{Top}/offen.txt"));
+        Assert.NotNull(_state.GetByItem("f1"));
+
+        _engine.RemoveGone("f1"); // still open: fails again
+        Assert.Equal(2, _applyFailures.Count);
+
+        open = false;
+        _engine.RemoveGone("f1");
+
+        Assert.Equal(2, _applyFailures.Count);
+        Assert.Null(_fs.Find($"{Top}/offen.txt"));
+        Assert.Null(_state.GetByItem("f1"));
+        Assert.Empty(_engine.UnsyncedLocalPaths());
+    }
+
+    [Fact]
+    public void Remove_gone_leaves_items_the_server_still_has()
+    {
+        Add(File("f1", Root, "da.txt"));
+        Start();
+
+        _engine.RemoveGone("f1");
+        _engine.RemoveGone("unknown");
+
+        Assert.NotNull(_fs.Find($"{Top}/da.txt"));
+        Assert.NotNull(_state.GetByItem("f1"));
     }
 
     [Fact]

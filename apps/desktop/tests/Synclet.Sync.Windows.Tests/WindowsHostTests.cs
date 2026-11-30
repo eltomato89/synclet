@@ -89,7 +89,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
         }
     }
 
-    private static void RequireWindows() => Assert.SkipUnless(OperatingSystem.IsWindows(), "Cloud Files API is Windows only");
+    private static void RequireWindows() => CloudFilesAvailability.Require();
 
     private async Task<WindowsAccountHost> StartAsync()
     {
@@ -648,6 +648,118 @@ public sealed class WindowsHostTests : IAsyncLifetime
         // Closed: the retry applies it without another remote change.
         await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
         Assert.True(IsDehydrated(path));
+    }
+
+    [Fact]
+    public async Task Remote_delete_of_an_open_file_is_applied_after_it_closes()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "open.docx", "being read");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "open.docx");
+        Reader.Hash(path);
+        // Like Word: open, sharing read and write but not delete.
+        using var holder = Reader.Start(
+            $"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite'); 'ready'; [Console]::Out.Flush(); Start-Sleep 60");
+        try
+        {
+            Assert.Equal("ready", (await holder.StandardOutput.ReadLineAsync(Ct))?.Trim());
+            _api.Locked(() =>
+            {
+                _server.Delete(file.Id);
+                return true;
+            });
+            _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+            await Eventually(() => _log.Contains("Applying a remote change of " + file.Id));
+            Assert.True(File.Exists(path));
+        }
+        finally
+        {
+            holder.Kill(entireProcessTree: true);
+            await holder.WaitForExitAsync(Ct);
+        }
+
+        // Closed: the retry removes it although the item is gone from the mirror.
+        await Eventually(() => !File.Exists(path) && _host!.State.GetByItem(file.Id) is null);
+        Assert.DoesNotContain(Problems(), p => p.Code == HostProblemCodes.ApplyFailed);
+        Assert.Equal(0, _api.Count("delete")); // nothing was sent back to the server
+    }
+
+    [Fact]
+    public async Task Remote_delete_of_a_file_open_too_long_is_reported()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "held.txt", "held open");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "held.txt");
+        Reader.Hash(path);
+        using var holder = Reader.Start(
+            $"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite'); 'ready'; [Console]::Out.Flush(); Start-Sleep 90");
+        try
+        {
+            Assert.Equal("ready", (await holder.StandardOutput.ReadLineAsync(Ct))?.Trim());
+            _api.Locked(() =>
+            {
+                _server.Delete(file.Id);
+                return true;
+            });
+            _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+
+            // Every attempt fails (2 + 4 + 8 s): the user is told instead of the delete being dropped silently.
+            var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.ApplyFailed));
+            Assert.Equal($"{Personal}/held.txt", problem.Path);
+            Assert.Equal(WindowsAccountHost.ApplyAttempts, _log.Count("Applying a remote change of " + file.Id));
+            Assert.True(File.Exists(path));
+        }
+        finally
+        {
+            holder.Kill(entireProcessTree: true);
+            await holder.WaitForExitAsync(Ct);
+        }
+    }
+
+    [Fact]
+    public async Task Stamp_checked_delete_refuses_a_changed_file_and_deletes_a_read_only_one()
+    {
+        RequireWindows();
+        var team = _server.AddSpace("Team", canWrite: false);
+        _server.AddFile(_server.RootOf(team), "info.txt", "read only");
+        await StartAsync();
+        Reader.List(Local("Team"));
+        await _host!.StopAsync(); // the provider's own deletes are not under test here, only the Cloud Files call
+        var path = Local("Team", "info.txt");
+        Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.ReadOnly));
+        var info = new FileInfo(path);
+        var (mtime, size) = (info.LastWriteTimeUtc.Ticks, info.Length);
+        var placeholders = new CloudFilesPlaceholders(new WindowsFileSystem(Root), _log);
+
+        Assert.False(placeholders.DeleteIfUnchanged($"Team/info.txt", mtime + 1, size));
+        Assert.False(placeholders.DeleteIfUnchanged($"Team/info.txt", mtime, size + 1));
+        Assert.True(File.Exists(path));
+
+        // Open elsewhere: a sharing violation (the host retries), the file stays.
+        using (var holder = Reader.Start(
+                   $"$f = [IO.File]::Open('{path}', 'Open', 'Read', 'ReadWrite'); 'ready'; [Console]::Out.Flush(); Start-Sleep 60"))
+        {
+            try
+            {
+                Assert.Equal("ready", (await holder.StandardOutput.ReadLineAsync(Ct))?.Trim());
+                var e = Assert.Throws<IOException>(() => placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size));
+                Assert.Equal(unchecked((int)0x80070020), e.HResult);
+                Assert.True(File.Exists(path));
+            }
+            finally
+            {
+                holder.Kill(entireProcessTree: true);
+                await holder.WaitForExitAsync(Ct);
+            }
+        }
+
+        Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size));
+        Assert.False(File.Exists(path));
+        Assert.True(placeholders.DeleteIfUnchanged("Team/info.txt", mtime, size)); // nothing there
     }
 
     // ------------------------------------------------------------ dehydration is safe

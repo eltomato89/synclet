@@ -114,6 +114,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             {
                 await Task.Delay(delay, _shutdown.Token).ConfigureAwait(false);
                 if (Runtime.GetItem(itemId) is { } current) Engine.OnRemoteChanged([new ItemChange(current, current)]);
+                // Gone on the server (a remote delete of an open file): the removal is applied again.
+                else if (State.GetByItem(itemId) is not null) Engine.RemoveGone(itemId);
                 // No new failure since: done.
                 if (_applyRetries.TryGetValue(itemId, out var n) && n == attempt) _applyRetries.TryRemove(itemId, out _);
             });

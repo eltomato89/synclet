@@ -44,10 +44,33 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
         fs.Move(fromPath, toPath);
     }
 
+    /// <summary>When it returns an exception, <see cref="Delete"/> and <see cref="DeleteIfUnchanged"/> throw it (e.g. the file is open).</summary>
+    public Func<string, Exception?>? FailDelete { get; set; }
+
+    /// <summary>Runs inside <see cref="DeleteIfUnchanged"/> before its stamp check (e.g. a save at that moment).</summary>
+    public Action<string>? DuringDelete { get; set; }
+
     public void Delete(string path)
     {
+        if (FailDelete?.Invoke(path) is { } error) throw error;
         Calls.Add($"Delete {path}");
         fs.Remove(path);
+    }
+
+    /// <summary>Checks the stamps and deletes in one step, like Cloud Files under an exclusive handle.</summary>
+    public bool DeleteIfUnchanged(string path, long mtime, long size)
+    {
+        if (FailDelete?.Invoke(path) is { } error) throw error;
+        DuringDelete?.Invoke(path);
+        var n = Get(path);
+        if (n.Mtime != mtime || n.Size != size)
+        {
+            Calls.Add($"Delete {path} refused");
+            return false;
+        }
+        Calls.Add($"Delete {path}");
+        fs.Remove(path);
+        return true;
     }
 
     public void Revert(string path)

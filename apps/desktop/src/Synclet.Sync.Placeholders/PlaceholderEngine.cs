@@ -227,6 +227,28 @@ public sealed class PlaceholderEngine : ISyncHost
         }
     }
 
+    /// <summary>
+    /// Applies the removal of an item the server no longer has (it is not in the mirror) again, e.g. after its local
+    /// removal failed because a program held the file open. Does nothing when the mirror has the item again or nothing
+    /// is shown for it. Failures are reported through <see cref="ApplyFailed"/>.
+    /// </summary>
+    public void RemoveGone(string itemId)
+    {
+        var batch = new Batch();
+        try
+        {
+            lock (_lock)
+            {
+                if (_runtime.GetItem(itemId) is not null) return;
+                Guard(itemId, batch, () => RemoveItem(itemId, batch));
+            }
+        }
+        finally
+        {
+            Raise(batch);
+        }
+    }
+
     // ----- spaces -----
 
     private void ApplySpaces(IReadOnlyList<SpaceView> spaces, Batch batch)
@@ -373,7 +395,16 @@ public sealed class PlaceholderEngine : ISyncHost
                 : entry.ItemId is null || entry.IsFolder || IsDirty(entry, local);
             if (!keep)
             {
-                _ph.Delete(path);
+                if (entry is null)
+                {
+                    _ph.Delete(path);
+                }
+                else if (!_ph.DeleteIfUnchanged(path, entry.LocalMtime, entry.LocalSize))
+                {
+                    // Written between the check above and the delete: dirty after all, it stays and is uploaded again.
+                    KeepLocal(path, entry, _fs.GetEntry(path) ?? local);
+                    return false;
+                }
                 _state.Remove(path);
                 return true;
             }

@@ -3,6 +3,7 @@
 ; from Directory.Build.props:
 ;   iscc /DAppVersion=0.0.1 /DPublishDir=<publish dir> /DOutputDir=<out dir> Synclet.iss
 ; Silent uninstall keeps sync roots and data unless asked: unins000.exe /VERYSILENT /REMOVEROOTS /REMOVEDATA
+; /REMOVEDATA only counts together with /REMOVEROOTS: the state of a still registered folder is never removed.
 
 #ifndef AppVersion
   #define AppVersion "0.0.1"
@@ -50,12 +51,12 @@ Name: "de"; MessagesFile: "compiler:Languages\German.isl"
 en.AutostartTask=Start Synclet when I sign in to Windows
 en.RunNow=Start Synclet
 en.RemoveRoots=Synclet is about to be removed.%n%nUnregister the Synclet folders from Windows? Files that were only online will be removed (they stay on the server; %1 file(s)); files that exist locally stay as normal files (%2 file(s)).%n%nChoose No to leave the folders registered (Synclet can pick them up again after a reinstall).
-en.RemoveData=Also remove the sign-in (device token) and the local state of Synclet? You have to sign in again after a reinstall.
+en.RemoveData=The Synclet folders are unregistered. Also remove the sign-in (device token) and the local state of Synclet? You have to sign in again after a reinstall.
 en.StillRunning=Synclet is still running and did not quit. Quit it from the tray icon (Quit Synclet), then try again.
 de.AutostartTask=Synclet beim Anmelden an Windows starten
 de.RunNow=Synclet starten
 de.RemoveRoots=Synclet wird entfernt.%n%nSynclet-Ordner bei Windows abmelden? Dateien, die nur online waren, werden entfernt (sie bleiben auf dem Server; %1 Datei(en)); lokal vorhandene Dateien bleiben als normale Dateien (%2 Datei(en)).%n%nMit Nein bleiben die Ordner registriert (Synclet kann sie nach einer Neuinstallation wieder aufnehmen).
-de.RemoveData=Auch die Anmeldung (Geräte-Token) und den lokalen Zustand von Synclet entfernen? Nach einer Neuinstallation müssen Sie sich erneut anmelden.
+de.RemoveData=Die Synclet-Ordner werden bei Windows abgemeldet. Auch die Anmeldung (Geräte-Token) und den lokalen Zustand von Synclet entfernen? Nach einer Neuinstallation müssen Sie sich erneut anmelden.
 de.StillRunning=Synclet läuft noch und hat sich nicht beendet. Beenden Sie es über das Tray-Symbol (Synclet beenden) und versuchen Sie es erneut.
 
 [Tasks]
@@ -167,21 +168,28 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     { Questions only when the user is present; a silent uninstall keeps everything unless /REMOVEROOTS and /REMOVEDATA say so. }
+    { The sign-in and state are only removed together with the folders' registration: a folder that stays registered
+      needs its state (Synclet picks it up again after a reinstall). }
     if UninstallSilent then
     begin
       RemoveRoots := HasSwitch('REMOVEROOTS');
-      RemoveData := HasSwitch('REMOVEDATA');
+      RemoveData := RemoveRoots and HasSwitch('REMOVEDATA');
+      if HasSwitch('REMOVEDATA') and not RemoveRoots then
+        Log('/REMOVEDATA without /REMOVEROOTS: the data is kept.');
     end else
     begin
       RemoveRoots := MsgBox(RootsQuestion, mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
-      RemoveData := MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+      RemoveData := RemoveRoots and (MsgBox(CustomMessage('RemoveData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES);
     end;
 
     { Removes online-only files, then unregisters the sync roots of the stored accounts (folders and local files stay).
-      Before the state is removed. }
+      Before the state is removed; if that fails, the state stays too. }
     if RemoveRoots then
       if not Exec(ExpandConstant('{app}\Synclet.exe'), '--unregister-roots', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
-        Log('--unregister-roots failed (exit code ' + IntToStr(Code) + ').');
+      begin
+        Log('--unregister-roots failed (exit code ' + IntToStr(Code) + '); the data is kept.');
+        RemoveData := False;
+      end;
 
     { The Run entry also exists when autostart was switched on in the app. }
     RegDeleteValue(HKEY_CURRENT_USER, RunKey, 'Synclet');

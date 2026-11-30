@@ -280,6 +280,25 @@ public class ViewModelTests
     }
 
     [Fact]
+    public void Offline_tree_tolerates_spaces_with_the_same_root()
+    {
+        var runtime = new FakeRuntime()
+            .AddSpace(SyncIds.PersonalSpace, SyncIds.PersonalSpace, "Meine Dateien", "root")
+            .AddSpace("sp1", "team", "Team", "shared-root")
+            .AddSpace("sp2", "team", "Team (Kopie)", "shared-root");
+        var offline = new OfflineViewModel(runtime, ImmediateDispatcher.Instance);
+
+        offline.Reload();
+        Assert.Equal(["Meine Dateien", "Team"], offline.Roots.Select(r => r.Name));
+
+        // Refreshed again (a changed list): no duplicate key, still one node per root.
+        runtime.Spaces.RemoveAt(0);
+        offline.RefreshSpaces();
+        Assert.Equal(["Team"], offline.Roots.Select(r => r.Name));
+        Assert.Null(offline.ErrorText);
+    }
+
+    [Fact]
     public async Task Offline_tree_pins_and_unpins()
     {
         var runtime = new FakeRuntime()

@@ -158,6 +158,29 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
         }
     }
 
+    /// <summary>
+    /// Deletes the file only if it still has the stamps <paramref name="mtime"/> and <paramref name="size"/>, checked on
+    /// the one exclusive handle the delete goes through: no program can write it between check and delete. Returns false
+    /// (nothing changed) when it changed; throws (sharing violation) when it is open elsewhere. Read-only files are
+    /// deleted without touching their attributes. Nothing there: true.
+    /// </summary>
+    public bool DeleteIfUnchanged(string path, long mtime, long size)
+    {
+        var full = _fs.ToFullPath(path);
+        if (!File.Exists(full)) return !Directory.Exists(full);
+        using var handle = NativeMethods.OpenExclusiveForDelete(full);
+        var (attrs, _) = NativeMethods.GetFileInfo(handle);
+        if ((attrs & FileAttributes.Directory) != 0) return false;
+        var (m, s) = NativeMethods.GetFileStamps(handle);
+        if (m != mtime || s != size)
+        {
+            _log.Info($"Not deleting {path}: it changed since its last sync.");
+            return false;
+        }
+        NativeMethods.DeleteIgnoringReadOnly(handle, full);
+        return true;
+    }
+
     public void Revert(string path)
     {
         var full = _fs.ToFullPath(path);

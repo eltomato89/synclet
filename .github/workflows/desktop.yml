@@ -2,7 +2,9 @@ name: Desktop
 
 # Pull requests and pushes touching apps/desktop: build and test the platform-neutral projects and the Linux
 # binding on Linux, and the whole solution on Windows. Tests that need /dev/fuse or the libfuse3 headers skip
-# themselves when those are missing.
+# themselves when those are missing. The real Cloud Files tests (Synclet.Sync.Windows.Tests) probe once for a working
+# Cloud Files filter (cldflt): on this hosted runner they skip with the reason when it is missing; on the build server
+# (no GITHUB_ACTIONS) a missing filter fails them instead.
 
 on:
   push:

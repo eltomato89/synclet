@@ -23,8 +23,8 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Eintrag „Synclet – `<name>@<host>`" mit Synclet-Symbol im Navigationsbereich. Darin ein Ordner je Bereich mit dem Anzeigenamen.
 - [ ] **1.2 Statussymbole.** Ordner öffnen, Dateien ansehen, eine Datei öffnen, eine Datei mit „Immer auf diesem Gerät behalten" markieren.
   - Erwartet: Nicht geladene Dateien zeigen die Wolke, geöffnete Dateien einen grünen Haken, dauerhaft behaltene einen ausgefüllten grünen Haken. Der Status „Synchronisiert" erscheint nach dem Hochladen.
-- [ ] **1.3 Kontoebene ist nicht beschreibbar.** In „Synclet – …" direkt eine Datei oder einen Ordner anlegen (Ziehen, Strg+N).
-  - Erwartet: Es geht nicht (Fehlerdialog oder Abbruch). Es entsteht nichts auf dem Server.
+- [ ] **1.3 Auf der Kontoebene wird nichts synchronisiert.** In „Synclet – …" direkt eine neue Datei oder einen Ordner anlegen (Strg+N, Kopieren). Danach eine vorhandene Datei aus einem Bereichsordner auf die Kontoebene ziehen.
+  - Erwartet: Das Anlegen wird nicht verhindert: die neue Datei bleibt nur lokal, wird nicht hochgeladen, und das Fenster zeigt dazu ein Problem („Auf der obersten Ebene …"). Das Verschieben der vorhandenen Datei auf die Kontoebene wird verweigert (sie bleibt im Bereich). Auf dem Server entsteht nichts.
 - [ ] **1.4 Ordner werden bei Bedarf geladen.** Neuen Ordner mit vielen Unterordnern im Web anlegen, im Explorer erst den Bereich, dann den Ordner öffnen.
   - Erwartet: Inhalt erscheint beim Öffnen ohne merkliche Wartezeit auch bei großen Ordnern. Nicht geöffnete Ordner werden nicht vorab geladen.
 
@@ -77,13 +77,15 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Die Webversion bleibt unter dem Originalnamen, deine lokale Fassung wird als „… (Konflikt …)" hochgeladen. Es geht nichts verloren.
 - [ ] **5.2 Offene Datei bei Änderung vom Server.** Datei in Word offen halten, im Web ersetzen.
   - Erwartet: Keine Fehlermeldung beim Server-Update, spätestens nach dem Schließen der Datei erscheint die neue Fassung (Wiederholung nach 2, 4, 8 Sekunden). Bleibt es dauerhaft aus, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden".
+- [ ] **5.3 Im Web gelöscht, während die Datei in Word offen ist.** Eine geladene Datei in Word offen halten, im Web löschen, Word nach einigen Sekunden schließen.
+  - Erwartet: Solange Word sie offen hat, bleibt die Datei im Explorer. Wird sie innerhalb von etwa 14 Sekunden geschlossen, verschwindet sie danach von selbst (Wiederholung nach 2, 4, 8 Sekunden). Bleibt sie länger offen, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden", die Datei bleibt dann liegen. Hast du sie in Word noch geändert und gespeichert, bleibt sie in jedem Fall erhalten und wird als neue Datei wieder hochgeladen.
 
 ## Mehrere Bereiche
 
 - [ ] **6.1 Verschieben zwischen Bereichen.** Datei und Ordner aus „Meine Dateien" in den Team-Bereich ziehen und zurück.
-  - Erwartet: Im Web ist sie im Zielbereich angekommen und aus dem Quellbereich verschwunden (Verschieben als Löschen plus Anlegen, daher neue Version/Identität). Inhalt stimmt.
+  - Erwartet: Im Web ist sie im Zielbereich angekommen und aus dem Quellbereich verschwunden. Es ist ein Verschieben auf dem Server: dieselbe Datei mit derselben Identität, ihr Versionsverlauf bleibt erhalten, nichts wird neu hochgeladen. Inhalt stimmt.
 - [ ] **6.2 Nur-Lesen-Bereich.** Den Benutzer im Team-Bereich auf „Nur lesen" setzen (Admin), dann im Explorer versuchen, dort eine Datei zu ändern, zu löschen und anzulegen.
-  - Erwartet: Dateien im Bereich tragen das Nur-Lesen-Merkmal, Schreiben, Löschen und Anlegen werden verweigert. Eine Änderung im Web erscheint trotzdem im Explorer, Inhalt lesbar.
+  - Erwartet: Dateien im Bereich tragen das Nur-Lesen-Merkmal, Ändern und Löschen werden verweigert. Eine neue Datei wird nicht verweigert: sie bleibt nur lokal, wird nicht hochgeladen, und das Fenster zeigt dazu ein Problem („Der Bereich ist schreibgeschützt …"). Eine Änderung im Web erscheint trotzdem im Explorer, Inhalt lesbar.
 - [ ] **6.3 Bereich verschwindet und kommt wieder.** Als Admin `anna` das Recht auf den dritten Bereich entziehen, dann zurückgeben.
   - Erwartet: Bereichsordner verschwindet im Explorer nach kurzer Zeit (auch ohne Neustart). Lokale, nicht hochgeladene Änderungen gehen dabei nicht still verloren (siehe Protokoll). Nach Rückgabe erscheint der Ordner wieder mit allem Inhalt.
 - [ ] **6.4 Externer Speicher `missing`.** Einen Bereich auf externem Speicher anlegen, Speicher offline schalten (Laufwerk abziehen/Mount lösen).
@@ -102,11 +104,26 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
 - [ ] **7.5 Beenden und Autostart.** „Beenden" im Tray-Menü, danach Anmeldung neu. Autostart in den Einstellungen aus- und einschalten.
   - Erwartet: Nach Beenden läuft nichts mehr, der Explorer-Ordner bleibt sichtbar, zeigt aber beim Öffnen von Wolken-Dateien einen Fehler. Autostart schreibt bzw. entfernt `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Synclet`.
 - [ ] **7.6 Abmelden mit Sicherung.** Eine Datei lokal ändern, vor dem Hochladen (Netz aus) Abmelden wählen, Sicherung anlegen.
-  - Erwartet: Nicht hochgeladene Dateien liegen unter `%USERPROFILE%\Synclet – Gesichert <Datum Uhrzeit>`, der Synclet-Ordner im Explorer ist weg und das Gerät steht im Web nicht mehr unter „Sitzungen und Geräte".
+  - Erwartet: Nicht hochgeladene Dateien liegen unter `%USERPROFILE%\Synclet – Gesichert <Datum Uhrzeit>` (Windows auf Englisch: `Synclet – Saved <Datum Uhrzeit>`), der Synclet-Ordner im Explorer ist weg und das Gerät steht im Web nicht mehr unter „Sitzungen und Geräte".
 - [ ] **7.7 Abmelden ohne Sicherung, mit unsynchronisierten Dateien.** Wie 7.6, aber ohne Sicherungsordner.
   - Erwartet: Der Ordner wird **nicht** gelöscht, die Dateien bleiben als normale Dateien erhalten, und die Meldung nennt den Ort und die Zahl der Dateien.
 - [ ] **7.8 Abmelden ohne Besonderheiten.**
   - Erwartet: Der Ordner „Synclet – …" wird entfernt, das Token unter `%LOCALAPPDATA%\Synclet\tokens\` ist weg.
+- [ ] **7.9 Gerät im Web abgemeldet.** Eine Datei lokal ändern, solange das Netz getrennt ist. Dann im Web unter „Sitzungen und Geräte" dieses Gerät abmelden und das Netz wieder verbinden.
+  - Erwartet: Synclet meldet das Konto lokal ab: die nicht hochgeladene Datei liegt in einem Sicherungsordner `%USERPROFILE%\Synclet – Gesichert <Datum Uhrzeit>` (Englisch: `Synclet – Saved …`), der Synclet-Ordner und der Explorer-Eintrag sind weg, ein Hinweisfenster nennt den Sicherungsordner. Das Konto bleibt in der Liste und bietet „Erneut anmelden" an.
+
+## Deinstallieren und Aktualisieren
+
+- [ ] **9.1 Aktualisieren, während Synclet läuft.** Synclet läuft, das Setup einer neueren (oder derselben) Version ausführen.
+  - Erwartet: Synclet wird vor dem Ersetzen der Dateien beendet und nach der Installation wieder gestartet (still: im Tray). Pins und Inhalte bleiben, nichts wird neu geladen.
+- [ ] **9.2 Deinstallieren, während Synclet läuft.** Bei laufendem Synclet über „Apps" deinstallieren.
+  - Erwartet: Synclet wird beendet, dann folgen die Fragen. Beendet es sich nicht (z. B. hängt), bricht die Deinstallation mit der Meldung „Synclet läuft noch und hat sich nicht beendet …" ab und ändert nichts.
+- [ ] **9.3 Ordner abmelden: Ja.** Vorher: einige Wolken-Dateien, einige geladene Dateien. Bei der ersten Frage auf die Zahlen achten, dann „Ja".
+  - Erwartet: Die Frage nennt die Zahl der nur online vorhandenen Dateien (werden entfernt) und der lokal vorhandenen (bleiben); die Zahlen stimmen ungefähr mit dem Ordner überein. Danach: Wolken-Dateien sind weg (sie bleiben auf dem Server), geladene Dateien bleiben als normale Dateien im Ordner, der Explorer-Eintrag „Synclet – …" ist verschwunden.
+- [ ] **9.4 Ordner abmelden: Nein.** Neu installieren, anmelden, erneut deinstallieren, bei der ersten Frage „Nein".
+  - Erwartet: Die Ordner bleiben bei Windows registriert (Explorer-Eintrag bleibt, Wolken-Dateien lassen sich ohne Synclet nicht öffnen). Die zweite Frage (Anmeldung und Zustand entfernen) kommt nicht: ohne Abmelden der Ordner bleiben Anmeldung und Zustand erhalten. Nach einer Neuinstallation übernimmt Synclet die Ordner wieder.
+- [ ] **9.5 Anmeldung und Zustand entfernen.** Deinstallieren, erste Frage „Ja", zweite Frage (Anmeldung und Zustand) „Ja".
+  - Erwartet: `%LOCALAPPDATA%\Synclet\` ist weg (Token, Zustand, Protokolle). Nach einer Neuinstallation muss man sich neu anmelden. Mit „Nein" bei der zweiten Frage bleibt der Ordner `%LOCALAPPDATA%\Synclet\` erhalten.
 
 ## Wegwerf-Test
 
