@@ -11,6 +11,7 @@ namespace Synclet.Sync.Windows.Tests;
 /// (FETCH_PLACEHOLDERS), hydration (FETCH_DATA) and cancellation. Every test registers its own root under
 /// %TEMP% with a unique ID and always unregisters and deletes it again.
 /// </summary>
+[Collection(CloudFilesCollection.Name)]
 public sealed class CloudFilesSmokeTests : IAsyncLifetime
 {
     private const int TenMegabytes = 10 * 1024 * 1024;
@@ -236,50 +237,6 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// File access from another process. Windows never sends Cloud Files callbacks for I/O of the connected
-    /// provider process itself, so the tests read and list through Windows PowerShell like any other program.
-    /// </summary>
-    private static class Reader
-    {
-        public static string[] List(string folder) =>
-            Run($"Get-ChildItem -Force -LiteralPath '{folder}' | ForEach-Object Name")
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Order(StringComparer.OrdinalIgnoreCase).ToArray();
-
-        public static string Hash(string file) =>
-            Run($"[BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes('{file}'))).Replace('-', '')").Trim();
-
-        public static Process Start(string script)
-        {
-            var psi = new ProcessStartInfo("powershell.exe")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            // A PowerShell 7 parent's module path breaks Windows PowerShell's own modules.
-            psi.Environment.Remove("PSModulePath");
-            foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-Command", script }) psi.ArgumentList.Add(arg);
-            return Process.Start(psi)!;
-        }
-
-        private static string Run(string script)
-        {
-            using var process = Start("$ErrorActionPreference = 'Stop'; " + script);
-            var stdout = process.StandardOutput.ReadToEndAsync();
-            var stderr = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(Wait))
-            {
-                process.Kill(entireProcessTree: true);
-                throw new TimeoutException($"powershell did not finish: {script}");
-            }
-            if (process.ExitCode != 0) throw new InvalidOperationException($"powershell failed ({process.ExitCode}): {script}\n{stderr.Result}");
-            return stdout.Result;
-        }
-    }
-
-    /// <summary>
     /// Three levels: root → Docs → Deep, plus a 10 MB file and a file whose read never finishes on its own.
     /// Counts listings per folder.
     /// </summary>
@@ -348,23 +305,6 @@ public sealed class CloudFilesSmokeTests : IAsyncLifetime
             for (var i = 0; i < size; i++) data[i] = (byte)(i * 31 + seed + (i >> 12));
             _files[id] = data;
             return new PlaceholderInfo(id, name, false, size, Stamp, Stamp, false);
-        }
-    }
-
-    private sealed class TestLog : ISyncLog
-    {
-        private readonly ConcurrentQueue<string> _lines = new();
-
-        public void Line(string text) => _lines.Enqueue(text);
-        public void Info(string message) => _lines.Enqueue($"INFO  {message}");
-        public void Warn(string message, Exception? error = null) => _lines.Enqueue($"WARN  {message} {error?.Message}");
-        public void Error(string message, Exception? error = null) => _lines.Enqueue($"ERROR {message} {error?.Message}");
-
-        public void Dump()
-        {
-            var output = TestContext.Current.TestOutputHelper;
-            if (output == null) return;
-            foreach (var line in _lines) output.WriteLine(line);
         }
     }
 }

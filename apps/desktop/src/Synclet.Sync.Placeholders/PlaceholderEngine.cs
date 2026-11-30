@@ -161,6 +161,23 @@ public sealed class PlaceholderEngine : ISyncHost
         foreach (var id in itemIds) _state.Confirm(id);
     }
 
+    /// <summary>
+    /// Windows did not create some (or all) of the placeholders <see cref="PopulateAsync"/> returned for
+    /// <paramref name="folderId"/> (TRANSFER_PLACEHOLDERS failed). Their entries are dropped unless the item is on disk
+    /// after all, and the folder counts as not populated again: the next listing returns them. The caller makes Windows
+    /// ask for the folder again (it no longer counts as fully populated there either).
+    /// </summary>
+    public void AbandonCreated(string folderId, IEnumerable<string> itemIds) => Run(_ =>
+    {
+        foreach (var id in itemIds)
+        {
+            if (!_state.IsUnconfirmed(id)) continue;
+            if (_state.GetByItem(id) is { } entry && _fs.GetEntry(entry.Path) is null) _state.Remove(entry.Path);
+            _state.Confirm(id);
+        }
+        if (_state.GetByItem(folderId) is { IsFolder: true } folder) _state.SetPopulated(folder.Path, false);
+    });
+
     // ----- ISyncHost -----
 
     public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces)

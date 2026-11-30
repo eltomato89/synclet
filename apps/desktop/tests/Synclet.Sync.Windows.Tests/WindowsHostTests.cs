@@ -1,0 +1,396 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Synclet.Sync.Core.Accounts;
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.Tests.Fakes;
+using Synclet.Sync.Placeholders;
+using static Vanara.PInvoke.CldApi;
+
+namespace Synclet.Sync.Windows.Tests;
+
+/// <summary>
+/// The whole Windows host against real Cloud Files and the in-memory server (behind <see cref="ISyncApi"/>). Every test
+/// registers its own sync root (unique account key) below its own temp folder and always unregisters and deletes it.
+/// Explorer is played by a child Windows PowerShell: the provider process gets no callbacks for its own I/O.
+/// </summary>
+[Collection(CloudFilesCollection.Name)]
+public sealed class WindowsHostTests : IAsyncLifetime
+{
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(45);
+    private const string Personal = "Meine Dateien";
+
+    private readonly FakeSyncServer _server = new();
+    private readonly SerializedApi _api;
+    private readonly MemoryVault _vault = new();
+    private readonly TestLog _log = new();
+    private readonly string _dir = Path.Combine(Path.GetTempPath(), "SyncletHost-" + Guid.NewGuid().ToString("N")[..12]);
+    private readonly Account _account;
+    private readonly AppPaths _paths;
+    private readonly List<LocalProblem> _problems = [];
+    private WindowsAccountHost? _host;
+
+    public WindowsHostTests()
+    {
+        _api = new SerializedApi(_server);
+        _account = new Account("srv1:" + Guid.NewGuid().ToString("N"), "", new Uri("https://sync.example"), "u1", "anna",
+            "Anna", "Test PC", DateTimeOffset.UtcNow);
+        _account = _account with { Key16 = AccountStore.Key16(_account.Key) };
+        _paths = new AppPaths(Path.Combine(_dir, "data"), Path.Combine(_dir, "profile"),
+            @"%SystemRoot%\system32\imageres.dll,-1043", "0.0.1");
+    }
+
+    private string Root => _paths.SyncRootPath(_account);
+    private string Id => SyncRootRegistrar.SyncRootId(_account.Key16);
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    public async ValueTask InitializeAsync()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Directory.CreateDirectory(_paths.UserProfile);
+        await _vault.SetAsync(_account.Key, "device-token");
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try
+        {
+            if (_host is not null) await _host.StopAsync();
+        }
+        finally
+        {
+            try
+            {
+                if (SyncRootRegistrar.IsRegistered(Id)) SyncRootRegistrar.Unregister(Id, Root, deleteFolder: true, _log);
+            }
+            catch (Exception ex)
+            {
+                _log.Error("unregister failed", ex);
+            }
+            try
+            {
+                if (Directory.Exists(Root)) CfUnregisterSyncRoot(Root);
+                if (Directory.Exists(_dir))
+                {
+                    foreach (var f in Directory.EnumerateFiles(_dir, "*", SearchOption.AllDirectories))
+                        File.SetAttributes(f, FileAttributes.Normal);
+                    Directory.Delete(_dir, recursive: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Error($"cleanup of {_dir} failed", ex);
+            }
+            _log.Dump();
+        }
+    }
+
+    private static void RequireWindows() => Assert.SkipUnless(OperatingSystem.IsWindows(), "Cloud Files API is Windows only");
+
+    private async Task<WindowsAccountHost> StartAsync()
+    {
+        _host = await WindowsAccountHost.StartAsync(_account, _vault, _paths, (db, host, _) =>
+        {
+            var runtime = new SyncAccountRuntime(_account, _api, new FakeEventSource(), db, host, TimeProvider.System,
+                new CultureInfo("de-DE"), _account.DeviceName, WindowsAccountHost.FallbackDevice);
+            return (runtime, _api);
+        }, _log, Ct);
+        _host.Problem += p =>
+        {
+            lock (_problems) _problems.Add(p);
+        };
+        return _host;
+    }
+
+    private string Local(params string[] parts) => Path.Combine([Root, .. parts]);
+
+    // ------------------------------------------------------------ tests
+
+    [Fact]
+    public async Task Explorer_listing_shows_spaces_and_files()
+    {
+        RequireWindows();
+        var team = _server.AddSpace("Team");
+        _server.AddFile(SyncIds.PersonalRoot, "plan.txt", "hello");
+        _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        _server.AddFile(_server.RootOf(team), "t.txt", "team");
+        await StartAsync();
+
+        Assert.True(SyncRootRegistrar.IsRegistered(Id, Root));
+        Assert.Equal([Personal, "Team"], Reader.List(Root));
+        Assert.Equal(["Docs", "plan.txt"], Reader.List(Local(Personal)));
+        Assert.Equal(["t.txt"], Reader.List(Local("Team")));
+        var plan = Local(Personal, "plan.txt");
+        Assert.Equal(5, new FileInfo(plan).Length);
+        Assert.True(IsDehydrated(plan));
+        Assert.Empty(Reader.List(Local(Personal, "Docs")));
+        // Listed folders are confirmed: their placeholders count as created.
+        Assert.False(_host!.State.IsUnconfirmed(_host.State.Get($"{Personal}/plan.txt")!.ItemId!));
+    }
+
+    [Fact]
+    public async Task Open_file_downloads_once()
+    {
+        RequireWindows();
+        var content = RandomNumberGenerator.GetBytes(300_000);
+        var file = _server.AddFile(SyncIds.PersonalRoot, "photo.jpg", content);
+        await StartAsync();
+        var path = Local(Personal, "photo.jpg");
+        Reader.List(Local(Personal));
+
+        Assert.Equal(Sha256(content), Reader.Hash(path));
+        Assert.Equal(Sha256(content), Reader.Hash(path));
+
+        Assert.Equal(1, _api.Count($"download {file.Id}"));
+        Assert.False(IsDehydrated(path));
+    }
+
+    [Fact]
+    public async Task Local_create_appears_on_server()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "new.txt");
+
+        await File.WriteAllTextAsync(path, "made on Windows", Ct);
+
+        var item = await Eventually(() => _api.Locked(() =>
+            _server.ListChildrenAsync(SyncIds.PersonalRoot, null).GetAwaiter().GetResult().Items.FirstOrDefault(i => i.Name == "new.txt")));
+        Assert.Equal(SyncIds.PersonalRoot, item.ParentId);
+        Assert.Equal("made on Windows", _api.Locked(() => _server.ContentText(item.Id)));
+        // The local file became the item's in-sync placeholder.
+        await Eventually(() => _host!.State.Get($"{Personal}/new.txt")?.ItemId == item.Id);
+        await Eventually(() => _host!.Placeholders.IsPlaceholder($"{Personal}/new.txt"));
+    }
+
+    [Fact]
+    public async Task Delete_space_folder_is_refused_by_notify_delete()
+    {
+        RequireWindows();
+        _server.AddSpace("Team");
+        var file = _server.AddFile(SyncIds.PersonalRoot, "old.txt", "bye");
+        await StartAsync();
+        Assert.Empty(Reader.List(Local("Team")));
+        Reader.List(Local(Personal));
+
+        var delete = Reader.TryRun($"Remove-Item -LiteralPath '{Local("Team")}'");
+        var rename = Reader.TryRun($"Rename-Item -LiteralPath '{Local("Team")}' -NewName 'Other'");
+
+        Assert.NotEqual(0, delete.Exit);
+        Assert.NotEqual(0, rename.Exit);
+        Assert.True(Directory.Exists(Local("Team")));
+        Assert.False(Directory.Exists(Local("Other")));
+        await Eventually(() => Problems().Count(p => p.Code == LocalProblemCodes.SpaceFolder && p.Path == "Team") >= 2);
+
+        // Deleting a file in a writable space is allowed and reaches the server.
+        Reader.Run($"Remove-Item -LiteralPath '{Local(Personal, "old.txt")}'");
+        Assert.False(File.Exists(Local(Personal, "old.txt")));
+        await Eventually(() => !_api.Locked(() => _server.Exists(file.Id)));
+    }
+
+    [Fact]
+    public async Task Pin_attribute_pins_in_core_and_hydrates()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "keep.txt", "always here");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "keep.txt");
+        Assert.True(IsDehydrated(path));
+
+        // What Explorer's "Always keep on this device" does.
+        Reader.Run($"attrib +P '{path}'");
+
+        await Eventually(() => _host!.Runtime.IsPinned(file.Id));
+        await Eventually(() => !IsDehydrated(path));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host!.Placeholders.GetPinState($"{Personal}/keep.txt"));
+        Assert.Equal("always here", await File.ReadAllTextAsync(path, Ct));
+    }
+
+    [Fact]
+    public async Task Free_up_space_dehydrates_and_unpins()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "big.bin", RandomNumberGenerator.GetBytes(100_000));
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var rel = $"{Personal}/big.bin";
+        var path = Local(Personal, "big.bin");
+
+        // Pinned from the app: core pin, Explorer pin state, download.
+        await _host!.Pins.PinAsync(file.Id, Ct);
+        Assert.True(_host.Runtime.IsPinned(file.Id));
+        Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host.Placeholders.GetPinState(rel));
+        await Eventually(() => !IsDehydrated(path));
+
+        // What Explorer's "Free up space" does.
+        Reader.Run($"attrib -P +U '{path}'");
+
+        await Eventually(() => !_host.Runtime.IsPinned(file.Id));
+        await Eventually(() => IsDehydrated(path));
+        await Eventually(() => _host.Placeholders.GetPinState(rel) == CF_PIN_STATE.CF_PIN_STATE_UNSPECIFIED);
+        Assert.Equal(100_000, new FileInfo(path).Length);
+    }
+
+    [Fact]
+    public async Task Dpapi_roundtrip()
+    {
+        RequireWindows();
+        var vault = new DpapiVault(_paths.TokensDirectory);
+        const string token = "synclet-device-token-0123456789";
+
+        Assert.Null(await vault.GetAsync("srv1:u1"));
+        await vault.SetAsync("srv1:u1", token);
+        await vault.SetAsync("srv1:u2", "other");
+
+        Assert.Equal(token, await vault.GetAsync("srv1:u1"));
+        Assert.Equal("other", await vault.GetAsync("srv1:u2"));
+        var file = vault.FileOf("srv1:u1");
+        Assert.Equal(Path.Combine(_paths.TokensDirectory, AccountStore.Key16("srv1:u1") + ".bin"), file);
+        var stored = await File.ReadAllBytesAsync(file, Ct);
+        Assert.DoesNotContain(token, Encoding.UTF8.GetString(stored), StringComparison.Ordinal);
+        Assert.DoesNotContain(token, Encoding.Unicode.GetString(stored), StringComparison.Ordinal);
+
+        await vault.SetAsync("srv1:u1", "replaced");
+        Assert.Equal("replaced", await vault.GetAsync("srv1:u1"));
+        Assert.Single(Directory.GetFiles(_paths.TokensDirectory, AccountStore.Key16("srv1:u1") + "*"));
+
+        // Not decryptable (e.g. copied from another user): no token.
+        await File.WriteAllBytesAsync(file, [1, 2, 3], Ct);
+        Assert.Null(await vault.GetAsync("srv1:u1"));
+
+        await vault.DeleteAsync("srv1:u1");
+        await vault.DeleteAsync("srv1:u1");
+        Assert.Null(await vault.GetAsync("srv1:u1"));
+        Assert.Equal("other", await vault.GetAsync("srv1:u2"));
+    }
+
+    [Fact]
+    public async Task Restart_reconnects_existing_root_without_reenumeration()
+    {
+        RequireWindows();
+        var content = Encoding.UTF8.GetBytes("still there");
+        var file = _server.AddFile(SyncIds.PersonalRoot, "a.txt", content);
+        await StartAsync();
+        Assert.Equal(["a.txt"], Reader.List(Local(Personal)));
+        Assert.Equal(1, _api.Count($"children {SyncIds.PersonalRoot}"));
+        Assert.True(_log.Contains("Sync root registered"));
+        await _host!.StopAsync();
+        Assert.False(_host.Provider.IsConnected);
+
+        var lines = _log.Count("Sync root registered");
+        await StartAsync();
+
+        Assert.Equal(lines, _log.Count("Sync root registered")); // not registered again
+        Assert.True(_host.Provider.IsConnected);
+        Assert.Equal(["a.txt"], Reader.List(Local(Personal)));
+        Assert.Equal(1, _api.Count($"children {SyncIds.PersonalRoot}"));
+        Assert.Equal(Sha256(content), Reader.Hash(Local(Personal, "a.txt"))); // served by the new connection
+        Assert.Equal(1, _api.Count($"download {file.Id}"));
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    private List<LocalProblem> Problems()
+    {
+        lock (_problems) return [.. _problems];
+    }
+
+    private static async Task Eventually(Func<bool> condition)
+    {
+        var until = DateTime.UtcNow + Wait;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > until) throw new TimeoutException("condition not met in time");
+            await Task.Delay(100, Ct);
+        }
+    }
+
+    private static async Task<T> Eventually<T>(Func<T?> read) where T : class
+    {
+        T? value = null;
+        await Eventually(() => (value = read()) is not null);
+        return value!;
+    }
+
+    private static string Sha256(byte[] data) => Convert.ToHexString(SHA256.HashData(data));
+
+    private static bool IsDehydrated(string path)
+    {
+        const FileAttributes recallOnDataAccess = (FileAttributes)0x00400000;
+        return (File.GetAttributes(path) & (recallOnDataAccess | FileAttributes.Offline)) != 0;
+    }
+}
+
+/// <summary><see cref="FakeSyncServer"/> is not thread-safe: every call (and the test's own changes) runs under one lock.</summary>
+internal sealed class SerializedApi(FakeSyncServer inner) : ISyncApi
+{
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public T Locked<T>(Func<T> read)
+    {
+        _gate.Wait();
+        try
+        {
+            return read();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public int Count(string call) => Locked(() =>
+    {
+        lock (inner.Calls) return inner.Calls.Count(c => c == call || c.StartsWith(call + " ", StringComparison.Ordinal));
+    });
+
+    private async Task<T> Run<T>(Func<Task<T>> call)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            return await call();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public Task<SyncAccount> GetAccountAsync(CancellationToken ct = default) => Run(() => inner.GetAccountAsync(ct));
+    public Task<SyncItem> GetItemAsync(string id, CancellationToken ct = default) => Run(() => inner.GetItemAsync(id, ct));
+    public Task<ChildrenPage> ListChildrenAsync(string id, string? pageToken, CancellationToken ct = default) =>
+        Run(() => inner.ListChildrenAsync(id, pageToken, ct));
+    public Task<string> GetCursorAsync(string spaceId, CancellationToken ct = default) => Run(() => inner.GetCursorAsync(spaceId, ct));
+    public Task<ChangesPage> GetChangesAsync(string spaceId, string cursor, CancellationToken ct = default) =>
+        Run(() => inner.GetChangesAsync(spaceId, cursor, ct));
+    public Task<long> DownloadAsync(string id, Stream destination, long offset, long? length, string? ifRange,
+        IProgress<long>? progress, CancellationToken ct = default) =>
+        Run(() => inner.DownloadAsync(id, destination, offset, length, ifRange, progress, ct));
+    public Task<SyncItem> ReplaceContentAsync(string id, string ifMatch, Stream content, long length,
+        DateTimeOffset? modifiedAt, IProgress<long>? progress, CancellationToken ct = default) =>
+        Run(() => inner.ReplaceContentAsync(id, ifMatch, content, length, modifiedAt, progress, ct));
+    public Task<SyncItem> UploadNewAsync(string parentId, string name, Stream content, long length,
+        DateTimeOffset? modifiedAt, string onConflict, IProgress<long>? progress, CancellationToken ct = default) =>
+        Run(() => inner.UploadNewAsync(parentId, name, content, length, modifiedAt, onConflict, progress, ct));
+    public Task<SyncItem> CreateFolderAsync(string parentId, string name, string onConflict, CancellationToken ct = default) =>
+        Run(() => inner.CreateFolderAsync(parentId, name, onConflict, ct));
+    public Task<SyncItem> PatchItemAsync(string id, string? name, string? parentId, string? ifMatch, CancellationToken ct = default) =>
+        Run(() => inner.PatchItemAsync(id, name, parentId, ifMatch, ct));
+    public Task DeleteItemAsync(string id, string? ifMatch, CancellationToken ct = default) =>
+        Run(async () =>
+        {
+            await inner.DeleteItemAsync(id, ifMatch, ct);
+            return true;
+        });
+    public Task UnregisterCurrentDeviceAsync(CancellationToken ct = default) =>
+        Run(async () =>
+        {
+            await inner.UnregisterCurrentDeviceAsync(ct);
+            return true;
+        });
+}
