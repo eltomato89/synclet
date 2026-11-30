@@ -250,6 +250,28 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Assert.True(File.Exists(foreign));
     }
 
+    [Fact]
+    public void File_log_falls_back_when_its_folder_cannot_be_written()
+    {
+        RequireWindows();
+        Directory.CreateDirectory(_dir);
+        var blocked = Path.Combine(_dir, "not-a-folder");
+        File.WriteAllText(blocked, "a file where the log folder should be");
+        var fallback = Path.Combine(_dir, "fallback");
+
+        var log = FileLog.Open(Path.Combine(blocked, "logs"), fallback, out var usedFallback);
+        log.Info("first line");
+
+        Assert.True(usedFallback);
+        Assert.Equal(fallback, log.Directory);
+        Assert.Contains("first line", File.ReadAllText(Assert.Single(Directory.GetFiles(fallback, "synclet-*.log"))));
+        var normal = FileLog.Open(Path.Combine(_dir, "logs"), fallback, out var second);
+        Assert.False(second);
+        Assert.Equal(Path.Combine(_dir, "logs"), normal.Directory);
+        // The log's default folder is the app's log folder.
+        Assert.Equal(AppPaths.Default.LogsDirectory, FileLog.DefaultDirectory());
+    }
+
     private sealed class FixedTime(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;

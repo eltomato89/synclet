@@ -13,16 +13,35 @@ namespace Synclet.Windows.App;
 /// </summary>
 internal static class Program
 {
+    private static ISyncLog? s_log;
+
     [STAThread]
     public static int Main(string[] args)
     {
+        // First of all: nothing that fails from here on may go unlogged.
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => LogCrash("Unhandled exception.", e.ExceptionObject as Exception);
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            s_log?.Warn("Unobserved task exception.", e.Exception);
+            e.SetObserved();
+        };
+
+        var version = Version();
+        var log = FileLog.Open(FileLog.DefaultDirectory(), FileLog.FallbackDirectory(), out var fallback);
+        s_log = log;
+        log.Info($"Process started: pid {Environment.ProcessId}, version {version}.");
+        if (fallback) log.Warn($"The log folder {FileLog.DefaultDirectory()} cannot be written; logging to {log.Directory}.");
+
         var paths = AppPaths.Default;
-        var log = new FileLog(paths.LogsDirectory);
         var name = SingleInstance.DefaultName();
         var instance = SingleInstance.TryAcquire(name);
         if (instance is null)
         {
-            if (SingleInstance.SignalExisting(name)) return 0;
+            if (SingleInstance.SignalExisting(name))
+            {
+                log.Info("Activated the running instance; exiting.");
+                return 0;
+            }
             // The running instance is shutting down (or hangs): wait for it and become the first, so a restart is not lost.
             log.Info("Synclet is shutting down; waiting for it to end.");
             instance = SingleInstance.WaitAcquire(name, SingleInstance.ShutdownWait);
@@ -34,14 +53,6 @@ internal static class Program
         }
         using var _ = instance;
 
-        AppDomain.CurrentDomain.UnhandledException += (_, e) => log.Error("Unhandled exception.", e.ExceptionObject as Exception);
-        TaskScheduler.UnobservedTaskException += (_, e) =>
-        {
-            log.Warn("Unobserved task exception.", e.Exception);
-            e.SetObserved();
-        };
-
-        var version = Version();
         var hidden = args.Contains(RunKeyAutostart.AutostartArgument, StringComparer.OrdinalIgnoreCase);
         log.Info($"Synclet {version} starting{(hidden ? " (autostart)" : "")}.");
         WindowsPlatformServices? platform = null;
@@ -81,6 +92,25 @@ internal static class Program
                 Task.Run(async () => await platform.DisposeAsync()).GetAwaiter().GetResult();
             }
             log.Info("Synclet stopped.");
+        }
+    }
+
+    /// <summary>The log, or (before it exists, or if it fails) a line in <c>%TEMP%\Synclet-crash.log</c>.</summary>
+    private static void LogCrash(string message, Exception? error)
+    {
+        try
+        {
+            if (s_log is { } log)
+            {
+                log.Error(message, error);
+                return;
+            }
+            File.AppendAllText(Path.Combine(Path.GetTempPath(), "Synclet-crash.log"),
+                $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} pid {Environment.ProcessId} {message}{Environment.NewLine}{error}{Environment.NewLine}");
+        }
+        catch
+        {
+            // Nothing left to log to.
         }
     }
 

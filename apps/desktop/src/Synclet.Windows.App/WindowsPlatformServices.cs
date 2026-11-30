@@ -43,6 +43,8 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     private readonly Func<Account, Func<string, bool>, string> _revokedBackupFolder;
     private readonly HashSet<string> _reservedBackups = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _shutdown = new();
+    // Read after the source was disposed (a start outliving the quit timeout): the token stays usable.
+    private readonly CancellationToken _shutdownToken;
     private readonly TimeProvider _time;
     private readonly Lock _lock = new();
     private readonly List<AccountEntry> _entries = [];
@@ -68,6 +70,7 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         _signOutWithoutHost = signOutWithoutHost;
         _revokedBackupFolder = revokedBackupFolder;
         _time = time ?? TimeProvider.System;
+        _shutdownToken = _shutdown.Token;
     }
 
     /// <summary>The app's composition: DPAPI tokens, Run-key autostart, browser sign-in as client <c>windows</c>.</summary>
@@ -256,7 +259,7 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
                 entry.View.Fail(SyncState.Starting, null, new ObjectDisposedException(nameof(WindowsPlatformServices)));
                 return;
             }
-            var token = _shutdown.Token;
+            var token = _shutdownToken;
             // Off the calling (UI) thread: the start registers the root and runs the first round.
             var host = await Task.Run(() => _startHost(entry.Account, token), token).ConfigureAwait(false);
             host.Runtime.StatusChanged += status =>
@@ -267,10 +270,10 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
             // Revoked in the first round, before the handler was there.
             if (host.Runtime.Status.State == SyncState.SignedOut) BeginRevoked(entry);
         }
-        catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
+        catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
         {
             _log.Info($"Start of {entry.Account.Slug}@{entry.Account.Origin.Host} cancelled: the app quits.");
-            entry.View.Fail(SyncState.Starting, null, new OperationCanceledException(_shutdown.Token));
+            entry.View.Fail(SyncState.Starting, null, new OperationCanceledException(_shutdownToken));
         }
         catch (Exception e)
         {
@@ -409,6 +412,7 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         var all = Task.WhenAll(entries.Select(StopAsync).Concat(background));
         if (await Task.WhenAny(all, Task.Delay(StopTimeout)).ConfigureAwait(false) != all)
             _log.Warn($"Stopping the accounts took longer than {StopTimeout.TotalSeconds:0} s.");
+        _shutdown.Dispose();
     }
 
     /// <summary>One account as the platform runs it.</summary>

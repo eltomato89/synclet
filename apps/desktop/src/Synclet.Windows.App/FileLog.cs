@@ -25,6 +25,44 @@ internal sealed class FileLog : ISyncLog
 
     public string Directory => _directory;
 
+    /// <summary><c>%LOCALAPPDATA%\Synclet\logs</c> (the same as <c>AppPaths.LogsDirectory</c>), computed without anything else.</summary>
+    public static string DefaultDirectory() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Synclet", "logs");
+
+    /// <summary><c>%TEMP%\Synclet-logs</c>: where the log goes when the default folder cannot be written.</summary>
+    public static string FallbackDirectory() => Path.Combine(Path.GetTempPath(), "Synclet-logs");
+
+    /// <summary>
+    /// The log in <paramref name="directory"/>, or in <paramref name="fallback"/> when that cannot be created or
+    /// written (<paramref name="usedFallback"/>). Never throws: without any writable folder the log discards.
+    /// </summary>
+    public static FileLog Open(string directory, string fallback, out bool usedFallback, TimeProvider? time = null)
+    {
+        usedFallback = false;
+        foreach (var candidate in new[] { directory, fallback })
+        {
+            var log = new FileLog(candidate, time);
+            if (log.CanWrite()) return log;
+            usedFallback = true;
+        }
+        return new FileLog(fallback, time);
+    }
+
+    private bool CanWrite()
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(_directory)) return false;
+            System.IO.Directory.CreateDirectory(_directory);
+            File.AppendAllText(FileOf(_time.GetLocalNow().DateTime), "");
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>The file of a day.</summary>
     public string FileOf(DateTime localDay) =>
         Path.Combine(_directory, $"synclet-{localDay.ToString("yyyyMMdd", CultureInfo.InvariantCulture)}.log");
