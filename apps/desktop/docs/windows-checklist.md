@@ -63,8 +63,8 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Wird verweigert.
 - [ ] **3.7 Zwei Dateien, die unter Windows gleich heißen.** Im Web `aux.txt` und `aux_.txt` in denselben Ordner legen (Windows kennt `aux` nicht als Namen, beide werden zu `aux_.txt`), danach die Datei ohne Zusatz im Web löschen.
   - Erwartet: Im Explorer trägt eine der beiden zuerst einen Zusatz in Klammern. Nach dem Löschen der anderen verschwindet der Zusatz von selbst.
-- [ ] **3.8 Offline gelöscht, im Web geändert.** Netz trennen, eine Datei im Explorer löschen, sie im Web ersetzen, Netz wieder verbinden.
-  - Erwartet: Die Datei wird im Web nicht gelöscht und erscheint im Explorer wieder in der neuen Fassung. Das Fenster zeigt dazu ein Problem („Die Datei wurde auf dem Server geändert …").
+- [ ] **3.8 Offline gelöscht, im Web geändert.** Netz trennen, eine Datei im Explorer löschen, sie im Web ersetzen, Netz wieder verbinden. Danach dasselbe mit einem ganzen Ordner, in dem du im Web eine Datei ersetzt.
+  - Erwartet: Datei und Ordner werden im Web nicht gelöscht und erscheinen im Explorer wieder in der neuen Fassung. Das Fenster zeigt dazu ein Problem („Das Element wurde auf dem Server geändert …").
 
 ## Word, Excel und Temp-Dateien
 

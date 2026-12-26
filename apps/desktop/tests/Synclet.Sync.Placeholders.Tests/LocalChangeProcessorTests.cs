@@ -1821,7 +1821,7 @@ public sealed class LocalChangeProcessorTests : IDisposable
 
         Rename($"{Top}/a.txt", $"{Top}/b.txt");
         await Settle(10);
-        Assert.Equal(3, _actions.Calls.Count);
+        Assert.Equal(4, _actions.Calls.Count); // the rename, then 3 tries as a pending move; the next after 30 s
         Assert.NotNull(_fs.Find($"{Top}/b.txt"));
         Assert.Empty(_problems);
 
@@ -1949,6 +1949,199 @@ public sealed class LocalChangeProcessorTests : IDisposable
 
     /// <summary>Every provider call with this text throws (access denied).</summary>
     private void FailAlways(string call) => _ph.FailCall = c => c == call ? new UnauthorizedAccessException("access denied") : null;
+
+    // ----- changes that meet unhandled local events -----
+
+    [Fact]
+    public async Task Delete_refused_with_the_server_state_applied_restores_one_file()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _actions.Fail = call =>
+        {
+            if (!call.StartsWith("Delete", StringComparison.Ordinal)) return null;
+            RemoteEdit("f1"); // the runtime applies the server's state, then throws
+            return Changed();
+        };
+
+        Delete($"{Top}/a.txt");
+        await Settle(10);
+
+        AssertOneFile("f1", "a.txt");
+        Assert.Empty(_actions.Uploads);
+    }
+
+    [Fact]
+    public async Task Rename_refused_as_changed_and_then_offline_is_sent_later()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var n = 0;
+        _actions.Fail = call =>
+        {
+            if (!call.StartsWith("Move", StringComparison.Ordinal)) return null;
+            if (++n == 1)
+            {
+                RemoteEdit("f1");
+                return Changed();
+            }
+            return n == 2 ? new SyncApiException(HttpStatusCode.ServiceUnavailable, "x", "down", null, null) : null;
+        };
+
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(60);
+
+        AssertOneFile("f1", "b.txt");
+        Assert.Equal("b.txt", _view.Items["f1"].Name);
+        Assert.Null(_state.PendingMove("f1"));
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Rename_refused_as_changed_and_then_for_good_is_undone()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var n = 0;
+        _actions.Fail = call =>
+        {
+            if (!call.StartsWith("Move", StringComparison.Ordinal)) return null;
+            if (++n > 1) return new SyncApiException(HttpStatusCode.Conflict, SyncErrorCodes.NameConflict, "taken", null, null);
+            RemoteEdit("f1");
+            return Changed();
+        };
+
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(60);
+
+        AssertOneFile("f1", "a.txt");
+        Assert.Equal([new LocalProblem($"{Top}/b.txt", LocalProblemCodes.NameConflict)], _problems);
+        Assert.Equal(2, _actions.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("Plan.txt", "plan.txt", 0)]
+    [InlineData("aux.txt", "aux_.txt", 3)]
+    public async Task Deletes_of_two_files_with_one_name_are_both_sent(string first, string second, int secondsBetween)
+    {
+        Add(File("id-aaaaaa", Root, first));
+        Add(File("id-bbbbbb", Root, second));
+        Start();
+
+        Delete(_state.GetByItem("id-aaaaaa")!.Path);
+        await Settle(secondsBetween);
+        Delete($"{Top}/{second[..^4]} (bbbbbb).txt");
+        await Settle(20);
+
+        Assert.Empty(_view.Items);
+        Assert.Empty(_state.Children(Top));
+    }
+
+    [Fact]
+    public async Task Rename_of_a_file_with_an_id_tag_is_sent_although_its_plain_name_gets_free()
+    {
+        Add(File("id-aaaaaa", Root, "aux.txt"));
+        Add(File("id-bbbbbb", Root, "aux_.txt"));
+        Start();
+
+        Rename($"{Top}/aux_ (bbbbbb).txt", $"{Top}/neu.txt");
+        RemoteDelete("id-aaaaaa");
+        await Settle(20);
+
+        Assert.Equal(["Move id-bbbbbb - neu.txt"], _actions.Calls);
+        AssertOneFile("id-bbbbbb", "neu.txt");
+    }
+
+    [Fact]
+    public async Task New_8_hex_file_in_a_renamed_folder_is_uploaded()
+    {
+        Add(Folder("d1", Root, "A"));
+        Start();
+        Open("d1");
+        Write($"{Top}/A/20261130", "Notiz");
+        await Settle(10);
+
+        Rename($"{Top}/A", $"{Top}/B");
+        await Settle(70);
+
+        Assert.Equal($"C:/sync/{Top}/B/20261130", Assert.Single(_actions.Uploads).LocalPath);
+    }
+
+    [Fact]
+    public async Task Pending_move_refused_because_the_item_was_moved_ends_at_the_users_place()
+    {
+        Add(Folder("x1", Root, "X"));
+        Start();
+        Open("x1");
+        Write($"{Top}/neu.txt", "hallo");
+        await Settle(2);
+        Rename($"{Top}/neu.txt", $"{Top}/b.txt");
+        await Settle(2);
+        var once = 0;
+        _actions.Fail = call =>
+        {
+            if (!call.StartsWith("Move", StringComparison.Ordinal) || once++ > 0) return null;
+            var old = _view.Items["u1"];
+            _engine.OnRemoteChanged([new ItemChange(old, Add(old with { ParentId = "x1", Etag = "e2" }))]);
+            return Changed();
+        };
+
+        _actions.Complete(_actions.Uploads[0], File("u1", Root, "neu.txt", size: 5));
+        await Settle(60);
+
+        Assert.Equal((Root, "b.txt"), (_view.Items["u1"].ParentId, _view.Items["u1"].Name));
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem("u1")!.Path);
+        Assert.Equal([new LocalProblem($"{Top}/b.txt", LocalProblemCodes.LocalMoveWins)], _problems);
+    }
+
+    [Fact]
+    public async Task Deleted_folder_with_a_version_never_seen_here_is_restored()
+    {
+        Add(Folder("d1", Root, "A"));
+        Add(File("f1", "d1", "a.txt"));
+        Start();
+        Open("d1");
+        _fs.UserDelete($"{Top}/A");
+        RemoteEdit("f1");
+
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Equal("d1", _fs.Find($"{Top}/A")!.PlaceholderId);
+        Assert.Equal([new LocalProblem($"{Top}/A", LocalProblemCodes.DeleteChangedOnServer)], _problems);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task New_changed_and_deleted_files_in_a_folder_renamed_by_the_server_are_sent(bool byTag)
+    {
+        var other = Add(Folder("id-aaaaaa", Root, "aux"));
+        var docs = Add(Folder("id-bbbbbb", Root, "aux_"));
+        Add(File("f1", docs.Id, "alt.txt"));
+        Add(File("f2", docs.Id, "weg.txt"));
+        Start();
+        Open(docs.Id);
+        var folder = _state.GetByItem(docs.Id)!.Path;
+        Write($"{folder}/neu.txt", "x");
+        if (!byTag)
+        {
+            Write($"{folder}/alt.txt", "geändert", LocalChangeKind.Changed);
+            Delete($"{folder}/weg.txt");
+        }
+
+        if (byTag) RemoteDelete(other.Id);
+        else _engine.OnRemoteChanged([new ItemChange(docs, Add(docs with { Name = "Docs" }))]);
+        await Settle(20);
+
+        var now = _state.GetByItem(docs.Id)!.Path;
+        Assert.Equal($"{Top}/{(byTag ? "aux_" : "Docs")}", now);
+        Assert.Contains(_actions.Uploads, u => u.ItemId is null && u.LocalPath == $"C:/sync/{now}/neu.txt");
+        if (byTag) return;
+        Assert.Contains(_actions.Uploads, u => u.ItemId == "f1" && u.LocalPath == $"C:/sync/{now}/alt.txt");
+        Assert.Contains("Delete f2", _actions.Calls);
+    }
 
     // ----- harness -----
 

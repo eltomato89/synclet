@@ -124,6 +124,12 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// </summary>
     internal event Action<string>? RemoteDeleted;
 
+    /// <summary>
+    /// A remote change renamed or moved a local item: events and uploads of it, or of what is below it, that were not
+    /// handled yet name the old path. Arguments: from, to. Raised after the lock was released.
+    /// </summary>
+    internal event Action<string, string>? Moved;
+
     /// <summary>An item held with <see cref="HoldDeleted"/> is on the server again. Raised after the lock was released.</summary>
     internal event Action<string>? HeldRestored;
 
@@ -468,6 +474,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             if (_fs.GetEntry(entry.Path) is not null) _ph.Move(entry.Path, path);
             _state.Rebase(entry.Path, path);
             Frees(entry, batch);
+            if (!IsAsideName(entry.LocalName)) batch.Moved.Add((entry.Path, path));
         }
         var renamed = _state.Get(path)! with { LocalName = name, ServerName = serverName };
         _state.Upsert(renamed);
@@ -619,7 +626,9 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         var parent = RelPath.Parent(entry.Path);
         if (parent == batch.Populating) return false; // its untracked files are not known now
         if (_claims.Keys.Any(claimed => RelPath.IsSameOrDescendant(claimed, entry.Path))) return false;
-        if (_state.Subtree(entry.Path).Any(e => e.ItemId is null || (_fs.GetEntry(e.Path) is { } local && IsDirty(e, local)))) return false;
+        if (_state.Subtree(entry.Path).Any(e => e.ItemId is null
+                || _fs.GetEntry(e.Path) is not { } local // deleted or renamed by the user, not handled yet
+                || IsDirty(e, local))) return false;
         return IsFree(parent, wanted, entry.Path, batch);
     }
 
@@ -959,9 +968,23 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     internal void RestoreDeleted(string path, string itemId) => Run(batch =>
         Guard(itemId, batch, () =>
         {
+            // Back already: a delete refused with 412 applied the server's state first.
+            if (_state.GetByItem(itemId) is { } back && _fs.GetEntry(back.Path) is not null) return;
             _state.RemoveSubtree(path);
             if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
             else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
+        }));
+
+    /// <summary>
+    /// The server refused the pending local move of <paramref name="itemId"/> for good: its local item goes back to the
+    /// server's name and place. (Call after the pending move was removed.)
+    /// </summary>
+    internal void RestorePlace(string itemId) => Run(batch =>
+        Guard(itemId, batch, () =>
+        {
+            if (_state.GetByItem(itemId) is not { } entry || _runtime.GetItem(itemId) is not { ParentId: { } parentId } item) return;
+            if (_state.GetByItem(parentId) is { IsFolder: true, Populated: true } parent) Rename(entry, parent.Path, item.Name, itemId, batch);
+            else ApplyUpsert(null, item, ReadOnlySpaces(), batch);
         }));
 
     /// <summary>Undoes a local rename/move on disk only: <paramref name="diskPath"/> goes back to <paramref name="originalPath"/>.</summary>
@@ -1202,6 +1225,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
         foreach (var id in batch.Deleted) RemoteDeleted?.Invoke(id);
         foreach (var id in batch.HeldRestored) HeldRestored?.Invoke(id);
+        foreach (var (from, to) in batch.Moved) Moved?.Invoke(from, to);
     }
 
     private sealed class Batch
@@ -1223,6 +1247,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public List<(string ItemId, Exception Error)> GivenUp { get; } = [];
         public List<LocalProblem> Problems { get; } = [];
         public List<string> Deleted { get; } = [];
+        public List<(string From, string To)> Moved { get; } = [];
         /// <summary>Held items (<see cref="HoldDeleted"/>) that are on the server again.</summary>
         public HashSet<string> HeldRestored { get; } = new(StringComparer.Ordinal);
         /// <summary>Names that became free: the folder's item id and the name key.</summary>
