@@ -15,6 +15,8 @@ import { type BulkActions, type BulkCaps, shortcut } from './bulk';
 
 export interface ItemActions {
   open(item: SyncItem): void;
+  /** Downloads the item as a ZIP; offered for folders only. */
+  downloadZip?(item: SyncItem): void;
   /** QuickLook; offered for files only. */
   preview?(item: SyncItem): void;
   rename(item: SyncItem): void;
@@ -60,6 +62,11 @@ function ItemMenuItems({ item, actions, parts: { Item, Separator, Shortcut } }: 
         {item.type === 'folder' ? t('files.open') : t('common.download')}
         <Shortcut>↵</Shortcut>
       </Item>
+      {actions.downloadZip && item.type === 'folder' && item.kind !== 'root' && (
+        <Item onSelect={() => actions.downloadZip?.(item)}>
+          <Download />{t('files.bulk.download')}
+        </Item>
+      )}
       {canOpenInOffice(item, actions) && (
         <Item onSelect={() => actions.openInOffice?.(item)}>
           <FilePen />{item.capabilities.write === false ? t('office.view') : t('office.open')}

@@ -239,6 +239,9 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   const download = (item: SyncItem) => {
     mutations.download(item).catch((err: unknown) => notify.error(err instanceof ApiError ? t(errorKey(err)) : t('files.toast.downloadFailed')));
   };
+  const zip = (list: SyncItem[]) => {
+    downloadZip(list).catch(() => notify.error(t('files.bulk.zipFailed')));
+  };
   const open = (item: SyncItem) => {
     if (item.type === 'folder') navigate(folderPath(item.id));
     else download(item);
@@ -253,6 +256,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   const quickLookFiles = useMemo(() => quickLookEntries(items), [items]);
   const actions: ItemActions = {
     open,
+    downloadZip: (item) => zip([item]),
     preview,
     rename: (item) => { select(item); if (item.capabilities.rename) openDialog({ kind: 'rename', item }); },
     move: (item) => { select(item); if (item.capabilities.move) openDialog({ kind: 'move', item }); },
@@ -265,7 +269,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   // Actions on the whole selection; copy, move and delete run as server operations.
   const caps = bulkCaps(selectedItems);
   const bulk: BulkActions = {
-    download: () => { downloadZip(selectedItems).catch(() => notify.error(t('files.bulk.zipFailed'))); },
+    download: () => zip(selectedItems),
     copy: () => {
       if (!selectedItems.length) return;
       clipboard.copy(selectedItems.map((i) => i.id), folderId);
