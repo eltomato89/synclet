@@ -67,3 +67,13 @@ it('labels the office entry "View in Office" for read-only files (the server ope
   fireEvent.click(screen.getByRole('menuitem', { name: /View in Office/ }));
   expect(a.openInOffice).toHaveBeenCalled();
 });
+
+it('offers a ZIP download for folders, also read-only ones, but not for files', () => {
+  const a = { ...actions(false), downloadZip: vi.fn() };
+  const ro = { ...item('Photos', 'folder'), capabilities: { read: true, write: false, rename: false, move: false, delete: false, addChildren: false } } as SyncItem;
+  expect(menuLabels(ro, a)).toContain('Download (ZIP)');
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Download (ZIP)' }));
+  expect(a.downloadZip).toHaveBeenCalledWith(ro);
+  cleanup();
+  expect(menuLabels(item('photo.jpg'), a)).not.toContain('Download (ZIP)');
+});

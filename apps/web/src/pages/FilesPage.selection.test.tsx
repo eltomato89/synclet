@@ -234,6 +234,16 @@ it('ZIP download asks for a ticket and navigates to it', async () => {
   expect(posted()).toContainEqual(['/sync/v1/download-zip', { itemIds: ['f_0', 'f_1', 'f_2', 'f_3'] }]);
 });
 
+it('right-click on a single folder downloads it as a ZIP', async () => {
+  const assign = vi.spyOn(bulkMod.nav, 'assign').mockImplementation(() => {});
+  renderAt('/files');
+  await screen.findByText('Box');
+  fireEvent.contextMenu(row('Box'));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Download (ZIP)' }));
+  await waitFor(() => expect(assign).toHaveBeenCalledWith('/api/sync/v1/zip/t'));
+  expect(posted()).toContainEqual(['/sync/v1/download-zip', { itemIds: ['d_9'] }]);
+});
+
 it('right-click on a selected item offers the bulk menu', async () => {
   renderAt('/files');
   await screen.findByText('a.txt');
