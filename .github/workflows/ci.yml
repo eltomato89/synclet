@@ -1,0 +1,78 @@
+name: Server and web
+
+# Pull requests and pushes touching the server, the web app or the shared packages: typecheck of all TypeScript
+# packages, web tests and build, OpenAPI lint, and the full server suite on Linux (which fails on skipped tests).
+# Not covered: the Playwright (e2e) and sync contract tests, which need a running server.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/server/**
+      - apps/web/**
+      - packages/**
+      - e2e/**
+      - scripts/server-tests-linux.sh
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.base.json
+      - .github/workflows/ci.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  web:
+    name: web and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # version from packageManager in package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      - name: Generate the Prisma client
+        run: pnpm --filter @synclet/server prisma generate
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Web tests
+        run: pnpm --filter @synclet/web test
+      - name: Web build
+        run: pnpm --filter @synclet/web build
+      - name: OpenAPI lint
+        run: pnpm --filter @synclet/sync-contract lint:openapi
+
+  server:
+    name: server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres: # as in deploy/compose.dev.yml
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: synclet
+          POSTGRES_PASSWORD: synclet
+          POSTGRES_DB: synclet
+        ports: ['5434:5432']
+        options: >-
+          --health-cmd "pg_isready -U synclet"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Server tests
+        run: bash scripts/server-tests-linux.sh
