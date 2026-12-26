@@ -2143,6 +2143,60 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Contains("Delete f2", _actions.Calls);
     }
 
+    [Theory]
+    [InlineData("X/plan (bbbbbb).txt", "x1", "plan.txt", false)] // moved only: the id tag is no name
+    [InlineData("X/plan (bbbbbb).txt", "x1", "plan.txt", true)]
+    [InlineData("neu (bbbbbb).txt", Root, "neu (bbbbbb).txt", true)] // renamed by the user
+    public async Task Id_tag_never_becomes_the_server_name(string to, string parent, string name, bool changedOnServer)
+    {
+        Add(File("id-aaaaaa", Root, "Plan.txt"));
+        Add(File("id-bbbbbb", Root, "plan.txt"));
+        Add(Folder("x1", Root, "X"));
+        Start();
+        Open("x1");
+        var n = 0;
+        _actions.Fail = call =>
+        {
+            if (!changedOnServer || !call.StartsWith("Move", StringComparison.Ordinal) || n++ > 0) return null;
+            RemoteEdit("id-bbbbbb");
+            return Changed();
+        };
+
+        Rename($"{Top}/plan (bbbbbb).txt", $"{Top}/{to}");
+        await Settle(60);
+
+        Assert.Equal((parent, name), (_view.Items["id-bbbbbb"].ParentId, _view.Items["id-bbbbbb"].Name));
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Restored_item_keeps_no_pending_move()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var n = 0;
+        _actions.Fail = call =>
+        {
+            if (!call.StartsWith("Move", StringComparison.Ordinal)) return null;
+            if (n++ > 0) return new SyncApiException(HttpStatusCode.ServiceUnavailable, "x", "down", null, null);
+            RemoteEdit("f1");
+            return Changed();
+        };
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(5);
+        Delete($"{Top}/b.txt");
+        RemoteEdit("f1"); // never seen here: the delete restores the file
+        await Settle(10);
+        _actions.Fail = null;
+
+        var old = _view.Items["f1"];
+        _engine.OnRemoteChanged([new ItemChange(old, Add(old with { Name = "c.txt" }))]);
+        await Settle(60);
+
+        AssertOneFile("f1", "c.txt");
+        Assert.Null(_state.PendingMove("f1"));
+    }
+
     // ----- harness -----
 
     /// <summary>A new engine and processor on the same disk and state (an app start).</summary>

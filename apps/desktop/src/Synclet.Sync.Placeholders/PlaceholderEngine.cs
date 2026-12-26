@@ -421,7 +421,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         {
             // Told once per remote rename/move; the processor's own move (to the target) is no override.
             var toTarget = _state.Get(RelPath.Parent(target))?.ItemId == item.ParentId
-                && WindowsNames.ToServer(RelPath.Name(target)) == item.Name;
+                && (WindowsNames.ToServer(RelPath.Name(target)) == item.Name || IsTagged(RelPath.Name(target), item.Name, item.Id));
             if (old is not null && (old.ParentId != item.ParentId || old.Name != item.Name) && !toTarget
                 && batch.Retrying != item.Id) // told when the change came, not again by its retry
                 batch.LocalMoveWins.Add(entry.Path);
@@ -613,16 +613,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// </summary>
     private bool CanDropTag(StateEntry entry, Batch batch)
     {
-        if (entry.ItemId is not { } id) return false;
+        if (entry.ItemId is not { } id || !IsTagged(entry.LocalName, entry.ServerName, id)) return false;
         var wanted = WindowsNames.ToLocal(entry.ServerName);
-        var ext = ConflictNames.Split(wanted).Ext;
-        if (entry.LocalName == wanted || !entry.LocalName.EndsWith(ext, StringComparison.Ordinal)) return false;
-        var stem = entry.LocalName[..^ext.Length];
-        var tag = stem.LastIndexOf($" ({Tag(id)}", StringComparison.Ordinal);
-        if (tag < 0 || !stem.EndsWith(')')) return false;
-        var number = stem[(tag + Tag(id).Length + 2)..^1]; // "" or " 2"
-        if (number.Length > 0 && !(number[0] == ' ' && number.Length > 1 && number[1..].All(char.IsAsciiDigit))) return false;
-
         var parent = RelPath.Parent(entry.Path);
         if (parent == batch.Populating) return false; // its untracked files are not known now
         if (_claims.Keys.Any(claimed => RelPath.IsSameOrDescendant(claimed, entry.Path))) return false;
@@ -630,6 +622,20 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 || _fs.GetEntry(e.Path) is not { } local // deleted or renamed by the user, not handled yet
                 || IsDirty(e, local))) return false;
         return IsFree(parent, wanted, entry.Path, batch);
+    }
+
+    /// <summary>Is <paramref name="localName"/> the mapped <paramref name="serverName"/> with the id tag of <paramref name="id"/>?</summary>
+    internal static bool IsTagged(string localName, string serverName, string id)
+    {
+        var wanted = WindowsNames.ToLocal(serverName);
+        var (wantedStem, ext) = ConflictNames.Split(wanted);
+        if (localName == wanted || !localName.EndsWith(ext, StringComparison.Ordinal)) return false;
+        var stem = localName[..^ext.Length];
+        var tag = stem.LastIndexOf($" ({Tag(id)}", StringComparison.Ordinal);
+        // The part before the tag may be cut (long names), but is never another name (renamed by the user).
+        if (tag < 0 || !stem.EndsWith(')') || !wantedStem.StartsWith(stem[..tag], StringComparison.Ordinal)) return false;
+        var number = stem[(tag + Tag(id).Length + 2)..^1]; // "" or " 2"
+        return number.Length == 0 || (number[0] == ' ' && number.Length > 1 && number[1..].All(char.IsAsciiDigit));
     }
 
     private bool IsFree(string parentPath, string name, string? selfPath, Batch batch)
@@ -971,6 +977,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             // Back already: a delete refused with 412 applied the server's state first.
             if (_state.GetByItem(itemId) is { } back && _fs.GetEntry(back.Path) is not null) return;
             _state.RemoveSubtree(path);
+            _state.RemovePendingMove(itemId);
             if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
             else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
         }));

@@ -1391,6 +1391,9 @@ public sealed class LocalChangeProcessor : IDisposable
         var name = WindowsNames.ToServer(RelPath.Name(target));
         for (var attempt = 1; ; attempt++)
         {
+            // Moved only: the id tag of the local name is not part of the name (the server may have renamed it since).
+            if (PlaceholderEngine.IsTagged(RelPath.Name(target), entry.ServerName, id)
+                || PlaceholderEngine.IsTagged(RelPath.Name(target), item.Name, id)) name = item.Name;
             if (item.ParentId == parentId && item.Name == name)
             {
                 DropPendingMove(id, item.Name);
