@@ -71,6 +71,15 @@ public class NamingTests
         Assert.False(IgnoreRules.IsTemporary(name, isFolder: true));
     }
 
+    [Theory]
+    [InlineData("20261130", true)]
+    [InlineData("a1B2c3D4", true)]
+    [InlineData("A1B2C3D4.tmp", false)]
+    [InlineData("A1B2C3G4", false)]
+    [InlineData("A1B2C3D", false)]
+    public void IsHexScratchName_is_8_hex_digits_without_extension(string name, bool expected) =>
+        Assert.Equal(expected, IgnoreRules.IsHexScratchName(name));
+
     private static readonly DateTime Stamp = new(2026, 11, 29, 14, 5, 0);
 
     [Theory]

@@ -37,6 +37,12 @@ public static class IgnoreRules
     /// <summary><see cref="IsTemporary(string, bool)"/> for a file.</summary>
     public static bool IsTemporary(string name) => IsTemporary(name, isFolder: false);
 
+    /// <summary>
+    /// Exactly 8 hex digits without extension: Excel's scratch file while saving, but also a name a user may give (e.g.
+    /// <c>20261130</c>). Such a file is a scratch file only while it is new or still changing.
+    /// </summary>
+    public static bool IsHexScratchName(string name) => name.Length == 8 && name.All(char.IsAsciiHexDigit);
+
     private static bool IsTemporaryName(string name)
     {
         if (name.StartsWith(".goutputstream-", StringComparison.Ordinal)) return true;

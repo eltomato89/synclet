@@ -10,6 +10,7 @@
   <data name="LocalProblem_name_conflict" xml:space="preserve"><value>An item with this name already exists at the destination – the change was undone.</value></data>
   <data name="LocalProblem_move_failed" xml:space="preserve"><value>The server refused the rename or move – it was undone.</value></data>
   <data name="LocalProblem_delete_failed" xml:space="preserve"><value>The server refused the delete – the item was restored.</value></data>
+  <data name="LocalProblem_delete_changed_on_server" xml:space="preserve"><value>The file was changed on the server before the delete arrived there. It was not deleted; its new version was restored.</value></data>
   <data name="LocalProblem_uploaded_before_move" xml:space="preserve"><value>The file had already been uploaded at its old place; the moved file stays on this device only.</value></data>
   <data name="LocalProblem_ignored_name" xml:space="preserve"><value>Files with this name are not synced – the file stays on this device only.</value></data>
   <data name="LocalProblem_local_move_wins" xml:space="preserve"><value>Info: The item was renamed or moved on the server. The name and place on this device win and are sent to the server.</value></data>

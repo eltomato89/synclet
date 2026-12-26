@@ -61,6 +61,10 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Der Bereichsordner selbst bleibt bestehen. **Bekannt:** Explorer löscht zuerst die Inhalte von unten nach oben. In einem beschreibbaren Bereich sind die Dateien danach auch auf dem Server im Papierkorb (nach ca. 5 Sekunden), erst das Löschen des Bereichsordners wird verweigert. Notiere, was passiert, und stelle die Dateien über den Papierkorb im Web wieder her.
 - [ ] **3.6 Bereichsordner umbenennen oder verschieben.**
   - Erwartet: Wird verweigert.
+- [ ] **3.7 Zwei Dateien, die unter Windows gleich heißen.** Im Web `aux.txt` und `aux_.txt` in denselben Ordner legen (Windows kennt `aux` nicht als Namen, beide werden zu `aux_.txt`), danach die Datei ohne Zusatz im Web löschen.
+  - Erwartet: Im Explorer trägt eine der beiden zuerst einen Zusatz in Klammern. Nach dem Löschen der anderen verschwindet der Zusatz von selbst.
+- [ ] **3.8 Offline gelöscht, im Web geändert.** Netz trennen, eine Datei im Explorer löschen, sie im Web ersetzen, Netz wieder verbinden.
+  - Erwartet: Die Datei wird im Web nicht gelöscht und erscheint im Explorer wieder in der neuen Fassung. Das Fenster zeigt dazu ein Problem („Die Datei wurde auf dem Server geändert …").
 
 ## Word, Excel und Temp-Dateien
 
@@ -70,6 +74,8 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Genau eine Datei je Name, keine hexadezimal benannten Zwischendateien (z. B. `A1B2C3D4`) im Web. Die Datei behält ihre Identität (Verlauf bleibt).
 - [ ] **4.3 Texteditor mit Speichermuster.** Datei in Notepad++ oder VS Code speichern (schreibt über Temp-Datei und Umbenennen).
   - Erwartet: Eine Version je Speichern, keine Zwischendatei auf dem Server.
+- [ ] **4.4 Datei mit acht Hex-Zeichen (Regel).** Im Bereich eine Datei `20261130` (ohne Endung) anlegen und liegen lassen.
+  - Erwartet: Sie wird erst hochgeladen, wenn sie eine Minute lang unverändert ist (Excel nutzt solche Namen beim Speichern).
 
 ## Konfliktkopie
 

@@ -37,6 +37,11 @@ public static class LocalProblemCodes
     /// <summary>The server refused a delete; the item was restored.</summary>
     public const string DeleteFailed = "delete_failed";
     /// <summary>
+    /// A locally deleted file was changed on the server meanwhile (a version never seen here): it was not deleted there
+    /// and is restored with the new version.
+    /// </summary>
+    public const string DeleteChangedOnServer = "delete_changed_on_server";
+    /// <summary>
     /// The file was uploaded at its old place before it was moved where it cannot sync (e.g. a read-only space): the
     /// server copy stays at the old place, the moved file stays local.
     /// </summary>

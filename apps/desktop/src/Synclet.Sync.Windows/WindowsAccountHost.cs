@@ -608,7 +608,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private static bool Excluded(FileEntry e)
     {
         var name = RelPath.Name(e.Path);
-        return IgnoreRules.IsIgnored(name) || IgnoreRules.IsTemporary(name, e.IsFolder);
+        // 8 hex digits: uploaded once it stays unchanged, so until then it is a file only this device has.
+        return IgnoreRules.IsIgnored(name) || (IgnoreRules.IsTemporary(name, e.IsFolder) && !IgnoreRules.IsHexScratchName(name));
     }
 
     /// <summary>A file, or every file below a folder.</summary>

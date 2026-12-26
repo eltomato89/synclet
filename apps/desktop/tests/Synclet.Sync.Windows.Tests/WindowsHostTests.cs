@@ -541,6 +541,21 @@ public sealed class WindowsHostTests : IAsyncLifetime
 
 
     [Fact]
+    public async Task Unsynced_files_include_new_files_with_8_hex_digits()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await File.WriteAllTextAsync(Local(Personal, "20261130"), "a note", Ct); // uploaded only once it stays unchanged
+        await File.WriteAllTextAsync(Local(Personal, "A1B2C3D4.tmp"), "scratch", Ct);
+
+        var unsynced = _host!.UnsyncedLocalPaths();
+
+        Assert.Contains($"{Personal}/20261130", unsynced);
+        Assert.DoesNotContain($"{Personal}/A1B2C3D4.tmp", unsynced);
+    }
+
+    [Fact]
     public async Task Sign_out_rescues_files_at_the_account_level()
     {
         RequireWindows();
