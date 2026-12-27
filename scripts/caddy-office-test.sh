@@ -34,7 +34,7 @@ start() { # env assignments for the main Caddy
   local envs=()
   for e in "$@"; do envs+=(-e "$e"); done
   docker run -d --name "$MAIN" --network "$NET" -p 127.0.0.1::80 "${envs[@]}" \
-    -v "$ROOT/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+    -v "${MAIN_CONFIG:-$ROOT/deploy/Caddyfile}:/etc/caddy/Caddyfile:ro" \
     -v "$ROOT/deploy/Caddyfile.office:/etc/caddy/office/on/office.caddy:ro" "$IMAGE" >/dev/null
   PORT=$(docker port "$MAIN" 80/tcp | head -1 | sed 's/.*://')
   for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && return 0; sleep 0.2; done
@@ -103,5 +103,20 @@ start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDR
 check 200 "up /welcome/" /welcome/ -H 'Host: office.localhost'
 start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost SYNCLET_TRUSTED_PROXIES=0.0.0.0/0
 check 200 "up /healthcheck office.localhost https" /healthcheck -H 'Host: office.localhost' -H 'X-Forwarded-Proto: https'
+
+echo "# the outer proxy example of docs/single-sign-on.md: client-sent identity headers never get through"
+docker rm -f "$API" >/dev/null
+{ # stand-ins: an SSO gate that answers with the user only (no groups), and the inner Caddy
+  printf ':9091 {\n\theader Remote-User fred\n\trespond 200\n}\n'
+  printf ':80 {\n\trespond "inner user=[{header.Remote-User}] groups=[{header.Remote-Groups}] email=[{header.Remote-Email}] name=[{header.Remote-Name}]"\n}\n'
+} > "$WORK/api.caddy"
+docker run -d --name "$API" --network "$NET" --network-alias authelia --network-alias synclet-caddy -v "$WORK/api.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
+awk '/^files\.example\.com \{/{on=1} on{print} on&&/^}/{exit}' "$ROOT/docs/single-sign-on.md" | sed 's/^files\.example\.com/:80/' > "$WORK/outer.caddy"
+MAIN_CONFIG="$WORK/outer.caddy" start X=
+SPOOF=(-H 'Remote-User: admin' -H 'Remote-Groups: admins' -H 'Remote-Email: a@b.c' -H 'Remote-Name: Admin')
+check 200 "inner user=[fred] groups=[] email=[] name=[]" /api/auth/forward "${SPOOF[@]}"
+for p in /api/sync/v1/account /api/shares /api/shares/s1 /api/trash /api/trash/t1 /api/auth/logout /api/auth/me /api/health /s/token; do
+  check 200 "inner user=[] groups=[] email=[] name=[]" "$p" "${SPOOF[@]}" # not behind the gate
+done
 
 [ "$FAILS" = 0 ] && echo "all checks passed" || { echo "$FAILS check(s) failed"; exit 1; }
