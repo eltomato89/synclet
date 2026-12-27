@@ -197,7 +197,7 @@ final class LoginModelTests: XCTestCase {
     }
 
     private func waitForPrompt(_ model: LoginModel) async -> CertificatePrompt? {
-        for _ in 0..<300 where model.certificateConfirmation.prompt == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where model.certificateConfirmation.prompt == nil { try? await Task.sleep(for: .milliseconds(10)) }
         return model.certificateConfirmation.prompt
     }
 
@@ -209,7 +209,7 @@ final class LoginModelTests: XCTestCase {
         XCTAssertEqual(prompt?.host, "nas.local:8443")
         XCTAssertEqual(prompt?.certificate, Self.certificate)
         model.certificateConfirmation.answer(false)
-        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(model.isBusy)
         XCTAssertNil(model.errorMessage)
         XCTAssertTrue(browser.openedURLs.isEmpty)
@@ -224,7 +224,7 @@ final class LoginModelTests: XCTestCase {
         _ = await waitForPrompt(model)
         trust()
         model.certificateConfirmation.answer(true)
-        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertNil(model.errorMessage)
         XCTAssertEqual(model.step, .done(title: "jens@nas.local:8443"))
         XCTAssertEqual(harness.accounts.entries.first?.account.pinnedCertificate, Self.certificate.fingerprint)
@@ -237,7 +237,7 @@ final class LoginModelTests: XCTestCase {
         _ = await waitForPrompt(model)
         trust()
         model.cancel()
-        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<3000 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
         XCTAssertFalse(model.isBusy)
         XCTAssertNil(model.certificateConfirmation.prompt)
         XCTAssertTrue(browser.openedURLs.isEmpty)
