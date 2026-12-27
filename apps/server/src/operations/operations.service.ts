@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, type Item } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import type { CreateOperationRequest, ResolveOperationRequest, SyncOperation } from '@synclet/shared';
 import { lstat, statfs } from 'node:fs/promises';
 import { z } from 'zod';
@@ -7,9 +7,8 @@ import { UUID } from '../common/ids';
 import { InsufficientStorageError } from '../common/storage-errors';
 import { SyncError } from '../common/sync-error';
 import type { AuthUser, IndexSpace } from '../common/types';
-import { ItemStore } from '../journal/item-store';
 import { PrismaService } from '../prisma/prisma.service';
-import { ItemResolver, type Resolved } from '../sync/item-resolver';
+import { ItemResolver, type Resolved, type ResolvedItem } from '../sync/item-resolver';
 import { ROOT_ID, spaceRootId, toSyncId } from '../sync/sync-ids';
 import { ACTIVE_STATUSES, serializeOperation, type StoredConflict, subtreeSize, withoutNested } from './operation-types';
 import { OperationsRunner } from './operations.runner';
@@ -22,8 +21,6 @@ export const CreateOperationBody = z.object({
 });
 export const ResolveOperationBody = z.object({ action: z.enum(['replace', 'keepBoth', 'skip']), applyToAll: z.boolean() });
 
-type Source = Resolved & { item: Item };
-
 @Injectable()
 export class OperationsService {
   /** Free bytes on the file system of `dir` (replaced in tests). */
@@ -35,7 +32,6 @@ export class OperationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly resolver: ItemResolver,
-    private readonly store: ItemStore,
     private readonly runner: OperationsRunner,
   ) {}
 
@@ -44,11 +40,10 @@ export class OperationsService {
     if (new Set(body.itemIds).size !== body.itemIds.length) throw new SyncError('invalid_request', 'duplicate item ids');
     if ((body.kind === 'delete') !== (body.targetId === undefined)) throw new SyncError('invalid_request', 'targetId is required for copy and move, and not allowed for delete');
     const need = body.kind === 'copy' ? 'read' : 'write';
-    const sources: Source[] = [];
-    for (const id of body.itemIds) {
-      const r = await this.resolver.resolve(user, id, need);
-      if (!r.item) throw new SyncError('invalid_request', 'a space root cannot be copied, moved or deleted');
-      sources.push(r as Source);
+    const sources: ResolvedItem[] = [];
+    for (const r of await this.resolver.resolveItems(user, body.itemIds, need)) {
+      if (r instanceof SyncError) throw r;
+      sources.push(r);
     }
     // A source inside another source folder would be handled twice (copied twice, moved out of the copy).
     if (withoutNested(sources).length < sources.length) throw new SyncError('invalid_request', 'an item is inside another selected folder');
@@ -71,7 +66,7 @@ export class OperationsService {
       return devs.get(sp.id)!;
     };
     for (const s of sources) {
-      const { items, bytes } = await subtreeSize(this.prisma, this.store, s.space.id, s.item);
+      const { items, bytes } = await subtreeSize(this.prisma, s.item);
       totalItems += items;
       totalBytes += bytes;
       if (target && body.kind === 'move' && s.space.id !== target.space.id && (await devOf(s.space)) !== (await devOf(target.space))) crossBytes += bytes;

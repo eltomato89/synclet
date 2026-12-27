@@ -1,8 +1,8 @@
 import type { Item, Operation } from '@prisma/client';
 import type { ConflictAction, OperationConflict, OperationKind, OperationResult, OperationStatus, SyncOperation } from '@synclet/shared';
 import type { IndexSpace } from '../common/types';
-import type { ItemStore } from '../journal/item-store';
 import type { Tx } from '../journal/journal.service';
+import { pathBelow } from '../journal/subtree-sql';
 
 export const ACTIVE_STATUSES: OperationStatus[] = ['queued', 'running', 'waiting'];
 
@@ -38,8 +38,10 @@ export function withoutNested<T extends { space: IndexSpace; item: Item }>(items
 }
 
 /** Number of rows (the item + descendants) and bytes of files in an item's subtree. */
-export async function subtreeSize(db: Tx, store: ItemStore, spaceId: string, item: Item): Promise<{ items: number; bytes: bigint }> {
+export async function subtreeSize(db: Tx, item: Item): Promise<{ items: number; bytes: bigint }> {
   if (item.type === 'file') return { items: 1, bytes: item.size };
-  const rows = await store.liveDescendants(db, spaceId, item.path);
-  return { items: 1 + rows.length, bytes: rows.reduce((s, r) => s + (r.type === 'file' ? BigInt(r.size) : 0n), 0n) };
+  const [row] = await db.$queryRaw<{ items: number; bytes: bigint }[]>`
+    SELECT count(*)::int AS items, coalesce(sum(size) FILTER (WHERE type = 'file'), 0)::bigint AS bytes FROM "Item"
+    WHERE "spaceId" = ${item.spaceId}::uuid AND "deletedAt" IS NULL AND ${pathBelow(item.path)}`;
+  return { items: 1 + row.items, bytes: row.bytes };
 }

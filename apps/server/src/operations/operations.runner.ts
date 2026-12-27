@@ -230,7 +230,7 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
       return { step: { kind: 'result', result: { sourceId, name: '', outcome: 'failed', error: e instanceof SyncError ? e.code : 'read_error' } }, items: 1, bytes: 0n };
     }
     const name = src.item.name;
-    const { items, bytes } = await subtreeSize(this.prisma, this.store, src.space.id, src.item);
+    const { items, bytes } = await subtreeSize(this.prisma, src.item);
     const result = (outcome: OperationResult['outcome'], extra: Partial<OperationResult> = {}): ItemRun =>
       ({ step: { kind: 'result', result: { sourceId, name, outcome, ...extra } }, items, bytes });
     const abort = (error: string): ItemRun => ({ step: { kind: 'abort', error }, items, bytes });
@@ -340,7 +340,7 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   private async conflictOf(source: Item, existing: Item, sourceId: string, sourceBytes: bigint, canReplace: boolean): Promise<OperationConflict> {
-    const ex = await subtreeSize(this.prisma, this.store, existing.spaceId, existing);
+    const ex = await subtreeSize(this.prisma, existing);
     return {
       sourceId, name: source.name, canReplace,
       source: { type: source.type, size: Number(sourceBytes), modifiedAt: source.mtime.toISOString() },
