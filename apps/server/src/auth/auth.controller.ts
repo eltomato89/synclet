@@ -2,6 +2,7 @@ import { Body, Controller, Get, HttpCode, Post, Req, Res, UseGuards } from '@nes
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { ipKey } from '../common/ip-key';
+import { secureCookie } from '../common/secure-cookie';
 import { SyncError } from '../common/sync-error';
 import type { AuthUser } from '../common/types';
 import { ZodPipe } from '../common/zod.pipe';
@@ -25,7 +26,7 @@ export function setRefreshCookie(reply: FastifyReply, token: string, secure: boo
 export async function replaceRefreshCookie(auth: AuthService, req: FastifyRequest, reply: FastifyReply, token: string, previousHashes: string[] = []) {
   await auth.logout(req.cookies[REFRESH_COOKIE]);
   for (const h of previousHashes) await auth.revokeByHash(h);
-  setRefreshCookie(reply, token, auth.config.secureCookies);
+  setRefreshCookie(reply, token, secureCookie(auth.config, req));
 }
 
 // Same bounds as the app login: the login becomes a limiter key and a query parameter, the password argon2 input.
@@ -60,7 +61,7 @@ export class AuthController {
   @HttpCode(200)
   async refresh(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     const { access, refreshToken } = await this.auth.refresh(req.cookies[REFRESH_COOKIE], req.headers['user-agent']);
-    setRefreshCookie(reply, refreshToken, this.auth.config.secureCookies);
+    setRefreshCookie(reply, refreshToken, secureCookie(this.auth.config, req));
     return access;
   }
 
