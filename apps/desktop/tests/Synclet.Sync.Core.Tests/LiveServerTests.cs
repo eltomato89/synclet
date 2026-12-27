@@ -1,15 +1,21 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Synclet.Sync.Core.Accounts;
 using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.State;
+using Synclet.Sync.Core.Tests.Fakes;
 
 namespace Synclet.Sync.Core.Tests;
 
 /// <summary>
-/// Runs the API client against a real Synclet server. Skipped unless <c>SYNCLET_LIVE_URL</c> (server origin,
+/// Runs the API client and the account runtime against a real Synclet server. Skipped unless <c>SYNCLET_LIVE_URL</c> (server origin,
 /// no <c>/api</c>) and <c>SYNCLET_LIVE_TOKEN</c> (a device token <c>syd_…</c>) are set; see apps/desktop/README.md.
 /// Every test works in its own folder <c>synclet-core-live-&lt;guid&gt;</c> of the personal space and removes it
 /// (and its trash entries) at the end, also on failure.
@@ -228,6 +234,79 @@ public sealed class LiveServerTests : IAsyncLifetime
         {
             await cts.CancelAsync();
             try { await reader; } catch (OperationCanceledException) { }
+        }
+    }
+
+    [Fact]
+    public async Task Live_runtime_syncs_both_ways_and_keeps_both_versions_of_a_conflict()
+    {
+        var folder = await CreateTestFolderAsync();
+        var dir = Directory.CreateTempSubdirectory("synclet-live-").FullName;
+        try
+        {
+            using var db = SyncStateDb.Open(Path.Combine(dir, "sync.db"));
+            var info = await _api.GetAccountAsync(Ct);
+            var account = new Account(info.OrganizationId, AccountStore.Key16(info.OrganizationId), _origin, info.UserId, info.Slug,
+                info.DisplayName, "Live PC", DateTimeOffset.UtcNow);
+            var host = new RecordingHost();
+            await using var runtime = SyncAccountRuntime.Create(account, Token!, db, host, new CultureInfo("de-DE"), "Windows", _http);
+            await runtime.StartAsync(Ct);
+            await runtime.ListChildrenAsync(SyncIds.PersonalRoot, Ct);
+            await runtime.ListChildrenAsync(folder.Id, Ct);
+
+            // Up: a new local file.
+            var path = Path.Combine(dir, "lokal.txt");
+            await File.WriteAllTextAsync(path, "eins", Ct);
+            var first = await UploadAsync(runtime, new UploadRequest("k1", null, folder.Id, "lokal.txt", path, null));
+            Assert.Equal("eins", Encoding.UTF8.GetString(await DownloadAllAsync(first.Item.Id)));
+
+            // Down: another client's rename arrives without asking.
+            var renamed = await _api.PatchItemAsync(first.Item.Id, "umbenannt.txt", null, first.Item.Etag, Ct);
+            await Eventually(() => runtime.GetItem(first.Item.Id)?.Name == "umbenannt.txt");
+            await Eventually(() => host.Changes.Any(c => c.New?.Name == "umbenannt.txt" && !c.Local));
+
+            // Both: the other client saves first.
+            var remote = Encoding.UTF8.GetBytes("vom Server");
+            await _api.ReplaceContentAsync(renamed.Id, renamed.ContentEtag!, new MemoryStream(remote), remote.Length, null, null, Ct);
+            await File.WriteAllTextAsync(path, "hier", Ct);
+            var second = await UploadAsync(runtime, new UploadRequest("k1", renamed.Id, folder.Id, renamed.Name, path, renamed.ContentEtag));
+            Assert.Equal(renamed.Id, second.ServerVersionOf);
+            Assert.Equal(remote, await DownloadAllAsync(renamed.Id));
+            Assert.StartsWith("umbenannt (Konflikt Live PC", second.ConflictCopy!.Name);
+            Assert.Equal("hier", Encoding.UTF8.GetString(await DownloadAllAsync(second.ConflictCopy.Id)));
+
+            await _api.DeleteItemAsync(renamed.Id, null, Ct);
+            await Eventually(() => runtime.GetItem(renamed.Id) is null);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    private static async Task<UploadResult> UploadAsync(SyncAccountRuntime runtime, UploadRequest request)
+    {
+        var done = new TaskCompletionSource<UploadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Completed(UploadResult result) => done.TrySetResult(result);
+        runtime.UploadCompleted += Completed;
+        try
+        {
+            runtime.EnqueueUpload(request);
+            return await done.Task.WaitAsync(TimeSpan.FromSeconds(30), Ct);
+        }
+        finally
+        {
+            runtime.UploadCompleted -= Completed;
+        }
+    }
+
+    private static async Task Eventually(Func<bool> condition)
+    {
+        var until = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!condition())
+        {
+            if (DateTime.UtcNow > until) throw new TimeoutException("condition not met in time");
+            await Task.Delay(50, Ct);
         }
     }
 

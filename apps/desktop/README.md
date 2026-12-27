@@ -120,7 +120,8 @@ Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotn
 ## Live server tests
 
 `LiveServerTests` in `tests/Synclet.Sync.Core.Tests` run the API client against a real Synclet server (account and
-spaces, create/upload/replace/conflict/rename/delete with awkward names, the event stream, a 40 MiB tus upload).
+spaces, create/upload/replace/conflict/rename/delete with awkward names, the event stream, a 40 MiB tus upload) and the
+account runtime (changes both ways, an edit conflict).
 They are skipped unless both variables are set:
 
 | Variable | Meaning |
@@ -131,7 +132,11 @@ They are skipped unless both variables are set:
 Every test works in its own folder `synclet-core-live-<guid>` of the personal space and deletes it, including its
 trash entry, at the end, also when the test fails. Use a throwaway server, not one with data you care about.
 
-A local server from a checkout (Docker; ports and project name are examples):
+`scripts/desktop-live-tests.sh` (repository root) does all of this: it builds a throwaway stack from the checkout, creates
+the account and the token, runs the tests and removes everything. CI runs it for changes of the core and every night
+(`.github/workflows/desktop-live.yml`).
+
+By hand, a local server from a checkout (Docker; ports and project name are examples):
 
 ```bash
 mkdir -p /tmp/synclet-live/{data,meta,teams}
