@@ -40,8 +40,10 @@ class FakeAesGeneratorSpi : KeyGeneratorSpi() {
     override fun engineInit(random: SecureRandom?) = throw UnsupportedOperationException()
     override fun engineInit(keysize: Int, random: SecureRandom?) = throw UnsupportedOperationException()
     override fun engineInit(params: AlgorithmParameterSpec?, random: SecureRandom?) { alias = (params as KeyGenParameterSpec).keystoreAlias }
-    override fun engineGenerateKey(): SecretKey =
-        KeyGenerator.getInstance("AES", "SunJCE").apply { init(256) }.generateKey().also { FakeAndroidKeyStore.keys[alias] = it }
+    override fun engineGenerateKey(): SecretKey {
+        Thread.sleep(50)                                // real hardware takes its time as well
+        return KeyGenerator.getInstance("AES", "SunJCE").apply { init(256) }.generateKey().also { FakeAndroidKeyStore.keys[alias] = it }
+    }
 }
 
 class FakeKeyStoreSpi : KeyStoreSpi() {

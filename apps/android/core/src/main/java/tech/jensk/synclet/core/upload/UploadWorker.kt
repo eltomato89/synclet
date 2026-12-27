@@ -87,15 +87,13 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
 
     /**
      * Runs one upload. Progress (throttled) goes to WorkManager, the foreground notification and the entry's `sent`,
-     * so the Uploads view shows live progress for single requests too. The queue writes run in order on one
+     * so the Uploads view shows live progress for single requests too. The updates run in order on one
      * collector and are finished before the outcome is recorded.
      */
     private suspend fun transfer(queue: UploadQueue, uploader: Uploader, entry: UploadEntry): UploadOutcome = coroutineScope {
         val progress = Channel<Long>(Channel.CONFLATED)
         val writer = launch {
-            for (sent in progress) {
-                queue.update(entry.id) { if (it.status == UploadStatus.UPLOADING && sent > it.sent) it.copy(sent = sent) else it }
-            }
+            for (sent in progress) queue.showProgress(entry.id, sent)
         }
         var lastUpdate = Long.MIN_VALUE / 2
         try {

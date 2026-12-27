@@ -138,6 +138,29 @@ class AccountRepositoryTest {
         assertEquals(0, revokesPending); assertFalse(repo.hasPendingRevokes())
     }
 
+    /** The server is slow to answer: here the account is gone at once, and a new sign-in is not undone by the old sign-out. */
+    @Test fun aSignInDuringTheSignOutIsKept() = runBlocking {
+        server.json("""{"device":$deviceJson,"token":"syd_a","account":$accountJson}""", 201)
+        server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))
+        val repo = repo(); repo.load(); repo.completeBrowserLogin(server.url("/"), tokens)
+        repeat(3) { server.takeRequest() }
+
+        server.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(1, TimeUnit.SECONDS))
+        val signOut = launch(Dispatchers.IO) { repo.signOut("srv:u1") }
+        assertEquals("Bearer syd_a", server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("Authorization"))
+        assertNull(store.get("srv:u1"))
+        assertEquals(listOf("srv:u1"), signedOut)
+
+        server.json("""{"device":$deviceJson,"token":"syd_b","account":$accountJson}""", 201)
+        server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))
+        repo.completeBrowserLogin(server.url("/"), tokens)
+        signOut.join()
+        assertEquals("syd_b", vault.load("srv:u1"))
+        assertEquals("syd_b", repo.session("srv:u1")!!.api.currentToken())
+        assertNotNull(store.get("srv:u1"))
+        assertFalse(repo.hasPendingRevokes())
+    }
+
     @Test fun aSignOutTheServerMissedIsRevokedLater() = runBlocking {
         server.json("""{"device":$deviceJson,"token":"syd_a","account":$accountJson}""", 201)
         server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))

@@ -204,6 +204,14 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         new
     }
 
+    /**
+     * Live progress of a running upload, for the Uploads view only. Not written to the disk: that would sync the file
+     * every moment, and after a restart an upload goes on from what the server has ([UploadEntry.tusOffset]).
+     */
+    suspend fun showProgress(id: String, sent: Long) = mutex.withLock {
+        state.value = state.value.map { if (it.id == id && it.status == UploadStatus.UPLOADING && sent > it.sent) it.copy(sent = sent) else it }
+    }
+
     suspend fun markDone(id: String, item: SyncItem, conflictCopyName: String?) = mutex.withLock {
         ensureLoaded()
         val index = state.value.indexOfFirst { it.id == id }

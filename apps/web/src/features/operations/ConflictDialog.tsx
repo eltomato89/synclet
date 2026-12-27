@@ -1,5 +1,5 @@
 import type { ConflictAction, OperationEntryInfo, SyncOperation } from '@synclet/shared';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FormError } from '@/components/auth/FormError';
 import { Button } from '@/components/ui/button';
@@ -35,6 +35,7 @@ export function ConflictDialog({ op, open, onOpenChange, onResolve, onCancelOper
   onResolve(action: ConflictAction, applyToAll: boolean): Promise<void>; onCancelOperation(): Promise<void>;
 }) {
   const { t } = useTranslation();
+  const allId = useId();
   const [all, setAll] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,8 +66,8 @@ export function ConflictDialog({ op, open, onOpenChange, onResolve, onCancelOper
           <Side label={t('operations.conflict.existing')} name={c.name} info={c.existing} />
         </div>
         <div className="flex items-center gap-2">
-          <Checkbox id="conflict-all" checked={all} onCheckedChange={(v) => setAll(v === true)} />
-          <Label htmlFor="conflict-all" className="text-sm font-normal">{t('operations.conflict.applyToAll')}</Label>
+          <Checkbox id={allId} checked={all} onCheckedChange={(v) => setAll(v === true)} />
+          <Label htmlFor={allId} className="text-sm font-normal">{t('operations.conflict.applyToAll')}</Label>
         </div>
         {c.canReplace && <p className="-mt-2 text-xs text-muted-foreground">{t('operations.conflict.replaceHint')}</p>}
         <FormError>{error}</FormError>

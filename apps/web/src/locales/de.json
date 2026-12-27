@@ -220,7 +220,8 @@
       "upload_expired": "Der unterbrochene Upload ist abgelaufen. Lade die Datei noch einmal hoch.",
       "space_unavailable": "Der Bereich ist gerade nicht verfügbar.",
       "invalid_target": "Ein Ordner kann nicht in sich selbst kopiert oder verschoben werden.",
-      "insufficient_storage": "Am Ziel ist nicht genug Speicherplatz frei."
+      "insufficient_storage": "Am Ziel ist nicht genug Speicherplatz frei.",
+      "rate_limited": "Der Server ist gerade ausgelastet. Versuch es gleich noch einmal."
     },
     "uploads": {
       "region": "Uploads",
