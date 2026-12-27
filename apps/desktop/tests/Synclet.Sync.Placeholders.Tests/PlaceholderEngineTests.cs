@@ -200,6 +200,38 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Empty(_engine.UnsyncedLocalPaths());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the folder was never opened
+    public void Remote_delete_leaves_a_link_and_what_is_behind_it(bool opened)
+    {
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Start();
+        if (opened) Open("d1");
+        _fs.UserLink($"{Top}/Docs/link", "desktop.ini", "secret.txt");
+
+        _engine.OnRemoteChanged([new ItemChange(folder, null)]);
+
+        Assert.NotNull(_fs.Find($"{Top}/Docs/link/desktop.ini")); // an ignored name, deleted inside the sync root
+        Assert.NotNull(_fs.Find($"{Top}/Docs/link/secret.txt"));
+        Assert.Null(_fs.Find($"{Top}/Docs/a.txt"));
+        Assert.Null(_state.GetByItem("d1"));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Remote_item_with_the_name_of_a_link_gets_another_name()
+    {
+        Start();
+        _fs.UserLink($"{Top}/Docs", "secret.txt");
+        var folder = Add(Folder("d1", Root, "Docs"));
+
+        _engine.OnRemoteChanged([new ItemChange(null, folder)]);
+
+        Assert.Equal($"{Top}/Docs (d1)", _state.GetByItem("d1")!.Path);
+    }
+
     [Fact]
     public void Remote_delete_of_dirty_file_keeps_and_reuploads()
     {

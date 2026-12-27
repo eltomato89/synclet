@@ -35,8 +35,26 @@ public sealed class WindowsFileSystem : ILocalFileSystem
         return RelPath.Normalize(full[prefix.Length..]);
     }
 
+    public bool IsLink(string path)
+    {
+        for (var p = RelPath.Normalize(path); p.Length > 0; p = RelPath.Parent(p))
+            if (IsLink(new DirectoryInfo(ToFullPath(p)))) return true;
+        return false;
+    }
+
+    public bool HasLinks(string folderPath)
+    {
+        var dir = new DirectoryInfo(ToFullPath(folderPath));
+        return dir.Exists && dir.EnumerateFileSystemInfos().Any(IsLink);
+    }
+
+    /// <summary>Junction or symbolic link; a Cloud Files placeholder is a reparse point, too, but has no target.</summary>
+    private static bool IsLink(FileSystemInfo e) =>
+        e.Exists && (e.Attributes & FileAttributes.ReparsePoint) != 0 && e.LinkTarget is not null;
+
     public FileEntry? GetEntry(string path)
     {
+        if (IsLink(path)) return null;
         var full = ToFullPath(path);
         var file = new FileInfo(full);
         if (file.Exists) return new FileEntry(RelPath.Normalize(path), false, file.Length, file.LastWriteTimeUtc.Ticks);
@@ -47,12 +65,13 @@ public sealed class WindowsFileSystem : ILocalFileSystem
     {
         folderPath = RelPath.Normalize(folderPath);
         var dir = new DirectoryInfo(ToFullPath(folderPath));
-        if (!dir.Exists) return [];
+        if (!dir.Exists || IsLink(folderPath)) return [];
         var list = new List<FileEntry>();
         try
         {
             foreach (var e in dir.EnumerateFileSystemInfos())
             {
+                if (IsLink(e)) continue;
                 var rel = RelPath.Combine(folderPath, e.Name);
                 list.Add(e is FileInfo f
                     ? new FileEntry(rel, false, f.Length, f.LastWriteTimeUtc.Ticks)

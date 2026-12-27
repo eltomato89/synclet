@@ -20,6 +20,7 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         public string? PlaceholderId;
         public bool InSync;
         public bool ReadOnly;
+        public bool IsLink;
 
         /// <summary>Content present locally (folders and regular files always).</summary>
         public bool Hydrated => IsFolder || PlaceholderId is null || Content is not null;
@@ -59,6 +60,14 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         _nodes[path] = new Node { Path = path, IsFolder = true };
     }
 
+    /// <summary>A junction to a folder outside the sync root that holds <paramref name="names"/>.</summary>
+    public void UserLink(string path, params string[] names)
+    {
+        UserCreateFolder(path);
+        foreach (var name in names) UserWrite(RelPath.Combine(path, name), "outside");
+        Find(path)!.IsLink = true;
+    }
+
     /// <summary>Renames on disk only (e.g. a case change not yet seen by the engine); times stay.</summary>
     public void UserRename(string from, string to) => Move(from, to);
 
@@ -94,18 +103,28 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     public FileEntry? GetEntry(string path)
     {
         var n = Find(path);
-        return n is null || n.Path.Length == 0 ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
+        return n is null || n.Path.Length == 0 || IsLink(n.Path) ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
     }
 
     public IReadOnlyList<FileEntry> GetChildren(string folderPath)
     {
         folderPath = RelPath.Normalize(folderPath);
         return _nodes.Values
-            .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath))
+            .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath) && !IsLink(n.Path))
             .OrderBy(n => n.Path, StringComparer.Ordinal)
             .Select(n => GetEntry(n.Path)!)
             .ToList();
     }
+
+    public bool IsLink(string path)
+    {
+        for (var p = RelPath.Normalize(path); p.Length > 0; p = RelPath.Parent(p))
+            if (Find(p) is { IsLink: true }) return true;
+        return false;
+    }
+
+    public bool HasLinks(string folderPath) =>
+        _nodes.Values.Any(n => n.IsLink && Comparer.Equals(RelPath.Parent(n.Path), RelPath.Normalize(folderPath)));
 
     // ----- primitives for the fake provider -----
 
@@ -140,7 +159,7 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     internal void Remove(string path)
     {
         var n = Find(path) ?? throw new FileNotFoundException(path);
-        if (n.IsFolder && GetChildren(n.Path).Count > 0) throw new IOException($"Not empty: {path}");
+        if (n.IsFolder && _nodes.Values.Any(c => c.Path.Length > 0 && Comparer.Equals(RelPath.Parent(c.Path), n.Path))) throw new IOException($"Not empty: {path}");
         _nodes.Remove(n.Path);
     }
 }
