@@ -749,6 +749,10 @@ paths:
       security:
         - bearer: []
         - downloadToken: []
+      parameters:
+        - { name: Range, in: header, required: false, schema: { type: string }, description: Same rules as for file content. }
+        - { name: If-None-Match, in: header, required: false, schema: { type: string } }
+        - { name: If-Range, in: header, required: false, schema: { type: string } }
       responses:
         '200':
           description: Version content.
@@ -1082,6 +1086,13 @@ paths:
             application/zip:
               schema: { type: string, format: binary }
         '404': { $ref: '#/components/responses/NotFound' }
+        '503':
+          description: '`rate_limited`: too many ZIP downloads at once; the ticket stays valid. `Retry-After` gives the seconds to wait.'
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /trash:
     get:
       tags: [trash]
@@ -1300,7 +1311,7 @@ components:
 
   responses:
     InvalidRequest:
-      description: '`invalid_request`, `invalid_name` or `invalid_move`.'
+      description: '`invalid_request`, `invalid_name`, `invalid_move` or `invalid_target`.'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
