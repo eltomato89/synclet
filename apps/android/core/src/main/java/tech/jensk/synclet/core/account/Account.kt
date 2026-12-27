@@ -17,7 +17,6 @@ data class Account(
     val spaces: List<SyncSpace> = emptyList(),
     val quotaBytes: Long = 0,
     val usedBytes: Long = 0,
-    val maxUploadBytes: Long = 0,
     val needsSignIn: Boolean = false,
     val addedAt: Long = 0,
 ) {
@@ -36,7 +35,6 @@ data class Account(
             spaces = account.spaces,
             quotaBytes = account.quotaBytes,
             usedBytes = account.usedBytes,
-            maxUploadBytes = account.maxUploadBytes,
             addedAt = now,
         )
     }

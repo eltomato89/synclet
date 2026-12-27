@@ -13,11 +13,13 @@ import java.io.File
 import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -140,6 +142,18 @@ class UploadWorkerTest {
         assertEquals(ListenableWorker.Result.success(), worker().doWork())
         assertEquals(UploadFailure.INSUFFICIENT_STORAGE, queue.entry(a.id)!!.failure)
         assertEquals(UploadStatus.DONE, queue.entry(b.id)!!.status)
+    }
+
+    @Test fun aSecondWorkerNeverUploadsTheSameEntryAtTheSameTime() = runBlocking {
+        enqueue("a.txt")
+        server.enqueue(MockResponse().setResponseCode(201).setHeader("Content-Type", "application/json")
+            .setBody(itemJson(F1, "a.txt")).setHeadersDelay(500, TimeUnit.MILLISECONDS))
+        server.json(itemJson(F2, "a (2).txt"), 201)              // what a duplicate upload would get
+        val first = async(Dispatchers.Default) { worker().doWork() }
+        server.takeRequest(5, TimeUnit.SECONDS)!!
+        assertEquals(ListenableWorker.Result.success(), worker().doWork())     // restarted while the first still runs
+        assertEquals(ListenableWorker.Result.success(), first.await())
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun missingUploaderAfterReadyKeepsTheQueue() = runBlocking {

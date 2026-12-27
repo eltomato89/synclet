@@ -60,14 +60,8 @@ data class SyncAccount(
     val userId: String, val email: String? = null, val displayName: String,
     val organizationId: String, val organizationName: String = "Synclet", val slug: String,
     val canWrite: Boolean = true, val spaces: List<SyncSpace> = emptyList(), val quotaBytes: Long = 0,
-    val usedBytes: Long = 0, val maxUploadBytes: Long = 0, val cursor: String = "0",
+    val usedBytes: Long = 0, val cursor: String = "0",
 )
-
-@Serializable
-data class OfficeCapabilities(val enabled: Boolean = false, val url: String? = null)
-
-@Serializable
-data class ServerCapabilities(val versions: Boolean = false, val office: OfficeCapabilities = OfficeCapabilities())
 
 @Serializable
 data class ChildrenPage(val items: List<SyncItem>, val nextPageToken: String? = null, val cursor: String)

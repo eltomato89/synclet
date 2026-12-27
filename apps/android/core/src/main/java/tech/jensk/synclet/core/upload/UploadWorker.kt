@@ -25,6 +25,10 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         } catch (e: Exception) {
             return Result.retry()
         }
+        return env.uploadQueue.transferring(accountKey) { transferAll(env, accountKey) }
+    }
+
+    private suspend fun transferAll(env: UploadEnvironment, accountKey: String): Result {
         val queue = env.uploadQueue
         queue.load()
         queue.prune()                             // finished entries vanish after 24 h even without new uploads

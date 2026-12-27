@@ -9,7 +9,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerializationException
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -81,12 +80,6 @@ class SyncApi(val origin: HttpUrl, val client: OkHttpClient, val tokens: TokenSo
     private fun get(url: HttpUrl) = Request.Builder().url(url).get()
 
     suspend fun account(): SyncAccount = json(get(syncUrl("account").build()), SyncAccount.serializer())
-
-    suspend fun capabilities(): ServerCapabilities = try {
-        json(get(syncUrl("capabilities").build()), ServerCapabilities.serializer())
-    } catch (e: SyncError.Http) {
-        if (e.status == 404 && e.code == null) ServerCapabilities() else throw e
-    }
 
     suspend fun item(id: String): SyncItem = json(get(syncUrl("items", id).build()), SyncItem.serializer())
 
@@ -230,8 +223,6 @@ class SyncApi(val origin: HttpUrl, val client: OkHttpClient, val tokens: TokenSo
         val body = SyncJson.encodeToString(RegisterDeviceRequest.serializer(), request).toRequestBody(JSON)
         return json(Request.Builder().url(syncUrl("devices").build()).post(body), DeviceRegistration.serializer())
     }
-
-    suspend fun devices(): List<SyncDevice> = json(get(syncUrl("devices").build()), ListSerializer(SyncDevice.serializer()))
 
     suspend fun revokeCurrentDevice() {
         send(Request.Builder().url(syncUrl("devices", "current").build()).delete()).close()

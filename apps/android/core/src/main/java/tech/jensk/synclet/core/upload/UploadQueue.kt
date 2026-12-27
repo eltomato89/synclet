@@ -6,6 +6,7 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -34,6 +35,7 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
     @Serializable private data class QueueFile(val v: Int = VERSION, val entries: List<UploadEntry> = emptyList())
 
     private val mutex = Mutex()
+    private val transfers = ConcurrentHashMap<String, Mutex>()
     private val file = File(dir, "queue.json")
     private var loaded = false
     private val state = MutableStateFlow<List<UploadEntry>>(emptyList())
@@ -173,6 +175,10 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         write(state.value.map { if (it.id == next.id) claimed else it })
         claimed
     }
+
+    /** One worker per account at a time: a replaced worker may still be unwinding while its successor starts. */
+    suspend fun <T> transferring(accountKey: String, block: suspend () -> T): T =
+        transfers.getOrPut(accountKey) { Mutex() }.withLock { block() }
 
     /** Milliseconds until the next backed-off entry of the account may be tried again, null when none is waiting for that. */
     suspend fun nextAttemptIn(accountKey: String): Long? = mutex.withLock {
