@@ -536,6 +536,27 @@ describe('Office (Euro-Office) integration', () => {
       expect((await anon('GET', contentPath)).statusCode).toBe(404);
     });
 
+    it('of two editors, one with write access is enough to save, in whose name; without any the save is dropped', async () => {
+      const setRole = (id: string, role: 'read' | 'write') => ctx.prisma.spaceMember.updateMany({ where: { spaceId: team.id, userId: id }, data: { role } });
+      const capture = jest.spyOn(ctx.app.get(VersionsService), 'capture');
+      /** jens opens a document, carol joins and edits last; then the roles change and the document is saved. */
+      const save = async (name: string, role: 'read' | 'write', carolRole: 'read' | 'write') => {
+        await setRole(userId, 'write');
+        const item = await upload(name, 'original', `r_${team.id}`);
+        const { key, callbackPath } = await open(item.id);
+        await setRole(userId, role);
+        await setRole(carolId, carolRole);
+        ds.state.body = Buffer.from('edited together');
+        expect((await callback(callbackPath, { ...saveData(key, 2), users: [carolId] })).json()).toEqual({ error: 0 });
+        const by = capture.mock.calls.map((c) => c[5]);
+        capture.mockClear();
+        return { text: await readFile(path.join(team.rootPath, name), 'utf8'), by };
+      };
+      expect(await save('a.docx', 'read', 'write')).toEqual({ text: 'edited together', by: [carolId] });
+      expect(await save('b.docx', 'write', 'read')).toEqual({ text: 'edited together', by: [userId] });
+      expect(await save('c.docx', 'read', 'read')).toEqual({ text: 'original', by: [] });
+    });
+
     it('a file moved to another space while editing is saved where it now is', async () => {
       const item = await upload('Plan.docx', 'original', `r_${team.id}`);
       const { key, callbackPath } = await open(item.id);
