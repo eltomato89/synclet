@@ -67,6 +67,18 @@ function claimValue(claims: Record<string, unknown>, name: string): unknown {
 
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
+/**
+ * Claims the settings decide on that the id_token does not carry. Without userinfo they are unknown,
+ * not empty: guessing would demote admins, or create a second account instead of linking by email.
+ */
+function missingClaims(claims: Record<string, unknown>, oidc: EffectiveOidc): string[] {
+  const needed = [
+    ...(oidc.allowedGroups.length > 0 || oidc.adminGroups.length > 0 ? [oidc.groupsClaim] : []),
+    ...(oidc.linkByEmail ? ['email', 'email_verified'] : []),
+  ];
+  return needed.filter((name) => claimValue(claims, name) == null);
+}
+
 @Injectable()
 export class OidcService {
   private readonly log = new Logger('Oidc');
@@ -161,6 +173,11 @@ export class OidcService {
           const info = await client.fetchUserInfo(config, tokens.access_token, idClaims.sub);
           claims = { ...info, ...idClaims }; // id_token claims win; userinfo fills the rest (e.g. groups, email)
         } catch (e) {
+          const missing = missingClaims(claims, oidc);
+          if (missing.length > 0) {
+            this.log.warn(`OIDC userinfo failed, login refused (not in the id_token: ${missing.join(', ')}): ${errorMessage(e)}`);
+            throw new OidcFlowError('idp_unavailable');
+          }
           this.log.warn(`OIDC userinfo failed, using id_token claims only: ${errorMessage(e)}`);
         }
       }

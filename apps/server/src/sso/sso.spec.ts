@@ -28,6 +28,7 @@ describe('SSO', () => {
     idp.nextClaims = {};
     idp.tamper = {};
     idp.userinfoOnly = {};
+    idp.userinfoError = null;
   });
   afterEach(async () => { await ctx.close(); });
 
@@ -288,6 +289,33 @@ describe('SSO', () => {
       idp.userinfoOnly = { groups: ['synclet', 'synclet-admins'] };
       expect((await oidcLogin({ sub: 'g-2', preferred_username: 'boss' })).headers.location).toBe('/files/docs');
       expect((await ctx.prisma.user.findUniqueOrThrow({ where: { username: 'boss' } })).role).toBe('admin');
+    });
+
+    it('a failing userinfo endpoint never demotes an admin whose groups only arrive there', async () => {
+      await enableOidc({ adminGroups: ['synclet-admins'] });
+      idp.userinfoOnly = { groups: ['synclet-admins'] };
+      expect((await oidcLogin({ sub: 'g-3', preferred_username: 'chief' })).headers.location).toBe('/files/docs');
+      idp.userinfoError = 502;
+      expect(ssoError(await oidcLogin({ sub: 'g-3', preferred_username: 'chief' }))).toBe('idp_unavailable');
+      expect((await ctx.prisma.user.findUniqueOrThrow({ where: { username: 'chief' } })).role).toBe('admin');
+    });
+
+    it('a failing userinfo endpoint never creates a second account instead of linking by email', async () => {
+      await enableOidc({ linkByEmail: true });
+      const bob = await createUser('bob', { email: 'bob@example.com' });
+      idp.userinfoError = 502;
+      for (const claims of [{}, { email: 'bob@example.com' }]) { // without email_verified the address cannot be linked either
+        expect(ssoError(await oidcLogin({ sub: 'l-1', preferred_username: 'bob', ...claims }))).toBe('idp_unavailable');
+      }
+      expect(await ctx.prisma.user.count()).toBe(2);
+      expect((await oidcLogin({ sub: 'l-1', preferred_username: 'bob', email: 'bob@example.com', email_verified: true })).headers.location).toBe('/files/docs');
+      expect((await ctx.prisma.identity.findFirstOrThrow({ where: { subject: 'l-1' } })).userId).toBe(bob.id);
+    });
+
+    it('a failing userinfo endpoint does not matter when the id_token has every claim the settings need', async () => {
+      await enableOidc({ allowedGroups: ['synclet'], adminGroups: ['synclet-admins'] });
+      idp.userinfoError = 502;
+      expect((await oidcLogin({ sub: 'g-4', preferred_username: 'dora', groups: ['synclet'] })).headers.location).toBe('/files/docs');
     });
 
     it('disabled users cannot log in', async () => {
