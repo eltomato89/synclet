@@ -65,4 +65,33 @@ describe('markdown sanitizer', () => {
     expect(boxes[0].checked).toBe(true);
     expect(boxes[1].checked).toBe(false);
   });
+
+  it('keeps nothing that lets a file draw over the app', () => {
+    const d = dom(renderMarkdown('<div class="fixed inset-0 z-50" id="root" role="dialog" aria-label="x" data-state="open" tabindex="0">a</div>\n\n<div popover="auto">b</div>\n\n<a href="https://example.com" class="absolute" download>c</a>\n\n<button popovertarget="p" commandfor="p" command="show-popover">d</button>'));
+    expect(d.textContent).toMatch(/a\s*b\s*c\s*d/);
+    expect(d.querySelector('button')).toBeNull();
+    const names = [...d.querySelectorAll('*')].flatMap((e) => e.getAttributeNames());
+    expect(new Set(names)).toEqual(new Set(['href', 'target', 'rel']));
+  });
+
+  it('removes attributes that load something', () => {
+    const html = renderMarkdown('<table background="https://evil.example/px"><tr><td background="https://evil.example/px">x</td></tr></table>');
+    expect(dom(html).querySelector('td')?.textContent).toBe('x');
+    expect(html).not.toContain('evil.example');
+  });
+
+  it('drops http(s) links without a host, which the browser resolves inside the app', () => {
+    const d = dom(renderMarkdown('<a href="https:/api/x">a</a> <a href="https:admin/users">b</a> <a href="http:\\\\x">c</a> <a href="https:&#9;/x">d</a> <a href="//x">e</a>'));
+    const links = [...d.querySelectorAll('a')];
+    expect(links).toHaveLength(5);
+    for (const a of links) expect(a.hasAttribute('href')).toBe(false);
+  });
+
+  it('keeps list numbering, table alignment and collapsible sections', () => {
+    const d = dom(renderMarkdown('3. three\n4. four\n\n| a | b |\n|:-:|--:|\n| 1 | 2 |\n\n<details open><summary>More</summary>text</details>'));
+    expect(d.querySelector('ol')?.getAttribute('start')).toBe('3');
+    expect([...d.querySelectorAll('td')].map((c) => c.getAttribute('align'))).toEqual(['center', 'right']);
+    expect(d.querySelector('details')?.hasAttribute('open')).toBe(true);
+    expect(d.querySelector('summary')?.textContent).toBe('More');
+  });
 });
