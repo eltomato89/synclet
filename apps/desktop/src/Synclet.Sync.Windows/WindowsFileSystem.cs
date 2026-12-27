@@ -42,6 +42,12 @@ public sealed class WindowsFileSystem : ILocalFileSystem
         return false;
     }
 
+    public string? GetItemId(string path)
+    {
+        var full = ToFullPath(path);
+        return File.Exists(full) || Directory.Exists(full) ? CloudFilesPlaceholders.ReadIdentity(full) : null;
+    }
+
     public bool HasLinks(string folderPath)
     {
         var dir = new DirectoryInfo(ToFullPath(folderPath));

@@ -190,6 +190,27 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Moved_folder_keeps_what_was_never_opened()
+    {
+        RequireWindows();
+        var target = _server.AddFolder(SyncIds.PersonalRoot, "Archive");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Project");
+        var file = _server.AddFile(_server.AddFolder(folder.Id, "Unopened").Id, "a.txt", "deep");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Project"));
+
+        Reader.Run($"Move-Item -LiteralPath '{Local(Personal, "Project")}' -Destination '{Local(Personal, "Archive")}'");
+        await Eventually(() => _api.Locked(() => _server.Exists(folder.Id) && _server[folder.Id].ParentId == target.Id));
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.Equal(0, _api.Count("delete"));
+        Assert.True(_api.Locked(() => _server.Exists(file.Id)));
+        Reader.List(Local(Personal, "Archive", "Project", "Unopened"));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("deep")), Reader.Hash(Local(Personal, "Archive", "Project", "Unopened", "a.txt")));
+    }
+
+    [Fact]
     public async Task Edit_on_both_sides_keeps_both_versions()
     {
         RequireWindows();

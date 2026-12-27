@@ -123,6 +123,8 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         return false;
     }
 
+    public string? GetItemId(string path) => Find(path)?.PlaceholderId;
+
     public bool HasLinks(string folderPath) =>
         _nodes.Values.Any(n => n.IsLink && Comparer.Equals(RelPath.Parent(n.Path), RelPath.Normalize(folderPath)));
 
