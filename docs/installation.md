@@ -10,7 +10,7 @@ A 64-bit Linux machine or NAS (amd64 or arm64) with Docker and Docker Compose. T
 |---|---|---|---|
 | **Processor** | 2 cores | 4 cores | 4 cores |
 | **Memory** | 2 GB | 4 GB | 8 GB |
-| **Disk space** for Synclet itself | 1.7 GB (0.6 GB download) | 1.7 GB (0.6 GB download) | 5 GB (1.6 GB download) |
+| **Disk space** for Synclet itself | 1.3 GB (0.4 GB download) | 1.3 GB (0.4 GB download) | 4.4 GB (1.5 GB download) |
 
 These are guide values, not hard limits. What they depend on:
 

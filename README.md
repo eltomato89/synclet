@@ -42,7 +42,7 @@ You need a Linux machine or NAS with Docker. Synclet runs from prebuilt images f
 |---|---|---|---|
 | **Processor** | 2 cores | 4 cores | 4 cores |
 | **Memory** | 2 GB | 4 GB | 8 GB |
-| **Disk space** for Synclet itself | 1.7 GB (0.6 GB download) | 1.7 GB (0.6 GB download) | 5 GB (1.6 GB download) |
+| **Disk space** for Synclet itself | 1.3 GB (0.4 GB download) | 1.3 GB (0.4 GB download) | 4.4 GB (1.5 GB download) |
 
 These are guide values; what they depend on is in [Requirements](docs/installation.md#requirements).
 
