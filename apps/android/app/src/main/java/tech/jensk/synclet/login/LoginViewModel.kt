@@ -53,13 +53,22 @@ class LoginViewModel(
         }
     }
 
-    /** The browser came back with synclet://oauth?…; the pending login is consumed whatever happens. */
+    /**
+     * The browser came back with synclet://oauth?…. Any app can send such an intent, so one with a wrong
+     * state leaves the pending login alone; the matching one consumes it, whatever happens next.
+     */
     fun complete(redirect: String) {
         (workScope ?: viewModelScope).launch {
             mutableState.value = State(busy = true)
             try {
-                val p = withContext(Dispatchers.IO) { pending.consume() } ?: throw LoginError.Expired
-                val code = BrowserLogin.codeFromRedirect(redirect, p.state)
+                val p = withContext(Dispatchers.IO) { pending.peek() } ?: throw LoginError.Expired
+                val code = try {
+                    BrowserLogin.codeFromRedirect(redirect, p.state)
+                } catch (e: LoginError.Denied) {             // thrown after the state matched
+                    withContext(Dispatchers.IO) { pending.consume(p.state) }
+                    throw e
+                }
+                withContext(Dispatchers.IO) { pending.consume(p.state) } ?: throw LoginError.Expired
                 val origin = p.origin.toHttpUrl()
                 // Before the one-time code is spent: if the app cannot start, nothing is left half signed in.
                 ready()

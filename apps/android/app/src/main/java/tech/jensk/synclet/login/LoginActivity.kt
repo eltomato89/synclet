@@ -69,6 +69,7 @@ class LoginActivity : ComponentActivity() {
     }
 
     private fun takeExtras(intent: Intent) {
+        if (!takesExtras(intent.component?.className)) return
         if (intent.data != null) return          // the redirect carries no extras; keep what the screen shows
         prefill = intent.getStringExtra(EXTRA_SERVER)
         hint = intent.getStringExtra(EXTRA_LOGIN_HINT)
@@ -86,5 +87,11 @@ class LoginActivity : ComponentActivity() {
     companion object {
         const val EXTRA_SERVER = "server"
         const val EXTRA_LOGIN_HINT = "loginHint"
+
+        /**
+         * Only Synclet itself can start this (not exported) component; other apps and the browser get in
+         * through the exported alias `LoginRedirect` and must not choose the server shown on the screen.
+         */
+        fun takesExtras(component: String?): Boolean = component == LoginActivity::class.java.name
     }
 }
