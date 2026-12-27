@@ -22,8 +22,12 @@ export const PREVIEW_TOKEN_TTL_S = 6 * 3600;
 
 /** `ep`: `User.tokenEpoch` when the token was minted (absent in tokens of older servers = 0). */
 export interface AccessClaims { sub: string; username: string; role: 'admin' | 'user'; typ: 'access'; ep?: number }
-/** `s`: space of the item when the token was minted (absent in tokens of older servers = personal). */
-export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl'; ep?: number }
+export type DownloadPurpose = 'download' | 'preview';
+/**
+ * `s`: space of the item when the token was minted (absent in tokens of older servers = personal).
+ * `p`: what it is for (absent = preview, the weaker one). `v`: only for this stored version of the item.
+ */
+export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl'; ep?: number; p?: DownloadPurpose; v?: string }
 
 let dummyHashPromise: Promise<string> | undefined;
 function dummyHash(): Promise<string> {
@@ -61,10 +65,11 @@ export class AuthService {
   /**
    * Item-bound token accepted as `?dt=` by routes marked `@AllowDownloadToken` (content, thumbnail).
    * `spaceId` binds it to the item's space; access to that space is checked again on every use.
+   * What the purpose and `version` allow is checked by the AuthGuard.
    */
-  async signDownloadToken(userId: string, itemId: string, ttlSeconds: number = DOWNLOAD_TOKEN_TTL_S, spaceId?: string): Promise<string> {
+  async signDownloadToken(userId: string, itemId: string, ttlSeconds: number = DOWNLOAD_TOKEN_TTL_S, spaceId?: string, use: { purpose?: DownloadPurpose; version?: string } = {}): Promise<string> {
     const { tokenEpoch } = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { tokenEpoch: true } });
-    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ep: tokenEpoch, ...(spaceId ? { s: spaceId } : {}) };
+    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ep: tokenEpoch, p: use.purpose ?? 'download', ...(spaceId ? { s: spaceId } : {}), ...(use.version ? { v: use.version } : {}) };
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ttlSeconds });
   }
 

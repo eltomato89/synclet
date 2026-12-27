@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fsp, { chmod, link, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -547,6 +548,18 @@ describe('Versions HTTP API', () => {
     expect(dl.headers['content-disposition']).toContain('filename="Report.final (v1).txt"');
     const { token: dt } = (await api('POST', `/items/${item.id}/download-token`)).json();
     const viaDt = await api('GET', `/items/${item.id}/versions/${v.id}/content?dt=${encodeURIComponent(dt)}`, { auth: false });
+    // A long-lived preview token opens one version only when it was minted for that version.
+    const status = async (query: string, path: string) => {
+      const { token } = (await api('POST', `/items/${item.id}/download-token?${query}`)).json();
+      return (await api('GET', `/items/${item.id}/${path}${path.includes('?') ? '&' : '?'}dt=${encodeURIComponent(token)}`, { auth: false })).statusCode;
+    };
+    const forV = `purpose=preview&version=${v.id}`;
+    expect(await status('purpose=preview', `versions/${v.id}/content`)).toBe(401);
+    expect(await status(forV, `versions/${v.id}/content`)).toBe(200);
+    expect(await status(`purpose=preview&version=${randomUUID()}`, `versions/${v.id}/content`)).toBe(401);
+    expect(await status(forV, 'content')).toBe(401);
+    expect(await status(forV, 'thumbnail')).toBe(401);
+    expect((await api('POST', `/items/${item.id}/download-token?purpose=preview&version=x`)).statusCode).toBe(400);
     expect(viaDt.body).toBe('v1 bytes');
     const restored = await api('POST', `/items/${item.id}/versions/${v.id}/restore`);
     expect(restored.statusCode).toBe(200);

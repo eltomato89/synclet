@@ -1,7 +1,6 @@
 import type { SyncItem, VersionWire } from '@synclet/shared';
-import { previewToken } from '@/features/preview/preview-url';
 import { isRasterSafe, type PreviewSource, type PreviewText } from '@/features/preview/source';
-import { versionContentUrl } from './queries';
+import { versionPreviewUrl } from './queries';
 
 /** Largest text / PDF the panel pulls into the browser for a preview. */
 export const MAX_TEXT_BYTES = 256 * 1024;
@@ -44,17 +43,16 @@ export function decode(buf: ArrayBuffer, truncated: boolean): { text: string; en
 }
 
 /**
- * Preview source for an old version. `contentUrl` is the version content route with the item's
- * preview token. That route is an attachment, which an `<iframe>` would download instead of show,
+ * Preview source for an old version. `contentUrl` is the version content route with a preview
+ * token for this version. That route is an attachment, which an `<iframe>` would download instead of show,
  * so PDFs are fetched and framed from a blob URL; text is fetched and capped.
  */
 export async function versionPreviewSource(item: SyncItem, version: VersionWire): Promise<PreviewSource> {
-  const { token } = await previewToken(item);
-  const url = versionContentUrl(item.id, version.id, token);
+  const url = await versionPreviewUrl(item.id, version.id);
   const kind = canPreviewVersion(item) ? item.preview?.kind ?? 'none' : 'none';
   const base: PreviewSource = {
     kind, name: item.name, size: version.size, mime: item.mime,
-    contentUrl: url, downloadUrl: url, thumbnailUrl: () => null,
+    contentUrl: url, thumbnailUrl: () => null,
     rasterSafe: kind === 'image' && isRasterSafe(item.name), language: item.preview?.language,
   };
   if (kind === 'pdf') {

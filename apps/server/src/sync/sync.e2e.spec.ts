@@ -276,6 +276,8 @@ describe('Sync API v1', () => {
     expect(inline.headers['content-disposition']).toBeUndefined();
     expect(inline.headers['referrer-policy']).toBe('no-referrer');
     // Accepted by the thumbnail route (404 only because a text file has no thumbnail, not 401).
+    // The 6 h token shows the file inline; the attachment needs the 60 s token.
+    expect((await ctx.app.inject({ method: 'GET', url: `${pv.url}&download=1` })).statusCode).toBe(401);
     const thumb = await ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/${file.id}/thumbnail?size=256&dt=${encodeURIComponent(pv.token)}` });
     expect(thumb.statusCode).toBe(404);
     expect((await ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/${file.id}/thumbnail?size=256&dt=bogus` })).statusCode).toBe(401);

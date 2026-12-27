@@ -1,12 +1,12 @@
 import type { SyncItem, VersionWire } from '@synclet/shared';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import * as tokens from '@/features/preview/preview-url';
+import * as client from '@/lib/api';
 import { decode, MAX_PDF_BYTES, MAX_TEXT_BYTES, trimIncompleteUtf8, versionPreviewSource } from './source';
 
 const item = (name: string, kind: string) => ({ id: 'f_1', etag: 'e', name, mime: null, size: 1, preview: { kind, thumbnail: true } }) as unknown as SyncItem;
 const ver = (size: number) => ({ id: 'v1', version: 1, size }) as VersionWire;
 
-beforeEach(() => { vi.spyOn(tokens, 'previewToken').mockResolvedValue({ token: 'tok', contentUrl: '/x' }); });
+beforeEach(() => { vi.spyOn(client, 'api').mockResolvedValue({ token: 'tok', url: '/x' }); });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 it('trims only an incomplete trailing UTF-8 sequence', () => {
@@ -31,6 +31,7 @@ it('text preview requests a range and survives a split character', async () => {
   vi.stubGlobal('fetch', fetchMock);
   const src = await versionPreviewSource(item('a.txt', 'text'), ver(MAX_TEXT_BYTES + 10));
   const out = await src.loadText!(new AbortController().signal);
+  expect(client.api).toHaveBeenCalledWith('/sync/v1/items/f_1/download-token?purpose=preview&version=v1', { method: 'POST' });
   expect(fetchMock.mock.calls[0][0]).toBe('/api/sync/v1/items/f_1/versions/v1/content?dt=tok');
   expect(fetchMock.mock.calls[0][1].headers.Range).toBe(`bytes=0-${MAX_TEXT_BYTES - 1}`);
   expect(out.encoding).toBe('utf-8');

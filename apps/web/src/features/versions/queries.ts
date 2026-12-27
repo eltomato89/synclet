@@ -19,6 +19,13 @@ export function useVersions(itemId: string, enabled = true) {
   });
 }
 
+/** Content URL of one version for a preview (its token is valid for this version only, 6 h). */
+export async function versionPreviewUrl(itemId: string, versionId: string): Promise<string> {
+  const { token } = await api<{ token: string }>(
+    `/sync/v1/items/${encodeURIComponent(itemId)}/download-token?purpose=preview&version=${encodeURIComponent(versionId)}`, { method: 'POST' });
+  return versionContentUrl(itemId, versionId, token);
+}
+
 /** Starts a browser download of one version (the route is always an attachment). */
 export async function downloadVersion(itemId: string, versionId: string): Promise<void> {
   const { token } = await api<{ token: string }>(`/sync/v1/items/${encodeURIComponent(itemId)}/download-token`, { method: 'POST' });

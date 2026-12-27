@@ -55,6 +55,11 @@ export class AuthGuard implements CanActivate {
     if (allowDt && dt) {
       const claims = await this.auth.verify<DownloadClaims>(dt, 'dl');
       if (!claims || claims.item !== req.params?.id) throw new SyncError('unauthorized');
+      // The long-lived preview token shows the current file inline: no attachment, and a stored version
+      // only when it was minted for that one.
+      const version = req.params?.versionId;
+      if (claims.v !== undefined && claims.v !== version) throw new SyncError('unauthorized');
+      if (claims.p !== 'download' && (req.query?.download === '1' || (version !== undefined && claims.v === undefined))) throw new SyncError('unauthorized');
       // Tokens of older servers carry no space: they were minted for the personal space.
       return { ...(await this.loadUser(claims.sub, null, claims.ep ?? 0)), downloadSpace: claims.s ?? claims.sub };
     }
