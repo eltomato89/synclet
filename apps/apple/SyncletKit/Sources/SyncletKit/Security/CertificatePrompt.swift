@@ -79,7 +79,9 @@ extension SignInConnection {
     /// Makes sure the server's certificate is fine before anything secret is sent: system
     /// validation first; only when it fails, one question to the user. Sends no credentials.
     ///
-    /// - Parameter confirm: shows the dialog; `true` accepts exactly the certificate shown.
+    /// - Parameters:
+    ///   - previousFingerprint: accepted before for this very origin. The same certificate again needs no question.
+    ///   - confirm: shows the dialog; `true` accepts exactly the certificate shown.
     /// - Throws: ``CertificateError``, or ``SyncAPIError`` when the server cannot be reached.
     public func establish(previousFingerprint: String? = nil, isSignIn: Bool,
                           confirm: @MainActor @Sendable (CertificatePrompt) async -> Bool) async throws {
@@ -88,10 +90,12 @@ extension SignInConnection {
         guard ServerURL.mayAcceptCertificate(host: server.host(percentEncoded: false) ?? "") else {
             throw CertificateError.notSupported(host: host, problems: refused.problems)
         }
-        let prompt = CertificatePrompt(host: host, certificate: refused, previousFingerprint: previousFingerprint,
-                                       isSignIn: isSignIn)
-        guard await confirm(prompt) else { throw CertificateError.declined }
-        try Task.checkCancellation()
+        if refused.fingerprint != previousFingerprint {
+            let prompt = CertificatePrompt(host: host, certificate: refused, previousFingerprint: previousFingerprint,
+                                           isSignIn: isSignIn)
+            guard await confirm(prompt) else { throw CertificateError.declined }
+            try Task.checkCancellation()
+        }
         accept(refused)
         do {
             if try await check() != nil { throw CertificateError.changedMeanwhile }

@@ -399,7 +399,17 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
       - **Expected:** "Familie" disappears from Finder within a few seconds, without signing in again.
    5. **Missing mount.** `docker compose -p <project> stop server`, remove the mount of `/storage/Archiv` (or disconnect the share), start the server.
       - **Expected:** The space's content can't be opened in Finder (an error; the server answers 503; the macOS app has no display of its own for this). Existing files stay on the server and are not deleted. After remounting and a scan, the files are back.
-32. **Clean up.**
+32. **Self-signed certificate.** Prerequisite: a server on another device of the local network, reached by its IP address or `.local` name, with a self-signed certificate you can replace.
+   1. "Add Account", enter the address without a scheme.
+      - **Expected:** if macOS asks whether Synclet may find devices in the local network, allow it. Then one dialog shows the host, the reason, the validity and the fingerprint that `openssl x509 -noout -fingerprint -sha256 -in cert.pem` prints on the server. Return cancels, and no browser opens.
+   2. Again, this time "Trust This Certificate".
+      - **Expected:** the browser opens and shows its own certificate warning; after continuing there, the sign-in finishes. Files open, save and upload in Finder.
+      - **Report:** the browser, and whether the sign-in finished.
+   3. Replace the certificate on the server, then change a file in Finder.
+      - **Expected:** the menu shows "The server’s certificate has changed" and "Check Certificate…"; the change waits. The dialog shows both fingerprints. Cancel changes nothing; after accepting, the change uploads without signing in again.
+   4. Enter `http://<IP address>`.
+      - **Expected:** a message that only https:// addresses are allowed.
+33. **Clean up.**
    1. Run `DerivedData/Build/Products/Debug/Synclet.app/Contents/MacOS/Synclet -SyncletSignOutAll`.
    2. Press Ctrl-C in all server terminals.
    - **Expected:** `fileproviderctl dump | grep -i "synclet –"` shows no domain, and `docker ps` shows no `synclet-maclive-*` containers.
@@ -409,6 +419,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
 
 - **Spaces:** "My Files", team folders and external storages appear as folders at the top level of the account. Read-only spaces reject writes; a space with a missing mount is unavailable but nothing is deleted (see deploy/README.md).
 - **No push.** When the menu bar app is not running, server changes reach Finder only when macOS asks the extension again, for example on the next Finder access. While the app runs, changes arrive through `GET /api/sync/v1/events` (SSE). It falls back to polling every 60 s when the stream is down.
+- **Self-signed certificates** work only for local IP addresses, names without dots and `.local` names. App Transport Security refuses them for every other name, whatever the app accepts; only `NSAllowsArbitraryLoads` would change that, and it is deliberately not set. See "Self-signed certificates" in [docs/apps.md](../../docs/apps.md).
 - **Proxies.** SSE needs a reverse proxy without buffering and with an idle timeout above 25 s. Shorter timeouts break the stream, and polling then takes over. See SYNC_API.md §5a.
 - **The virtual top level is read-only.** Files go into "My Files". Nothing can be created, renamed or deleted at the account root or on the space folder.
 - **Files above 32 MiB** go through tus, which is resumable. Replacing a large file needs a server with tus replace (Synclet ≥ Phase 2).

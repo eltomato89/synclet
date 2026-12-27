@@ -114,8 +114,8 @@ number is a UTC timestamp (`YYYYMMDDHHMM`), so every run can be uploaded; the ve
 
 The Files app, share extension, background uploads and multiple accounts can't be tested
 automatically in this environment. Prerequisites: an iPhone or iPad with iOS/iPadOS 26, a server
-reachable from the device (your own server, or `bash scripts/ios-live-tests.sh --serve` behind a
-LAN address) with two user accounts, and the web app open in a browser on a computer.
+reachable from the device over https (your own server, or `bash scripts/ios-live-tests.sh --serve`
+behind a reverse proxy with TLS; plain http works only in the simulator) with two user accounts, and the web app open in a browser on a computer.
 
 1. **Install:** Connect the device and run the `Synclet` scheme in Xcode with the device as the
    destination (team JC32M95WLZ, automatic signing).
@@ -193,3 +193,19 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
       seconds from the app and the Files app.
     - Missing mount: Unmount the external storage on the server → the space shows "Not
       available", nothing is deleted; after remounting it is usable again.
+19. **Self-signed certificate:** Prerequisite: a server in the local network, reached by its IP address or
+    `.local` name, with a self-signed certificate you can replace. Sign in to it.
+    → iOS asks whether Synclet may find devices in the local network; allow it. One dialog shows the host,
+    the reason, the validity and the fingerprint that
+    `openssl x509 -noout -fingerprint -sha256 -in cert.pem` prints on the server. "Cancel" ends the
+    sign-in without opening the browser.
+    → After "Trust This Certificate" the browser shows its own warning; after continuing there, the
+    sign-in finishes. The Files app, previews, live updates, and uploads from the app and from
+    the share extension (also with the device locked) work.
+    - Replace the certificate on the server, then upload a photo.
+      → The account shows "The server’s certificate has changed", the upload waits. "Check
+      Certificate…" shows both fingerprints; after accepting, the upload finishes without a new sign-in.
+    - Enter `http://<IP address>`. → A message says that only https:// addresses are allowed.
+
+The system lets apps accept such certificates only for local IP addresses, names without dots and
+`.local` names; see "Self-signed certificates" in [docs/apps.md](../../docs/apps.md).

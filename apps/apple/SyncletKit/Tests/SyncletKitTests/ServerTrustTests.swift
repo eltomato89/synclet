@@ -1,3 +1,4 @@
+import FileProvider
 import XCTest
 @testable import SyncletKit
 
@@ -278,7 +279,62 @@ final class ServerTrustTests: XCTestCase {
         }
     }
 
+    func testSigningInAgainWithTheAcceptedCertificateDoesNotAsk() async throws {
+        let certificate = try certificate()
+        let server = try start(certificate)
+        let connection = SignInConnection(server: server.url())
+        try await connection.establish(previousFingerprint: Self.hex(certificate), isSignIn: true) { _ in
+            XCTFail("asked about an unchanged certificate")
+            return false
+        }
+        XCTAssertEqual(connection.pin?.fingerprint, Self.hex(certificate))
+        XCTAssertEqual(server.requests.map(\.path), ["/api/health"])
+    }
+
     // MARK: Accounts
+
+    func testFileProviderUsesTheAccountsPin() async throws {
+        let certificate = try certificate()
+        let server = try start(certificate, responses: Self.account)
+        let stored = try store(server.url())
+        let storage = InMemorySecureStorage()
+        storage.write("syd_secret", account: key)
+        let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(stored.key16), displayName: "x")
+        let provider = SyncletReplicatedExtension.makeContextProvider(domain: domain, accounts: accounts,
+                                                                     credentials: CredentialStore(storage: storage))
+        let client = try XCTUnwrap(try provider()).client
+        await assertRefused("extension") { _ = try await client.account() }
+        XCTAssertEqual(server.requests.count, 0)
+        XCTAssertTrue(CertificateSignal.isPending(accounts: accounts, key: key), "the app learns about it")
+
+        // Accepted in the app: the running extension goes on without a restart.
+        try store(server.url(), pin: certificate)
+        _ = try await client.account()
+        XCTAssertEqual(server.requests.map(\.authorization), ["Bearer syd_secret"])
+        XCTAssertFalse(CertificateSignal.isPending(accounts: accounts, key: key))
+    }
+
+    /// Signing in again at another address: each token goes only to its own server, each with its own certificate.
+    func testPreviousTokenGoesOnlyToThePreviousServer() async throws {
+        let old = try certificate(), new = try certificate()
+        let previous = try start(old, responses: ["DELETE /api/sync/v1/devices/current": .init(status: 204)])
+        let server = try start(new, responses: [
+            "POST /api/sync/v1/devices": .init(status: 201, body: Fixtures.registrationJSON()),
+            "GET /api/sync/v1/account": .init(body: Fixtures.accountJSON()),
+        ])
+        try store(previous.url(), pin: old)
+        let credentials = CredentialStore(storage: InMemorySecureStorage())
+        try credentials.save(token: "syd_previous", for: key)
+        let manager = AccountManager(credentials: credentials, accounts: accounts, domains: MockDomains(),
+                                     deviceName: "Mac", installationID: { nil })
+        try await manager.add(server: server.url(), tokens: AppTokens(
+            accessToken: "access", refreshToken: "refresh", user: PublicUser(id: "u1", username: "jens", displayName: "Jens")),
+                              pin: PinnedCertificate(server: server.url(), fingerprint: Self.hex(new)))
+        XCTAssertEqual(accounts.account(key: key)?.serverURL, server.url())
+        XCTAssertEqual(accounts.account(key: key)?.pinnedCertificate, Self.hex(new))
+        XCTAssertEqual(previous.requests.map(\.authorization), ["Bearer syd_previous"])
+        XCTAssertFalse(server.requests.contains { $0.authorization == "Bearer syd_previous" })
+    }
 
     func testSignInStoresThePinAndAChangeIsAcceptedOnlyByTheUser() async throws {
         let responses: [String: TLSServer.Response] = [

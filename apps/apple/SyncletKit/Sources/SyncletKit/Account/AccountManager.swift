@@ -113,6 +113,8 @@ public final class AccountManager: Sendable {
     @discardableResult
     public func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
         let connection = SignInConnection(server: server, pin: pin, session: session)
+        // Its session ends with it; `auth` needs it until the end.
+        defer { withExtendedLifetime(connection) {} }
         let auth = AuthAPI(session: connection.session)
         let registration = try await auth.registerDevice(server: server, accessToken: tokens.accessToken,
                                                          name: deviceName, installationId: await installationID())
@@ -139,7 +141,7 @@ public final class AccountManager: Sendable {
         let key = account.organizationId
         // Re-login of a known account: remember the previous device token to revoke it.
         let previousToken = credentials.token(for: key)
-        let previousServer = accounts.account(key: key)?.serverURL ?? server
+        let previous = accounts.account(key: key)
 
         // Every operation that started before this moment may still hold the previous token.
         let tokenStoredAt = Date()
@@ -151,16 +153,6 @@ public final class AccountManager: Sendable {
             throw error
         }
 
-        // The new token is stored: sign the previous device out (best effort, bounded). The
-        // server may already have revoked it (same installationId, §2.2) – that is fine.
-        if let previousToken, previousToken != registration.token {
-            // Still the previous account's certificate, unless it is the same server.
-            let previousSession = UploadRequestBuilder.isSameOrigin(previousServer, server)
-                ? connection.session : self.session(for: key)
-            let previousClient = SyncAPIClient(baseURL: previousServer, token: previousToken, session: previousSession)
-            await Self.bestEffort(timeout: .seconds(3)) { try? await previousClient.revokeCurrentDevice() }
-        }
-
         let stored = try accounts.upsert(StoredAccount(
             key: key, serverURL: server, userId: account.userId, username: account.slug,
             displayName: account.displayName, spaces: account.spaces,
@@ -168,6 +160,23 @@ public final class AccountManager: Sendable {
             signedInAt: tokenStoredAt, pinnedCertificate: connection.pin?.fingerprint))
         if let pin = connection.pin { try accept(pin, server: server) }
         CertificateSignal.clear(accounts: accounts, key: key)
+
+        // Only now that the new address and certificate are stored too: until then the extensions would
+        // send the new token to the previous address. Sign the previous device out (best effort, bounded).
+        // The server may already have revoked it (same installationId, §2.2) – that is fine.
+        if let previousToken, previousToken != registration.token {
+            // At the previous address only the previously accepted certificate counts.
+            let previousConnection = previous.flatMap {
+                UploadRequestBuilder.isSameOrigin($0.serverURL, server) ? nil
+                    : SignInConnection(server: $0.serverURL, pin: $0.pin, session: session)
+            } ?? connection
+            let previousClient = SyncAPIClient(baseURL: previousConnection.server, token: previousToken,
+                                               session: previousConnection.session)
+            await Self.bestEffort(timeout: .seconds(3)) {
+                try? await previousClient.revokeCurrentDevice()
+                withExtendedLifetime(previousConnection) {}
+            }
+        }
 
         try await ensureDomain(stored)
         return stored
