@@ -21,6 +21,7 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `tests/Synclet.Sync.Windows.Tests` | Windows only |
 | `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`, `setup`, `integration`); `Synclet.iss`: the Inno Setup 6 installer script |
 | `tools/make-ico.py` | Rebuilds `Synclet.Windows.App/Assets/synclet.ico` (16, 32, 48, 64, 128, 256 px) from the macOS icon PNGs |
+| `tools/check_skips.py` | CI: fails when a test was skipped that must run |
 | `docs/windows-checklist.md` | Manual Explorer checklist for the Windows client (German) |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
@@ -85,7 +86,7 @@ copy `out/windows/Synclet-Setup-<version>.exe` to `Synclet-Setup.exe` and create
 The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the
 neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.
 
-CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution).
+CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution, including the real Cloud Files tests). A test that is skipped there without being on the allow-list of `tools/check_skips.py` fails the job.
 
 ## Windows client
 
