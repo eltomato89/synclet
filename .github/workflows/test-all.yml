@@ -62,3 +62,8 @@ jobs:
     uses: ./.github/workflows/desktop-live.yml
     with:
       ref: ${{ needs.commit.outputs.sha }}
+  apple:
+    needs: commit
+    uses: ./.github/workflows/apple.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
