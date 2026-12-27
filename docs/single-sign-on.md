@@ -30,7 +30,7 @@ Settings (defaults in brackets):
 | Link by email (off) | See below. |
 | Button label | Text of the login button. |
 
-Claims are read from the ID token and, if the IdP has a userinfo endpoint, supplemented from there.
+Claims are read from the ID token and, if the IdP has a userinfo endpoint, supplemented from there. If the userinfo endpoint fails, the login still works as long as the ID token has every claim the settings depend on: the groups claim with allowed or admin groups, `email` and `email_verified` with "Link by email". Otherwise it is refused (`idp_unavailable`) and can be tried again, so an outage never changes a role or creates a second account.
 
 **Authentik.** Create an OAuth2/OpenID Provider (client type *Confidential*, redirect URI mode *Strict* with the URI above, a signing key selected) and an Application using it. Issuer: `https://authentik.example.com/application/o/<application-slug>/`. The default `profile` scope mapping already provides `groups`. Create a group such as `synclet-admins` and enter it as admin group.
 
