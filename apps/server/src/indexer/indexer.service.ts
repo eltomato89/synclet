@@ -13,6 +13,8 @@ import { PrismaService, TX_OPTS } from '../prisma/prisma.service';
 import { DiskEntry, readDisk } from './disk';
 
 export interface ReconcileStats { created: number; updated: number; moved: number; deleted: number }
+/** `partial`: at least one directory could not be reconciled (logged); its rows are unchanged. */
+export interface ScanStats extends ReconcileStats { partial: boolean }
 
 interface QueueEntry { dir: string; recursive: boolean }
 type OneResult =
@@ -92,24 +94,25 @@ export class IndexerService {
     return true;
   }
 
-  async fullScan(space: IndexSpace): Promise<ReconcileStats | null> {
+  async fullScan(space: IndexSpace): Promise<ScanStats | null> {
     const root = space.rootPath;
     const rootOk = await isRealDir(root);
     if (!rootOk || !(await this.parentLooksMounted(space))) {
       this.log.error(`space root ${root} missing or its volume looks unmounted – refusing to scan`);
       return null;
     }
-    const { stats, refused } = await this.run(space, '', true);
-    return refused ? null : stats;
+    const { stats, refused, partial } = await this.run(space, '', true);
+    return refused ? null : { ...stats, partial };
   }
 
   async reconcileDir(space: IndexSpace, relDir: string, opts: { recursive: boolean }): Promise<ReconcileStats> {
     return (await this.run(space, relDir, opts.recursive)).stats;
   }
 
-  private async run(space: IndexSpace, relDir: string, recursive0: boolean): Promise<{ stats: ReconcileStats; refused: boolean }> {
+  private async run(space: IndexSpace, relDir: string, recursive0: boolean): Promise<{ stats: ReconcileStats; refused: boolean; partial: boolean }> {
     const stats: ReconcileStats = { created: 0, updated: 0, moved: 0, deleted: 0 };
     let refused = false;
+    let partial = false;
     const queue: QueueEntry[] = [{ dir: relDir, recursive: recursive0 }];
     while (queue.length) {
       const { dir, recursive } = queue.shift()!;
@@ -120,6 +123,9 @@ export class IndexerService {
         // One broken directory (EIO, ESTALE, tx timeout …) must not stop the rest of the scan.
         // Its transaction rolled back, so nothing was tombstoned or journaled for it.
         this.log.error(`reconciling "${dir}" in ${space.rootPath} failed: ${(e as Error).message}`, (e as Error).stack);
+        partial = true;
+        // The folders indexed below it are still scanned (new ones follow once it can be read again).
+        if (recursive) for (const d of await this.indexedSubdirs(space, dir)) queue.push({ dir: d, recursive: true });
         continue;
       }
       if (res.kind === 'refused') { refused = true; continue; }
@@ -132,7 +138,20 @@ export class IndexerService {
       const next = recursive ? res.subdirs : res.newDirs;
       for (const d of next) queue.push({ dir: d, recursive: recursive || res.newDirs.includes(d) });
     }
-    return { stats, refused };
+    return { stats, refused, partial };
+  }
+
+  /** Paths of the live folders directly in `dir`, from the database. */
+  private async indexedSubdirs(space: IndexSpace, dir: string): Promise<string[]> {
+    try {
+      const parent = dir === '' ? null : await this.store.findLiveByPath(this.prisma, space.id, dir);
+      if (dir !== '' && !parent) return [];
+      const rows = await this.prisma.item.findMany({ where: { spaceId: space.id, parentId: parent?.id ?? null, type: 'folder', deletedAt: null }, select: { path: true } });
+      return rows.map((r) => r.path);
+    } catch (e) {
+      this.log.error(`listing the indexed folders of "${dir}" in ${space.rootPath} failed: ${(e as Error).message}`);
+      return [];
+    }
   }
 
   /** Disk listing seam (spied on in tests). */
@@ -228,6 +247,7 @@ export class IndexerService {
     const subdirs: string[] = [];
     const newDirs: string[] = [];
     const inoOnly: { id: string; ino: bigint; dev: bigint }[] = [];
+    const changed: { id: string; e: DiskEntry }[] = [];
 
     // 1) Same name: same item (even with a new inode – editors save via temp + rename).
     for (const e of disk) {
@@ -238,11 +258,20 @@ export class IndexerService {
       seen.add(row.id);
       const contentChanged = e.type === 'file' && (row.size !== e.size || row.mtime.getTime() !== e.mtime.getTime());
       if (contentChanged) {
-        await tx.item.update({ where: { id: row.id }, data: { size: e.size, mtime: e.mtime, ino: e.ino, dev: e.dev, contentHash: null, version: { increment: 1 }, officeKey: null } });
+        changed.push({ id: row.id, e });
         upserts.push(row); stats.updated++;
       } else if (row.ino !== e.ino || row.dev !== e.dev) {
         inoOnly.push({ id: row.id, ino: e.ino, dev: e.dev });
       }
+    }
+    // In bulk like the creates: thousands of single updates would hold the space lock until the transaction times out.
+    for (const part of chunks(changed, BATCH)) {
+      await tx.$executeRaw`
+        UPDATE "Item" AS i SET size = u.size, mtime = u.mtime AT TIME ZONE 'UTC', ino = u.ino, dev = u.dev,
+          "contentHash" = NULL, "officeKey" = NULL, version = i.version + 1, "updatedAt" = now()
+        FROM unnest(${part.map((p) => p.id)}::uuid[], ${part.map((p) => String(p.e.size))}::bigint[], ${part.map((p) => p.e.mtime.toISOString())}::timestamptz[],
+          ${part.map((p) => String(p.e.ino))}::bigint[], ${part.map((p) => String(p.e.dev))}::bigint[]) AS u(id, size, mtime, ino, dev)
+        WHERE i.id = u.id`;
     }
     // Inode bookkeeping only: no journal entry, so updatedAt (the folder etag) is deliberately left alone.
     for (const part of chunks(inoOnly, BATCH)) {

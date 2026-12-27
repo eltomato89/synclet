@@ -240,6 +240,21 @@ describe('SchedulerService', () => {
     expect(s.lastFullScanAt).toBeInstanceOf(Date);
   });
 
+  it('a partial scan does not count as a completed one', async () => {
+    const user = await createTestUser(ctx);
+    await mkdir(path.join(ctx.config.dataRoot, user.username, 'a'));
+    const s = ctx.app.get(SchedulerService);
+    const indexer = ctx.app.get(IndexerService) as unknown as { listDisk(abs: string): Promise<unknown> };
+    const orig = indexer.listDisk.bind(indexer);
+    const spy = jest.spyOn(indexer, 'listDisk').mockImplementation((abs) =>
+      path.basename(abs) === 'a' ? Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : orig(abs));
+    await s.scanAll();
+    expect(s.lastFullScanAt).toBeNull();
+    spy.mockRestore();
+    await s.scanAll();
+    expect(s.lastFullScanAt).toBeInstanceOf(Date);
+  });
+
   it('startup discovers spaces and cleans temp leftovers in team and storage roots', async () => {
     await mkdir(path.join(ctx.config.teamsRoot, 'Familie'));
     await writeFile(path.join(ctx.config.teamsRoot, 'Familie', '.synclet-tmp-dead'), 'x');

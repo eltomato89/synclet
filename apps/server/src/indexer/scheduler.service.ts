@@ -210,10 +210,11 @@ export class SchedulerService implements OnApplicationBootstrap, OnModuleDestroy
         this.lastScan.set(space.id, now);
         const label = `${space.kind} ${name}`;
         const stats = await this.indexer.fullScan(space).catch((e) => { this.log.error(`scan ${label}: ${(e as Error).message}`); return null; });
-        if (!stats) { allScanned = false; continue; }
+        if (!stats || stats.partial) allScanned = false;
+        if (!stats) continue;
         if (stats.created || stats.updated || stats.moved || stats.deleted) this.log.log(`scan ${label}: ${JSON.stringify(stats)}`);
       }
-      // A refused or failed scan (e.g. unmounted volume) must not count as a completed one.
+      // A refused, failed or partial scan (e.g. unmounted volume, unreadable folder) must not count as a completed one.
       if (allScanned) this.lastFullScanAt = new Date();
     } catch (e) {
       this.log.error(`scan failed: ${(e as Error).message}`);
