@@ -567,7 +567,8 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Assert.Equal(Root, fresh.RootPath);
         await Eventually(() => fresh.Runtime.Status.State == SyncState.Idle && fresh.UnsyncedLocalPaths().Count == 0);
         Assert.Equal("only here", await File.ReadAllTextAsync(draft, Ct));
-        Assert.Contains(await _server.ListAllAsync(), n => n == "draft.txt");
+        var onServer = await _api.ListChildrenAsync(SyncIds.PersonalRoot, null, Ct);
+        Assert.Equal("only here", _server.ContentText(Assert.Single(onServer.Items, i => i.Name == "draft.txt").Id));
         Assert.False(Directory.Exists(Backup));
         Assert.Equal("new-token", await _vault.GetAsync(_account.Key));
         Assert.Empty(Notices());
