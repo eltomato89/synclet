@@ -14,7 +14,7 @@ namespace Synclet.Sync.Core.Hosting;
 /// </summary>
 /// <remarks>
 /// <para>Flow: <see cref="StartAsync"/> loads <c>/account</c> and the spaces, then the event stream runs.
-/// <c>hello</c> reloads <c>/account</c> and drains every space; <c>changes</c> drains its space unless the cursor
+/// <c>hello</c> reloads <c>/account</c>, drains every space and retries waiting uploads at once; <c>changes</c> drains its space unless the cursor
 /// is the stored one; <c>account</c> reloads <c>/account</c>. Without a connection (and while
 /// <see cref="SyncState.Offline"/> or <see cref="SyncState.Error"/>) every space is drained every
 /// <see cref="PollInterval"/>; <c>/account</c> is also reloaded every <see cref="AccountInterval"/>. Requests are
@@ -506,6 +506,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             case SyncEvent.Hello:
                 SetConnected(true);
                 Request(account: true, allSpaces: true);
+                _uploads.RetryNow();
                 break;
             case SyncEvent.Changes c:
                 if (_db.GetCursor(c.Space) != c.Cursor) Request(space: c.Space);

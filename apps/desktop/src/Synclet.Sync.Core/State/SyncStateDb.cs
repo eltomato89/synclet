@@ -422,6 +422,10 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         Exec("UPDATE uploads SET attempts=attempts+1, last_error=$e, next_attempt_at=$t WHERE id=$id",
             ("$e", error), ("$t", Ms(nextAttemptAt)), ("$id", id));
 
+    /// <summary>Uploads that failed and wait for their next try are due at once; deferred ones keep their time.</summary>
+    public void RetryUploadsNow() =>
+        Exec("UPDATE uploads SET next_attempt_at=$now WHERE attempts>0 AND next_attempt_at>$now", ("$now", Ms(_time.GetUtcNow())));
+
     public int PendingUploadCount() => int.Parse(Scalar("SELECT COUNT(*) FROM uploads")!);
 
     // ----- tus (ITusStateStore) -----

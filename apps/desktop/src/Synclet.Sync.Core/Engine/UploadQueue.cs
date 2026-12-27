@@ -44,8 +44,10 @@ public sealed record UploadProgress(UploadRequest Request, string Name, long Byt
 /// reported through <see cref="Blocked"/>.</item>
 /// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, a 409 without code (a tus offset mismatch
 /// that outlasted its resyncs), 412, 423 and 429 (e.g. 413, 403, <c>400 invalid_name</c>): given up at once.</item>
-/// <item>Everything else (transport, 5xx, 408, 423, 429, a 404/412 left over, unreadable local file): back off
-/// <c>min(2 s · 2^n, 300 s)</c>, given up after <see cref="MaxAttempts"/> attempts.</item>
+/// <item>Everything else backs off <c>min(2 s · 2^n, 300 s)</c>. What says nothing about the upload itself (no
+/// connection, 5xx, 408, 423, 429, unreadable local file) is retried without limit, so a local edit is never dropped;
+/// from the <see cref="MaxAttempts"/>th attempt on it is reported through <see cref="Blocked"/>, except a missing
+/// connection. A 404, 409 or 412 left over is given up after <see cref="MaxAttempts"/> such answers.</item>
 /// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
 /// </list>
 /// A local file that no longer exists drops its entry. Giving up calls <c>failed</c> (unless a newer request of
@@ -73,6 +75,8 @@ public sealed class UploadQueue
     private readonly object _gate = new();
     // Conflict-copy name per row id, so a retried attempt reuses it (and finds its own earlier copy).
     private readonly ConcurrentDictionary<long, string> _conflictNames = new();
+    // Answers per row id that count towards giving up (a row's Attempts also count unreachable servers).
+    private readonly ConcurrentDictionary<long, int> _refused = new();
     private TaskCompletionSource _wake = NewSignal();
 
     public UploadQueue(ISyncApi api, SyncStateDb db, TimeProvider time, string deviceName, string fallbackDevice)
@@ -88,8 +92,9 @@ public sealed class UploadQueue
     public event Action? Changed;
 
     /// <summary>
-    /// An upload waits for its space (<c>503 space_unavailable</c>) or for server storage (<c>507</c>) and is
-    /// retried every <see cref="BlockedRetry"/>; the platform shows this as a sync problem.
+    /// An upload waits for its space (<c>503 space_unavailable</c>) or for server storage (<c>507</c>), or keeps
+    /// failing for another reason that may pass, and is retried every <see cref="BlockedRetry"/>; the platform shows
+    /// this as a sync problem.
     /// </summary>
     public event Action<UploadRequest, SyncApiException>? Blocked;
 
@@ -216,7 +221,8 @@ public sealed class UploadQueue
         }
         catch (SyncApiException e)
         {
-            await RetryOrFailAsync(row, request, e, failed).ConfigureAwait(false);
+            if (IsPassing(e)) Retry(row, request, e, report: !e.IsTransport);
+            else await RetryOrFailAsync(row, request, e, failed).ConfigureAwait(false);
             return;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException
@@ -224,7 +230,7 @@ public sealed class UploadQueue
         {
             // Unreadable or locked local file, or a network/response error that escaped the API client's
             // wrapping (e.g. a timeout surfacing as OperationCanceledException): retried like a transport error.
-            await RetryOrFailAsync(row, request, SyncApiException.Transport(e), failed).ConfigureAwait(false);
+            Retry(row, request, SyncApiException.Transport(e), report: e is IOException or UnauthorizedAccessException);
             return;
         }
 
@@ -253,6 +259,7 @@ public sealed class UploadQueue
             _db.CompleteUpload(row.Id);
         }
         _conflictNames.TryRemove(row.Id, out _);
+        _refused.TryRemove(row.Id, out _);
         Raise(() => Changed?.Invoke());
         Wake();
     }
@@ -274,14 +281,26 @@ public sealed class UploadQueue
     private async Task RetryOrFailAsync(UploadRow row, UploadRequest request, SyncApiException error,
         Func<UploadRequest, SyncApiException, Task> failed)
     {
-        if (row.Attempts + 1 >= MaxAttempts)
-        {
+        if (_refused.AddOrUpdate(row.Id, 1, (_, n) => n + 1) >= MaxAttempts)
             await GiveUpAsync(row, request, error, failed).ConfigureAwait(false);
-            return;
-        }
+        else
+            Retry(row, request, error, report: false);
+    }
+
+    /// <summary>Keeps the entry for another attempt; one that keeps failing is <paramref name="report"/>ed.</summary>
+    private void Retry(UploadRow row, UploadRequest request, SyncApiException error, bool report)
+    {
         var wait = Backoff(row.Attempts);
         if (error.RetryAfter is { } after && after > wait) wait = after < BackoffMax ? after : BackoffMax;
         _db.FailUpload(row.Id, ErrorText(error), _time.GetUtcNow() + wait);
+        if (report && row.Attempts + 1 >= MaxAttempts) Raise(() => Blocked?.Invoke(request, error));
+        Wake();
+    }
+
+    /// <summary>The server is reachable again: entries that wait for their next attempt after a failure are due now.</summary>
+    public void RetryNow()
+    {
+        _db.RetryUploadsNow();
         Wake();
     }
 
@@ -316,6 +335,9 @@ public sealed class UploadQueue
             or HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked or HttpStatusCode.TooManyRequests)
         && !(e.Status == HttpStatusCode.Conflict && e.Code is SyncErrorCodes.NameConflict or null);
 
+    /// <summary>The connection or the server's state, not an answer to this upload: it can succeed later unchanged.</summary>
+    private static bool IsPassing(SyncApiException e) => e.IsTransient || e.Status == HttpStatusCode.RequestTimeout;
+
     private static string ErrorText(SyncApiException e) => e.Code ?? e.Message;
 
     /// <summary>Runs an event handler; its exception goes to <see cref="CallbackError"/> (whose own exception is dropped).</summary>
@@ -335,6 +357,7 @@ public sealed class UploadQueue
     {
         _db.CompleteUpload(row.Id); // a no-op when the row was superseded meanwhile
         _conflictNames.TryRemove(row.Id, out _);
+        _refused.TryRemove(row.Id, out _);
         Raise(() => Changed?.Invoke());
         Wake();
     }

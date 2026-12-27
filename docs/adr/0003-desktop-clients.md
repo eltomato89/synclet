@@ -47,10 +47,15 @@ event stream, mirror, pins and upload queue together.
   transient errors are capped at 5 drains and reported as a problem).
 - **Outbox delivery.** Host callbacks (`ISyncHost`) are queued while the state lock is held and delivered in order by a
   single consumer after it is released. Callbacks may re-enter the mirror (Cloud Files calls back on other threads). A
-  callback that throws is reported as a `SyncProblem` and does not stop delivery. Platform handlers must never block on `StopAsync`.
+  callback that throws is reported as a `SyncProblem` and does not stop delivery. Remote changes are remembered in the
+  transaction that stores the cursor (`pending_changes`) until the callback returned; what is left over is reported again
+  at the next start. Platform handlers must never block on `StopAsync`.
 - **Uploads.** Files up to 32 MiB go as one request, larger ones through tus in 16 MiB blocks. Failures back off
-  (`min(2 s * 2^n, 300 s)`, 10 attempts, 2 parallel); `423` is retried. `503 space_unavailable` and `507` do not count as
-  attempts: the upload is deferred every 300 s without limit and shown as a problem, so a local edit is never dropped. A
+  (`min(2 s * 2^n, 300 s)`, 2 parallel). A missing connection, `5xx`, `408`, `423`, `429` and an unreadable local file are
+  retried without limit, so a local edit is never dropped; after 10 attempts they are shown as a problem (a missing
+  connection is not). When the event stream reconnects, waiting uploads are retried at once. `503 space_unavailable` and
+  `507` are deferred every 300 s without limit and shown as a problem. Only a refusal of the upload itself is given up:
+  at once for a permanent `4xx`, after 10 answers for a leftover `404`, `409` or `412`. A
   `412` keeps the local content as a conflict copy (`<name> (Konflikt <Gerät> <yyyy-MM-dd HH-mm>).<ext>`) and asks the
   platform to reload the server version (`UploadResult.ServerVersionOf`). Saving a file again during its upload supersedes
   the queue row: the old upload still completes and is applied to the mirror (its row stays until the `completed`
