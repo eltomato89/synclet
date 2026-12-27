@@ -13,6 +13,9 @@
     "genericError": "Das hat nicht geklappt. Prüfe die Verbindung zum Server und versuche es erneut.",
     "close": "Schließen",
     "more": "Mehr",
+    "crashTitle": "Etwas ist schiefgelaufen",
+    "crashBody": "Auf dieser Seite ist ein unerwarteter Fehler aufgetreten. Lade sie neu, um weiterzumachen.",
+    "reload": "Neu laden",
     "connectionErrorTitle": "Server nicht erreichbar",
     "connectionErrorBody": "Synclet konnte deine Sitzung nicht prüfen, weil der Server nicht antwortet. Prüfe, ob der Server läuft, und versuche es erneut.",
     "retry": "Erneut versuchen"

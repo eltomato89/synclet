@@ -1,7 +1,8 @@
 import { render, screen } from '@testing-library/react';
-import { MemoryRouter, Route, Routes, useLocation } from 'react-router';
+import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes, useLocation } from 'react-router';
 import { expect, it, vi } from 'vitest';
-import { RequireAuth } from './router';
+import i18n from '@/lib/i18n';
+import { RequireAuth, routes } from './router';
 
 const auth = vi.hoisted(() => ({ status: 'anonymous' }));
 vi.mock('@/lib/auth', async (original) => ({ ...(await original<object>()), useAuth: () => auth }));
@@ -30,4 +31,16 @@ it('shows the page only when signed in', () => {
   expect(screen.queryByText('secret')).toBeNull();
   show('authenticated');
   expect(screen.getByText('secret')).toBeInTheDocument();
+});
+
+it('a page that crashes shows an error with a way to reload, not a blank app', async () => {
+  await i18n.changeLanguage('en');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const Broken = () => { throw new Error('boom'); };
+  // The app's own root route with a page that throws while rendering.
+  const root = { ...routes[0], children: [{ path: '/broken', element: <Broken /> }] };
+  render(<RouterProvider router={createMemoryRouter([root as never], { initialEntries: ['/broken'] })} />);
+  expect(await screen.findByRole('heading', { name: 'Something went wrong' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+  expect(screen.queryByText(/boom/)).toBeNull();
 });

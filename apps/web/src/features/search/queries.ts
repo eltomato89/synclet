@@ -69,7 +69,8 @@ export function pathSegments(path: string): string[] {
 // ---- recent searches (per user, localStorage; storage may be unavailable) -----------------------
 
 const RECENT_MAX = 6;
-const recentKey = (userId: string) => `synclet.search.recent.${userId}`;
+const RECENT_PREFIX = 'synclet.search.recent.';
+const recentKey = (userId: string) => RECENT_PREFIX + userId;
 
 export function readRecentSearches(userId: string): string[] {
   try {
@@ -90,4 +91,11 @@ export function addRecentSearch(userId: string, q: string): string[] {
 
 export function clearRecentSearches(userId: string): void {
   try { localStorage.removeItem(recentKey(userId)); } catch { /* storage unavailable */ }
+}
+
+/** Forgets the recent searches of every user of this browser (a session ended). */
+export function clearAllRecentSearches(): void {
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith(RECENT_PREFIX)) localStorage.removeItem(k);
+  } catch { /* storage unavailable */ }
 }

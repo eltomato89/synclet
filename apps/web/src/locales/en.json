@@ -13,6 +13,9 @@
     "genericError": "That didn't work. Check the connection to the server and try again.",
     "close": "Close",
     "more": "More",
+    "crashTitle": "Something went wrong",
+    "crashBody": "This page ran into an unexpected error. Reload it to continue.",
+    "reload": "Reload",
     "connectionErrorTitle": "Can't reach the server",
     "connectionErrorBody": "Synclet couldn't check your session because the server isn't responding. Make sure the server is running, then try again.",
     "retry": "Try again"
