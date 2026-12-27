@@ -33,4 +33,10 @@ describe('documented responses', () => {
     expect(described('/sync/v1/items/{id}', 'patch', '409')).toMatch(/`name_conflict`.*`conflict`/s);
     expect(described('/sync/v1/items/{id}', 'patch', '507')).toMatch(/`insufficient_storage`/);
   });
+
+  it('PATCH /uploads/{uploadId}: completion can also answer 403, 412 and 503', () => {
+    expect(described('/sync/v1/uploads/{uploadId}', 'patch', '403')).toMatch(/`forbidden`/);
+    expect(described('/sync/v1/uploads/{uploadId}', 'patch', '412')).toMatch(/`conflict`/);
+    expect(described('/sync/v1/uploads/{uploadId}', 'patch', '503')).toMatch(/`space_unavailable`/);
+  });
 });

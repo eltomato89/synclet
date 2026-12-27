@@ -2,6 +2,9 @@ openapi: 3.1.0
 info:
   title: Synclet Sync API
   version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
   summary: File sync API for Synclet's native clients.
   description: |
     Machine-readable companion of `docs/sync/SYNC_API.md`, which is the normative prose
@@ -115,6 +118,18 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: End the session of a refresh token
+      description: Ends the login the refresh token belongs to. Native apps that do not need the refresh token of the app login send it here once.
+      security: []
+      parameters:
+        - { name: synclet_refresh, in: cookie, required: false, schema: { type: string }, description: 'The refresh token.' }
+      responses:
+        '204': { description: 'The session is ended, or there was none.' }
         '429': { $ref: '#/components/responses/RateLimited' }
   /auth/me:
     get:
@@ -910,12 +925,19 @@ paths:
             Upload-Offset: { schema: { type: integer } }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: '`Upload-Offset` does not match the server offset (plain-text tus body), or `name_conflict` at completion with `onConflict=fail` (JSON `Error`; the upload is dropped).'
         '410': { description: Expired. }
+        '412':
+          description: '`conflict` at completion of a replace (`itemId` + `ifMatch`): the file is no longer the version named by `ifMatch`; `item` = the current server state. The upload is dropped and the file untouched.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '413': { $ref: '#/components/responses/TooLarge' }
         '423': { description: 'The upload is being published by another request right now; check with HEAD shortly.' }
+        '503': { $ref: '#/components/responses/SpaceUnavailable' }
         '507': { $ref: '#/components/responses/InsufficientStorage' }
     delete:
       tags: [uploads]
@@ -1621,7 +1643,13 @@ components:
       type: object
       required: [url, token, expiresAt]
       properties:
-        url: { type: string, description: 'Path-only: `/api/sync/v1/items/<id>/content?[download=1&]dt=<token>`.' }
+        url:
+          type: string
+          description: |
+            Path-only (prefix it with the origin):
+            - file: `/api/sync/v1/items/<id>/content?[download=1&]dt=<token>`
+            - folder (`purpose=preview`): `/api/sync/v1/items/<id>/thumbnail?composite=1&dt=<token>`
+            - with `version`: `/api/sync/v1/items/<id>/versions/<versionId>/content?dt=<token>`
         token: { type: string }
         expiresAt: { type: string, format: date-time }
     PreviewText:
