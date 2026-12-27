@@ -33,6 +33,8 @@ public enum UploadStepResult: Equatable, Sendable {
     case listed(SyncChildrenPage)
     /// Transient (5xx, `423`, `429`, `409` offset mismatch, transport errors): back off and retry.
     case retry
+    /// No connection to the server: back off and retry, however often (no attempt counted).
+    case offline
     /// Permanent until the user retries.
     case fail(UploadFailure, message: String?)
 }
@@ -58,15 +60,19 @@ public enum UploadRequestBuilder {
         ])
         var request = base("POST", url, token: token)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        if let modifiedAt = entry.modifiedAt {
+            request.setValue(SyncDate.format(modifiedAt), forHTTPHeaderField: "X-Synclet-Modified-At")
+        }
         return request
     }
 
     /// tus `POST <origin>/api/sync/v1/uploads` with `Upload-Length` and `Upload-Metadata`
-    /// (`name`, `parentId`, `onConflict=rename`; encoding of ``TusUploadMetadata``).
+    /// (`name`, `parentId`, `onConflict=rename`, `modifiedAt`; encoding of ``TusUploadMetadata``).
     public static func tusCreate(api: SyncAPIClient, entry: UploadEntry, token: String) throws -> URLRequest {
         var request = tusBase("POST", api.syncBaseURL.appending(path: "uploads"), token: token)
         request.setValue(String(entry.size), forHTTPHeaderField: "Upload-Length")
-        request.setValue(TusUploadMetadata(name: entry.name, parentId: entry.parentId, onConflict: .rename).headerValue,
+        request.setValue(TusUploadMetadata(name: entry.name, parentId: entry.parentId, onConflict: .rename,
+                                           modifiedAt: entry.modifiedAt).headerValue,
                          forHTTPHeaderField: "Upload-Metadata")
         return request
     }
