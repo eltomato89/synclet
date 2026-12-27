@@ -49,6 +49,9 @@ public sealed class LocalState : IDisposable
     private const string Columns =
         "path, item_id, local_name, server_name, is_folder, local_mtime, local_size, synced_version, populated";
 
+    /// <summary>Collation of this connection (not used in the schema): like NTFS, also for letters beyond ASCII.</summary>
+    private const string IgnoreCase = "PATH_NOCASE";
+
     private readonly SqliteConnection _db;
     private readonly object _gate = new();
     private int _txDepth;
@@ -79,6 +82,7 @@ public sealed class LocalState : IDisposable
         try
         {
             conn.Open();
+            conn.CreateCollation(IgnoreCase, StringComparer.OrdinalIgnoreCase.Compare);
             var state = new LocalState(conn);
             state.Initialize();
             return state;
@@ -149,6 +153,15 @@ public sealed class LocalState : IDisposable
 
     public StateEntry? Get(string path) =>
         Query($"SELECT {Columns} FROM entries WHERE path=$p", ("$p", path)).FirstOrDefault();
+
+    /// <summary>
+    /// The entry of a path as Windows reports it, also when it differs from the stored one in case (NTFS does not tell
+    /// them apart; an entry with exactly this path wins). Not for case-sensitive file systems. Without an exact match all
+    /// paths are scanned.
+    /// </summary>
+    public StateEntry? Find(string path) =>
+        Get(path) ?? Query($"SELECT {Columns} FROM entries WHERE length(path)=length($p) AND path=$p COLLATE {IgnoreCase} ORDER BY path",
+            ("$p", path)).FirstOrDefault();
 
     public StateEntry? GetByItem(string itemId) =>
         Query($"SELECT {Columns} FROM entries WHERE item_id=$i", ("$i", itemId)).FirstOrDefault();
