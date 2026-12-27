@@ -1,6 +1,6 @@
 import type { SyncAccount } from '@synclet/shared';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronsUpDown, Clock, Folder, Lock, LogOut, Share2, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
+import { ChevronsUpDown, Clock, Folder, Lock, LogOut, MonitorSmartphone, Share2, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -89,7 +89,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       <SpacesNav current={currentSpace} onNavigate={onNavigate} />
       <div className="mt-auto flex flex-col gap-3 p-2 pb-3">
         <StorageMeter />
-        <UserMenu />
+        <UserMenu onNavigate={onNavigate} />
       </div>
     </div>
   );
@@ -163,7 +163,7 @@ function StorageMeter() {
   );
 }
 
-function UserMenu() {
+function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
   const navigate = useNavigate();
@@ -208,6 +208,13 @@ function UserMenu() {
           </span>
           <span className="block truncate text-xs text-muted-foreground">{user.email ?? user.username}</span>
         </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <Link to="/devices" onClick={onNavigate}>
+            <MonitorSmartphone className="text-muted-foreground" />
+            {t('shell.devices')}
+          </Link>
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <ThemeToggle />
         <DropdownMenuSeparator />

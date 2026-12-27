@@ -49,6 +49,7 @@
     "recent": "Recent",
     "shared": "Shared",
     "trash": "Trash",
+    "devices": "My devices",
     "storageUsed": "{{used}} used",
     "storageOf": "{{used}} of {{quota}} used",
     "storage": "Storage",
@@ -563,6 +564,12 @@
       "network": "No connection to the server. Check your internet connection and try again.",
       "unknown": "The download didn't work. Try again."
     }
+  },
+  "devices": {
+    "title": "My devices",
+    "hint": "Apps that are signed in with your account. If you lose a device, revoke it here: it loses access to your files on the server.",
+    "loadError": "Your devices couldn't be loaded",
+    "confirmBody": "{{device}} loses access to your account and has to be connected again. Share links created on it stop working. Files already on the device stay there."
   },
   "search": {
     "open": "Search",

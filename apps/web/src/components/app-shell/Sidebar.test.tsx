@@ -93,3 +93,14 @@ it('stays signed in and offers a retry when signing out fails', async () => {
   expect(await screen.findByText('at /login')).toBeInTheDocument();
   expect(logout).toHaveBeenCalledTimes(2);
 });
+
+it('opens "My devices" from the user menu and closes the navigation sheet', async () => {
+  const onNavigate = vi.fn();
+  const Where = () => <p>at {useLocation().pathname}</p>;
+  const q = testQueryClient();
+  render(<ThemeProvider><q.wrapper><MemoryRouter initialEntries={['/recent']}><Sidebar onNavigate={onNavigate} /><Where /></MemoryRouter></q.wrapper></ThemeProvider>);
+  fireEvent.keyDown(screen.getByRole('button', { name: /Kim/ }), { key: 'Enter' });
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'My devices' }));
+  expect(await screen.findByText('at /devices')).toBeInTheDocument();
+  expect(onNavigate).toHaveBeenCalled();
+});

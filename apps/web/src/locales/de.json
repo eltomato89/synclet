@@ -49,6 +49,7 @@
     "recent": "Zuletzt",
     "shared": "Freigaben",
     "trash": "Papierkorb",
+    "devices": "Meine Geräte",
     "storageUsed": "{{used}} belegt",
     "storageOf": "{{used}} von {{quota}} belegt",
     "storage": "Speicher",
@@ -563,6 +564,12 @@
       "network": "Keine Verbindung zum Server. Prüfe deine Internetverbindung und versuch es erneut.",
       "unknown": "Der Download hat nicht geklappt. Versuch es erneut."
     }
+  },
+  "devices": {
+    "title": "Meine Geräte",
+    "hint": "Apps, die mit deinem Konto angemeldet sind. Wenn du ein Gerät verlierst, widerrufe es hier: Es verliert den Zugriff auf deine Dateien auf dem Server.",
+    "loadError": "Deine Geräte konnten nicht geladen werden",
+    "confirmBody": "{{device}} verliert den Zugriff auf dein Konto und muss neu verbunden werden. Auf ihm erstellte Freigabelinks funktionieren nicht mehr. Dateien, die schon auf dem Gerät liegen, bleiben dort."
   },
   "search": {
     "open": "Suchen",
