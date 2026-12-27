@@ -9,6 +9,7 @@ All settings go into `.env` next to `compose.yml` (in a checkout: `deploy/.env`,
 | `SYNCLET_VERSION` | `latest` | Image tag of `synclet-server` and `synclet-web`: a release such as `1.2.3` (recommended), `1.2`, `latest` or `edge`; see [Updating](installation.md#updating). Not used by source builds. |
 | `SYNCLET_DATA` | (required) | Host folder with your files. Each user gets a subfolder named like the username. |
 | `SYNCLET_META` | (required) | Host folder for trash and other metadata. Must exist, be writable by `PUID:PGID` and live outside `SYNCLET_DATA`. |
+| `SYNCLET_TEAMS` | `./teams` next to `compose.yml` | Host folder with the team folders (one subfolder per team space). Must exist before the first start and be writable by `PUID:PGID`: a folder Docker creates itself is owned by root, and creating team folders then fails. |
 | `POSTGRES_PASSWORD` | (required) | Database password; URL-safe characters only (`openssl rand -hex 24`). |
 | `PUID` / `PGID` | `1000` / `1000` | User and group the server runs as; must own your files (`id -u` / `id -g`). |
 | `SYNCLET_PORT` | `8080` | Host port for HTTP. `127.0.0.1:8080` publishes it on loopback only (recommended behind an outer proxy on the same host). |
@@ -38,8 +39,11 @@ All settings go into `.env` next to `compose.yml` (in a checkout: `deploy/.env`,
 | `SYNCLET_UPDATE_CHECK` | `on` | The server asks `api.github.com` for the latest release (at most every 12 hours, only while an admin uses the web app). GitHub sees the server's public IP address and the installed version (in the User-Agent); nothing else is sent. The admin area then shows when an update is available. `off` makes no outbound request at all. Development builds (`edge`, source builds) are never checked. |
 | `SYNCLET_UPDATE_REPO` | `eltomato89/synclet` | Repository (`owner/repo`) whose GitHub releases the update check compares against, for forks. |
 | `COMPOSE_PROFILES` | (empty) | `office` starts the Euro-Office Document Server container; see [Office](office.md#office-euro-office-editing). |
+| `COMPOSE_FILE` | `compose.yml` | Compose files used by every `docker compose` command: `compose.yml:compose.office.yml` puts the Document Server on its own subdomain; see [Office](office.md#office-euro-office-editing). |
 | `OFFICE_JWT_SECRET` | (empty) | Shared JWT secret with the Document Server (`openssl rand -hex 32`), at least 32 characters; with a shorter one the server does not start. Set = office editing on (and `/documentserver` routed by Caddy); empty = off. |
 | `OFFICE_TAG` | `latest` | Image tag of `ghcr.io/euro-office/documentserver`; pin it in production. |
+| `OFFICE_AUTOSAVE` | `true` | `true` writes unsaved edits of open documents to the file regularly, `false` only when the last editor closes or someone clicks Save. Must be exactly `true` or `false` (it is inserted into a JSON file; `on`/`off` break the Document Server's configuration). |
+| `OFFICE_AUTOSAVE_INTERVAL` | `5m` | Interval of that regular save, e.g. `1m` or `30m`. |
 | `SYNCLET_OFFICE_WELCOME` | (empty) | `on` serves the Document Server's welcome, example and admin pages below `/documentserver` (404 by default). |
 | `SYNCLET_OFFICE_PUBLIC_URL` | `${SYNCLET_PUBLIC_URL}/documentserver` | Browser-facing URL of the Document Server, without trailing slash. Whenever set, Caddy also adds its origin to the Synclet site's CSP (not needed for the same-origin default). With `compose.office.yml`: the `https://` URL of the office subdomain (required there). |
 | `SYNCLET_OFFICE_SITE_ADDRESS` | (empty) | `compose.office.yml` only: Caddy site address of the office subdomain (domain, or `http://...` behind a TLS-terminating proxy). Required there. |
