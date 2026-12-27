@@ -36,3 +36,26 @@ describe('publicPreviewSource', () => {
     expect(publicPreviewSource(TOKEN, { ...entry, name: 'x.svg', mime: 'image/svg+xml' }, true).rasterSafe).toBe(false);
   });
 });
+
+describe('same rule as the server', () => {
+  it('classifies every extension the server knows like the server', async () => {
+    // Not a static import: the web app is also built without the server's sources next to it.
+    const path = `${(import.meta as unknown as { dirname: string }).dirname}/../../../../server/src/derivatives/preview-kind.ts`;
+    const server = await import(/* @vite-ignore */ path) as {
+      previewKind: typeof previewKind; codeLanguage(name: string): string | undefined;
+    } & Record<string, unknown>;
+    const exts = Object.entries(server).flatMap(([k, v]) => (k.endsWith('_EXTS') ? v as string[] : []));
+    expect(exts.length).toBeGreaterThan(50);
+    for (const e of [...exts, 'zip', 'mjs', 'ico', '']) {
+      for (const mime of [null, 'text/plain', 'text/markdown', 'text/css', 'application/pdf', 'video/ogg', 'audio/ogg', 'image/x-icon', 'image/svg+xml']) {
+        const name = `x.${e}`;
+        expect([e, mime, previewKind(name, mime)]).toEqual([e, mime, server.previewKind(name, mime)]);
+      }
+      expect([e, publicPreviewSource(TOKEN, { id: 'f_1', name: `x.${e}`, size: 1, mime: null }, true).language]).toEqual([e, server.codeLanguage(`x.${e}`)]);
+    }
+  });
+
+  it('loads BMP only as a thumbnail, as for signed-in users', () => {
+    expect(publicPreviewSource(TOKEN, { id: 'f_1', name: 'x.bmp', size: 1, mime: 'image/bmp' }, true).rasterSafe).toBe(false);
+  });
+});

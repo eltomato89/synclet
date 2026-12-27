@@ -48,12 +48,10 @@ export interface TusUpload {
 export interface UploadTransport {
   /** tus `Upload` constructor. */
   Upload: new (file: File, options: tus.UploadOptions) => TusUpload;
-  /** `tus.isSupported`; false falls back to one raw POST per file. */
-  supported: boolean;
   /** Pause before asking again when the "publish again" PATCH answered 423/5xx (ms). */
   publishRetryMs?: number;
 }
-const defaultTransport: UploadTransport = { Upload: tus.Upload, supported: tus.isSupported, publishRetryMs: 1500 };
+const defaultTransport: UploadTransport = { Upload: tus.Upload, publishRetryMs: 1500 };
 
 const statusCode = (status: number) => STATUS_CODES[status] ?? (status >= 500 ? 'server_error' : 'unknown');
 
@@ -127,9 +125,8 @@ const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms); });
 /**
  * Upload queue with at most three parallel uploads. Every file goes through tus (resumable,
  * 16 MiB chunks, automatic retries); after a page reload, uploading the same file into the same
- * folder again resumes from the server's offset (tus fingerprints in localStorage). Browsers
- * without tus support fall back to one raw POST per file. A 401 refreshes the session and
- * retries; if that does not help the task fails with `unauthorized`.
+ * folder again resumes from the server's offset (tus fingerprints in localStorage). A 401
+ * refreshes the session and retries; if that does not help the task fails with `unauthorized`.
  */
 export class UploadQueue {
   private tasks: UploadTask[] = [];
@@ -293,8 +290,7 @@ export class UploadQueue {
   private start(t: UploadTask) {
     if (this.maxBytes > 0 && t.file.size > this.maxBytes) { this.fail(t, 'too_large'); return; }
     t.status = 'uploading';
-    if (this.transport.supported) this.startTus(t);
-    else this.startRaw(t);
+    this.startTus(t);
   }
 
   // ---- tus ------------------------------------------------------------------------------------
@@ -445,49 +441,6 @@ export class UploadQueue {
       if (attempt < PUBLISH_ATTEMPTS) await sleep(this.transport.publishRetryMs ?? 0);
     }
     return lastCode;
-  }
-
-  // ---- raw POST fallback ----------------------------------------------------------------------
-
-  private startRaw(t: UploadTask, refreshed = false) {
-    t.status = 'uploading';
-    const xhr = new XMLHttpRequest();
-    this.aborts.set(t.id, () => xhr.abort());
-    const qs = `parentId=${encodeURIComponent(t.parentId)}&name=${encodeURIComponent(t.file.name)}&onConflict=rename`;
-    xhr.open('POST', `/api/sync/v1/items/upload?${qs}`);
-    const tok = this.token();
-    if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.setRequestHeader('X-Synclet-Modified-At', new Date(t.file.lastModified).toISOString());
-    xhr.upload.onprogress = (e) => { t.progress = e.total ? e.loaded / e.total : 0; this.emit(); };
-    xhr.onload = () => {
-      this.aborts.delete(t.id);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          this.succeed(t, JSON.parse(xhr.responseText) as SyncItem);
-        } catch {
-          this.fail(t, 'server_error'); // 2xx with an unexpected body (proxy page, truncated response)
-        }
-      } else if (xhr.status === 401 && !refreshed && this.refresh) {
-        t.progress = 0;
-        void this.refresh().then((ok) => {
-          if (!this.alive(t)) return; // cancelled meanwhile
-          if (ok) this.startRaw(t, true); else this.fail(t, 'unauthorized');
-          this.pump();
-        }, () => {
-          // Transient refresh failure (network/5xx): fail the task instead of leaving it stuck in `uploading`.
-          if (!this.alive(t)) return;
-          this.fail(t, 'network');
-          this.pump();
-        });
-        return;
-      } else {
-        this.fail(t, bodyCode(xhr.responseText) ?? STATUS_CODES[xhr.status] ?? 'unknown');
-      }
-      this.pump();
-    };
-    xhr.onerror = () => { this.aborts.delete(t.id); this.fail(t, 'network'); this.pump(); };
-    xhr.send(t.file);
   }
 }
 

@@ -1,52 +1,9 @@
-import type { SyncItem } from '@synclet/shared';
-import type { DetailedError, HttpRequest, HttpResponse, PreviousUpload, UploadOptions } from 'tus-js-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FakeUpload, httpError, item, itemResponse, request, response, TUS } from '@/test/tus';
 import {
-  clearUploadFingerprints, itemFromResponse, tokenExpiry, TUS_CHUNK_SIZE, TUS_ENDPOINT, TUS_RETRY_DELAYS, type UploadTransport, UploadQueue,
+  clearUploadFingerprints, itemFromResponse, tokenExpiry, TUS_CHUNK_SIZE, TUS_ENDPOINT, TUS_RETRY_DELAYS, UploadQueue,
 } from './uploads';
 
-const item = (id = 'f_1', name = 'a.txt') => ({ id, name }) as SyncItem;
-
-function response(status: number, body = '', headers: Record<string, string> = {}): HttpResponse {
-  return {
-    getStatus: () => status,
-    getHeader: (h: string) => Object.entries(headers).find(([k]) => k.toLowerCase() === h.toLowerCase())?.[1],
-    getBody: () => body,
-    getUnderlyingObject: () => null,
-  };
-}
-const itemResponse = (it: SyncItem, status = 200) => response(status, JSON.stringify(it), { 'X-Synclet-Item': it.id });
-
-function request(method = 'PATCH'): HttpRequest & { headers: Record<string, string> } {
-  const headers: Record<string, string> = {};
-  return {
-    headers,
-    getMethod: () => method, getURL: () => '', setHeader: (k, v) => { headers[k] = v; }, getHeader: (k) => headers[k],
-    setProgressHandler: () => {}, send: () => Promise.reject(new Error('unused')), abort: () => Promise.resolve(), getUnderlyingObject: () => null,
-  };
-}
-function httpError(status: number, body = ''): DetailedError {
-  return Object.assign(new Error(`HTTP ${status}`), { originalRequest: request(), originalResponse: status ? response(status, body) : null, causingError: null });
-}
-
-/** Stand-in for tus.Upload: records options and lets the test drive the callbacks. */
-class FakeUpload {
-  static instances: FakeUpload[] = [];
-  static previous: PreviousUpload[] = [];
-  url: string | null = null;
-  started = false;
-  resumedFrom: PreviousUpload | null = null;
-  aborted: boolean | undefined;
-  constructor(readonly file: File, readonly options: UploadOptions) { FakeUpload.instances.push(this); }
-  start() { this.started = true; }
-  abort(terminate?: boolean) { this.aborted = !!terminate; return Promise.resolve(); }
-  findPreviousUploads() { return Promise.resolve(FakeUpload.previous); }
-  resumeFromPreviousUpload(p: PreviousUpload) { this.resumedFrom = p; this.url = p.uploadUrl; }
-  /** Runs onShouldRetry like tus-js-client would and reports its verdict. */
-  shouldRetry(err: DetailedError) { return this.options.onShouldRetry!(err, 0, this.options); }
-}
-
-const TUS: UploadTransport = { Upload: FakeUpload as unknown as UploadTransport['Upload'], supported: true, publishRetryMs: 0 };
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const file = (name = 'a.txt', size = 4) => new File(['x'.repeat(size)], name, { type: 'text/plain', lastModified: Date.UTC(2024, 0, 2) });
 
@@ -158,6 +115,47 @@ describe('UploadQueue over tus', () => {
     await flush();
     expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'unauthorized' });
     expect(refresh).toHaveBeenCalledOnce();
+  });
+
+  it('rejects files above the upload limit without sending them', async () => {
+    const { q } = setup();
+    q.setMaxUploadBytes(3);
+    const ups = await started(q, [file('big.bin', 4), file('ok.txt', 2)]);
+    expect(ups.map((u) => u.file.name)).toEqual(['ok.txt']);
+    expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'too_large' });
+  });
+
+  it('maps conflicts to the conflict status and non-JSON errors by HTTP status', async () => {
+    const { q } = setup();
+    const [a, b] = await started(q, [file('a.txt'), file('b.txt')]);
+    a.options.onError!(httpError(409, JSON.stringify({ code: 'name_conflict' })));
+    b.options.onError!(httpError(413, '<html>too big</html>'));
+    await flush();
+    expect(q.snapshot().map((t) => [t.status, t.error])).toEqual([['conflict', 'name_conflict'], ['error', 'too_large']]);
+  });
+
+  it('a failed and a cancelled upload free their slots for waiting files', async () => {
+    const { q } = setup();
+    const ups = await started(q, [file('1'), file('2'), file('3'), file('4'), file('5')]);
+    ups[0].options.onError!(httpError(0));
+    await flush();
+    expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'network' });
+    expect(ups).toHaveLength(4);
+    q.cancel(q.snapshot()[1].id);
+    await flush();
+    expect(ups).toHaveLength(5);
+    expect(q.snapshot().map((t) => t.file.name)).toEqual(['1', '3', '4', '5']);
+  });
+
+  it('a session refresh that fails for network reasons fails the task with network and frees the slot', async () => {
+    const { q } = setup(vi.fn().mockRejectedValue(new Error('offline')));
+    const ups = await started(q, [file('1'), file('2'), file('3'), file('4')]);
+    const err = httpError(401, '{}');
+    expect(ups[0].shouldRetry(err)).toBe(true);
+    ups[0].options.onError!(err);
+    await flush();
+    expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'network' });
+    expect(ups).toHaveLength(4);
   });
 
   it('cancel terminates the upload on the server', async () => {

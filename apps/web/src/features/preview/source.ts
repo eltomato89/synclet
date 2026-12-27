@@ -36,7 +36,8 @@ export interface PreviewSource {
   loadText?(signal: AbortSignal): Promise<PreviewText>;
 }
 
-const extOf = (name: string) => {
+/** Lower-case extension without the dot, '' if there is none. */
+export const extOf = (name: string) => {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 };

@@ -6,7 +6,6 @@
     "rename": "Umbenennen",
     "move": "Verschieben",
     "download": "Herunterladen",
-    "comingSoon": "Bald",
     "loading": "Wird geladen …",
     "showPassword": "Passwort anzeigen",
     "hidePassword": "Passwort verbergen",
@@ -76,7 +75,6 @@
     "unavailable": "Nicht verfügbar",
     "unavailableTitle": "Dieser Bereich ist nicht verfügbar",
     "unavailableBody": "Der Speicherort ist gerade nicht erreichbar. Bitte versuche es später noch einmal oder wende dich an die Administration.",
-    "space": "Bereich",
     "readOnlyMenu": "Nur lesen – hier kannst du nichts ablegen"
   },
   "files": {
