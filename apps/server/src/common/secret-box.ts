@@ -30,8 +30,9 @@ export class SecretBox {
 
   /** Throws on malformed input, wrong purpose/aad or a different secret. */
   open(sealed: string, purpose: string, aad: string = purpose): string {
-    const [iv, ct, tag] = sealed.split('.').map((p) => Buffer.from(p, 'base64url'));
-    if (!iv || !ct || !tag || iv.length !== 12 || tag.length !== 16) throw new Error('malformed sealed value');
+    const parts = sealed.split('.').map((p) => Buffer.from(p, 'base64url'));
+    const [iv, ct, tag] = parts;
+    if (parts.length !== 3 || iv.length !== 12 || tag.length !== 16) throw new Error('malformed sealed value');
     const decipher = createDecipheriv('aes-256-gcm', this.key(purpose), iv);
     decipher.setAAD(Buffer.from(aad, 'utf8'));
     decipher.setAuthTag(tag);

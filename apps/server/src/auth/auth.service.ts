@@ -143,15 +143,16 @@ export class AuthService {
     throw new SyncError('unauthorized');
   }
 
-  async logout(raw: string | undefined) {
-    if (!raw) return;
-    await this.revokeByHash(hashToken(raw));
+  /** False when the token belongs to no session. */
+  async logout(raw: string | undefined): Promise<boolean> {
+    return !!raw && this.revokeByHash(hashToken(raw));
   }
 
-  /** Ends the login a refresh token (known only by its hash) belongs to: its session and those rotated from it (idempotent). */
-  async revokeByHash(tokenHash: string) {
+  /** Ends the login a refresh token (known only by its hash) belongs to: its session and those rotated from it (idempotent). False when there is none. */
+  async revokeByHash(tokenHash: string): Promise<boolean> {
     const session = await this.prisma.session.findUnique({ where: { tokenHash }, select: { id: true, familyId: true } });
     if (session) await this.revokeFamily(session, 'logout');
+    return !!session;
   }
 
   /** Also flips recently rotated tokens of the family, so none of them passes as a concurrent refresh any more. */

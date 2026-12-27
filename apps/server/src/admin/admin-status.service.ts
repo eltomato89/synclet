@@ -90,6 +90,7 @@ export class AdminStatusService {
     try {
       const res = await fetch(`${this.config.officeInternalUrl.replace(/\/+$/, '')}/healthcheck`, { signal: AbortSignal.timeout(2_000) });
       value = res.ok;
+      await res.body?.cancel(); // unread, it would keep the connection until garbage collection
     } catch {
       value = false;
     }

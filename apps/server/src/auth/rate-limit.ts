@@ -58,6 +58,8 @@ export class RateLimits {
   readonly login = new RateLimiter({ capacity: 10, refillPerSec: 1 / 30 });
   /** Per normalized login, whatever the number of clients: 20 burst, one more per 60 s; a success resets it. */
   readonly account = new RateLimiter({ capacity: 20, refillPerSec: 1 / 60 });
+  /** Per client IP, refresh cookies the server does not know (`/auth/refresh`, `/auth/logout`): 60 burst, one more per s. */
+  readonly unknownSession = new RateLimiter({ capacity: 60, refillPerSec: 1 });
   /** (client IP + login) pairs that signed in, most recent last: guessing from elsewhere never locks them out. */
   private readonly known = new Map<string, true>();
 
@@ -89,6 +91,16 @@ export class RateLimits {
   /** Throws 429 rate_limited (and sets Retry-After) when the per-IP bucket is empty. `ip` is an `ipKey()`. */
   takeIp(ip: string, reply: FastifyReply): void {
     if (!this.ip.take(ip)) throw this.limited(this.ip, ip, reply);
+  }
+
+  /**
+   * Guards the session lookup of a refresh cookie, or throws 429 (the browser keeps its cookie and
+   * tries again later). Call `unknown()` when the token was refused: valid ones are never counted, so
+   * many people or tabs behind one address do not use up anything.
+   */
+  sessionToken(ip: string, reply: FastifyReply): { unknown(): void } {
+    if (this.unknownSession.retryAfterSec(ip) > 0) throw this.limited(this.unknownSession, ip, reply);
+    return { unknown: () => { this.unknownSession.take(ip); } };
   }
 
   limited(limiter: RateLimiter, key: string, reply: FastifyReply): SyncError {

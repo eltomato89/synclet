@@ -166,6 +166,18 @@ describe('SSO', () => {
       expect((await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } })).oidcClientSecretEnc).toBeNull();
     });
 
+    it('a stored client secret that cannot be decrypted is reported when OIDC changes, not dropped', async () => {
+      await enableOidc();
+      await ctx.prisma.authSettings.update({ where: { id: 1 }, data: { oidcClientSecretEnc: 'AAAA.BBBB.CCCC' } });
+      const res = await putSso({ oidc: { clientId: 'other' } });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().message).toMatch(/client secret/);
+      expect(await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } })).toMatchObject({ oidcClientId: 'synclet', oidcClientSecretEnc: 'AAAA.BBBB.CCCC' });
+      // Entering it again repairs it; switching OIDC off works without it.
+      expect((await putSso({ oidc: { enabled: false } })).statusCode).toBe(200);
+      expect((await putSso({ oidc: { enabled: true, clientSecret: idp.clientSecret } })).statusCode).toBe(200);
+    });
+
     it('a failing discovery blocks enabling; the test endpoint reports it', async () => {
       const dead = 'http://127.0.0.1:9'; // discard port: connection refused
       const res = await putSso({ oidc: { enabled: true, issuer: dead, clientId: 'synclet' } });

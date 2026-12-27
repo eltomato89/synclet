@@ -215,7 +215,10 @@ export class SsoSettingsService {
       if (!clientId) throw bad('OIDC needs a client id');
       const changed = !cur.oidcEnabled || issuer !== cur.oidcIssuer || clientId !== cur.oidcClientId || clientSecretEnc !== undefined;
       if (changed) {
-        const secret = clientSecretEnc === undefined ? await this.openClientSecret(cur.oidcClientSecretEnc).catch(() => null) : o.clientSecret || null;
+        const secret = clientSecretEnc === undefined ? await this.openClientSecret(cur.oidcClientSecretEnc).catch((e) => {
+          this.log.error(`the stored OIDC client secret cannot be decrypted: ${errorMessage(e)}`);
+          throw bad('the stored OIDC client secret cannot be decrypted; enter it again');
+        }) : o.clientSecret || null;
         try {
           await discoverOidc({ issuer, clientId, clientSecret: secret }, this.config.ssoAllowHttpIssuer);
         } catch (e) {
