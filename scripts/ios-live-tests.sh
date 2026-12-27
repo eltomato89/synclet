@@ -45,9 +45,11 @@ TAG=ioslive-$$
 USER_NAME=ioslive
 PASSWORD='correct horse battery staple'
 WORK=$(mktemp -d)
+SLEEP_PID=
 UDID=
 TEAM_NAME=UITeam
 mkdir -p "$WORK/files" "$WORK/meta" "$WORK/teams"
+# Loopback only: the throwaway stack (known password, test tokens) must not be reachable from the network.
 cat > "$WORK/.env" <<ENV
 SYNCLET_SETUP_TOKEN=script-setup-token
 SYNCLET_DATA=$WORK/files
@@ -56,8 +58,8 @@ SYNCLET_TEAMS=$WORK/teams
 PUID=$(id -u)
 PGID=$(id -g)
 POSTGRES_PASSWORD=ioslive
-SYNCLET_PORT=$PORT
-SYNCLET_TLS_PORT=$TLS_PORT
+SYNCLET_PORT=127.0.0.1:$PORT
+SYNCLET_TLS_PORT=127.0.0.1:$TLS_PORT
 SYNCLET_SITE_ADDRESS=:80
 SYNCLET_PUBLIC_URL=http://localhost:$PORT
 SYNCLET_VERSIONS=on
@@ -76,6 +78,7 @@ YML
 DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/compose.yml" -f "$ROOT/deploy/compose.build.yml" -f "$WORK/compose.ioslive.yml" --env-file "$WORK/.env")
 cleanup() {
   local rc=$?
+  if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] && [ "${IOSLIVE_LOGS:-0}" = 1 ]; then "${DC[@]}" logs --tail 200 server worker 2>/dev/null || true; fi
   if [ -n "$UDID" ]; then
     xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
@@ -114,7 +117,9 @@ USER_ID=$(jq -r .user.id <<<"$SETUP")
 # the admin spaces API (404) only skips this; the team space UI test then skips itself (no
 # TEST_RUNNER_SYNCLET_UITEST_TEAM). Admin kind `team` = Sync API kind `shared`.
 TEAM=
-if [ "$(curl -s -o /dev/null -w '%{http_code}' "$B/admin/spaces" -H "authorization: Bearer $ACCESS")" = 200 ]; then
+SPACES_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$B/admin/spaces" -H "authorization: Bearer $ACCESS") || true
+[ "$SPACES_STATUS" = 200 ] || [ "$SPACES_STATUS" = 404 ] || fail "GET /api/admin/spaces answered $SPACES_STATUS"
+if [ "$SPACES_STATUS" = 200 ]; then
   TEAM_ID=$(curl -fsS -XPOST "$B/admin/spaces" -H "authorization: Bearer $ACCESS" -H 'content-type: application/json' \
     -d "{\"name\":\"$TEAM_NAME\",\"members\":[{\"kind\":\"user\",\"id\":\"$USER_ID\",\"role\":\"write\"}]}" \
     | jq -r '.id // empty') || fail "creating the team folder $TEAM_NAME failed"
@@ -145,7 +150,8 @@ if [ "$MODE" = "--serve" ]; then
    stop/start the server: docker compose -p $PROJECT stop server / start server
    Ctrl-C removes the stack.
 INFO
-  while true; do sleep 3600; done
+  # sleep in the background + wait: the INT/TERM trap runs at once, not only after the sleep.
+  while true; do sleep 3600 & SLEEP_PID=$!; wait "$SLEEP_PID"; done
 fi
 
 if [ "$MODE" = all ] || [ "$MODE" = --kit ]; then

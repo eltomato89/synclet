@@ -29,7 +29,8 @@ docker run --rm ${NET[@]+"${NET[@]}"} -e TEST_DATABASE_URL="$URL" -e CI=true -e 
   # As the unprivileged "node" user like the server image (PUID): root ignores file permissions,
   # so the permission tests (e.g. a read-only versions dir) would have to skip.
   chown -R node:node /src
-  su node -s /bin/bash -c "set -euo pipefail; export TEST_DATABASE_URL=\"$TEST_DATABASE_URL\" CI=true
+  # su keeps the environment (TEST_DATABASE_URL, CI): nothing is spliced into the command.
+  su node -s /bin/bash -c "set -euo pipefail
     cd /src && pnpm install --frozen-lockfile >/dev/null
     cd apps/server && pnpm prisma generate >/dev/null && pnpm test"
 ' 2>&1 | tee "$LOG"

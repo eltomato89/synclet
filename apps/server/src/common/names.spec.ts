@@ -6,7 +6,8 @@ const d = (s: number) => new Date(2026, 0, 1, 0, 0, s);
 
 describe('names', () => {
   it('nameKey folds case and unicode normalization', () => {
-    expect(nameKey('Äpfel.TXT')).toBe(nameKey('äpfel.txt'.replace('ä', 'Ä')));
+    expect(nameKey('Äpfel.TXT')).toBe('\u00e4pfel.txt'); // precomposed (NFC)
+    expect(nameKey('A\u0308pfel.TXT')).toBe('\u00e4pfel.txt'); // decomposed (NFD), as macOS writes it
     expect(nameKey('Report.PDF')).toBe('report.pdf');
   });
 

@@ -1,11 +1,11 @@
 import { Test } from '@nestjs/testing';
-import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
+import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { mkdir, mkdtemp, rm, writeFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { AppModule } from '../src/app.module';
-import { configureApp } from '../src/bootstrap';
+import { configureApp, httpAdapter } from '../src/bootstrap';
 import { AppConfig, loadConfig } from '../src/config';
 import { PrismaService } from '../src/prisma/prisma.service';
 import type { IndexSpace, IndexUser } from '../src/common/types';
@@ -34,7 +34,7 @@ export async function createTestApp(overrides: Partial<AppConfig> = {}): Promise
   const storageRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-storage-'));
   const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, setupToken: TEST_SETUP_TOKEN, background: false, updateCheck: false, ...overrides };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();
-  const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter({ trustProxy: config.trustProxy }));
+  const app = moduleRef.createNestApplication<NestFastifyApplication>(httpAdapter(config));
   await configureApp(app);
   // Specs that are not about the setup token leave it out of their POST /api/setup.
   app.getHttpAdapter().getInstance().addHook('preHandler', async (req) => {

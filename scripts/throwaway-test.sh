@@ -29,18 +29,31 @@ SYNCLET_TEAMS=$TEAMS
 PUID=$(id -u)
 PGID=$(id -g)
 POSTGRES_PASSWORD=throwaway
-SYNCLET_PORT=$PORT
-SYNCLET_TLS_PORT=$TLS_PORT
+SYNCLET_PORT=127.0.0.1:$PORT
+SYNCLET_TLS_PORT=127.0.0.1:$TLS_PORT
 SYNCLET_SITE_ADDRESS=:80
 SYNCLET_SCAN_INTERVAL=${SYNCLET_THROWAWAY_SCAN_INTERVAL:-10}
 SYNCLET_VERSIONS=on
 EOF
-DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/compose.yml" -f "$ROOT/deploy/compose.build.yml" --env-file "$ENV")
+# Images tagged per run, so parallel runs and the dev images (synclet/*:dev) never collide.
+TAG=throwaway-$$
+cat > "$WORK/compose.throwaway.yml" <<YML
+services:
+  server:
+    image: synclet-throwaway/server:$TAG
+  worker:
+    image: synclet-throwaway/server:$TAG
+    pull_policy: never
+  caddy:
+    image: synclet-throwaway/caddy:$TAG
+YML
+DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/compose.yml" -f "$ROOT/deploy/compose.build.yml" -f "$WORK/compose.throwaway.yml" --env-file "$ENV")
 STARTED=0
 cleanup() {
   local rc=$?
   if [ "$rc" -ne 0 ] && [ "$STARTED" = 1 ]; then "${DC[@]}" logs --tail 80 server 2>/dev/null || true; fi
   "${DC[@]}" down -v >/dev/null 2>&1 || true
+  docker image rm "synclet-throwaway/server:$TAG" "synclet-throwaway/caddy:$TAG" >/dev/null 2>&1 || true
   rm -rf "$WORK"
   exit "$rc"
 }
@@ -79,7 +92,7 @@ poll() { poll_for 60 "$@"; }
 # what a host `mv` is on a Linux server. SYNCLET_THROWAWAY_HOST_MV=1 forces the host `mv`.
 ext_mv() {
   if [ "$(uname -s)" = Darwin ] && [ "${SYNCLET_THROWAWAY_HOST_MV:-0}" != 1 ]; then
-    docker run --rm --user "$(id -u):$(id -g)" --entrypoint mv -v "$FILES:/d" synclet/server:dev "/d/$1" "/d/$2"
+    docker run --rm --user "$(id -u):$(id -g)" --entrypoint mv -v "$FILES:/d" "synclet-throwaway/server:$TAG" "/d/$1" "/d/$2"
   else
     mv "$FILES/$1" "$FILES/$2"
   fi
@@ -245,7 +258,8 @@ FAM_DIR=$(mkfolder "$FAM_ROOT" Fotos)
 [ "$(cat "$TEAMS/Familie/plan.txt" 2>/dev/null)" = plan ] || fail "team file not on disk in /teams"
 [ -d "$TEAMS/Familie/Fotos" ] || fail "team subfolder not on disk in /teams"
 [ "$(child_id "$FAM_ROOT" plan.txt)" = "$FAM_FILE" ] || fail "team file not listed"
-VORH_ID=$(poll "pre-existing team folder to be discovered" bash -c "curl -fsS -H 'authorization: Bearer $TOKEN' '$B/admin/spaces' | jq -r '.[] | select(.name==\"Vorhanden\") | .id'")
+space_id() { api "$B/admin/spaces" | jq -r --arg n "$1" '.[] | select(.name==$n) | .id'; }
+VORH_ID=$(poll "pre-existing team folder to be discovered" space_id Vorhanden)
 api -XPATCH "$B/admin/spaces/$VORH_ID" -H 'content-type: application/json' -d "{\"members\":$(members)}" >/dev/null
 VORH_ROOT=$(poll "Vorhanden in the account's spaces" team_root Vorhanden)
 [ -n "$(poll "alt.txt of the pre-existing team folder" child_id "$VORH_ROOT" alt.txt)" ] || fail "pre-existing team file not indexed"
