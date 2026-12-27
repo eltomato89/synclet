@@ -1,9 +1,10 @@
 import type { AuthResponse, LoginMethods, PublicUser, SetupStatus } from '@synclet/shared';
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  api, broadcastLogin, broadcastLogout, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setAccessToken,
+  api, broadcastLogin, broadcastLogout, endSession, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setAccessToken,
 } from './api';
-import { clearUploadFingerprints } from '@/features/files/uploads';
+import { forgetUserData } from './session-teardown';
 
 /** `error`: the server could not be reached (or failed) while checking the session; offer a retry. */
 type Status = 'loading' | 'anonymous' | 'authenticated' | 'needs-setup' | 'error';
@@ -11,6 +12,7 @@ interface AuthCtx {
   user: PublicUser | null;
   status: Status;
   login(login: string, password: string): Promise<void>;
+  /** Rejects when the server could not end the session: the user is then still signed in. */
   logout(): Promise<void>;
   completeSetup(input: { setupToken: string; username: string; displayName: string; email?: string; password: string }): Promise<void>;
   /** Re-runs the initial session check (after `error`, or when setup turned out to be done already). */
@@ -55,11 +57,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<PublicUser | null>(null);
   const [status, setStatus] = useState<Status>('loading');
   const [attempt, setAttempt] = useState(0);
+  const qc = useQueryClient();
+  const userId = useRef<string | null>(null);
   const accept = useCallback((r: AuthResponse | null) => {
+    const next = r?.user.id ?? null;
+    // Before the token is dropped: cancelled uploads still tell the server to discard their data.
+    if (userId.current !== null && userId.current !== next) forgetUserData(qc);
+    userId.current = next;
     setAccessToken(r?.accessToken ?? null);
     setUser(r?.user ?? null);
     setStatus(r ? 'authenticated' : 'anonymous');
-  }, []);
+  }, [qc]);
 
   useEffect(() => {
     const off = onAuthChange(accept);
@@ -87,8 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     user, status,
     login: async (login, password) => establish(await api<AuthResponse>('/auth/login', { method: 'POST', json: { login, password } })),
     logout: async () => {
-      await api('/auth/logout', { method: 'POST' }).catch(() => {});
-      clearUploadFingerprints();
+      await endSession();
       accept(null);
       broadcastLogout();
     },
