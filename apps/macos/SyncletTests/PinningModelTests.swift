@@ -14,6 +14,8 @@ final class FakeOfflineContent: OfflineContentManaging, @unchecked Sendable {
     var bytes: [String: Int64] = [:]
     /// Ids whose download request fails (once each).
     var failOnce: Set<String> = []
+    /// Ids whose download request always fails.
+    var failAlways: Set<String> = []
     /// `ensureDownloaded` waits this long (cancellable).
     var walkDuration: Duration = .zero
     /// Called inside each `requestDownloads` (before it answers).
@@ -28,7 +30,7 @@ final class FakeOfflineContent: OfflineContentManaging, @unchecked Sendable {
         await onRequest?(ids)
         return lock.withLock {
             _requested.append(ids)
-            let failed = ids.filter { failOnce.contains($0) }
+            let failed = ids.filter { failOnce.contains($0) || failAlways.contains($0) }
             failOnce.subtract(failed)
             return failed
         }
@@ -94,8 +96,10 @@ final class PinningModelTests: XCTestCase {
         let posted = posted!
         return PinningModel(accounts: harness.accounts, content: content,
                             makeStore: { PinStore(stateDir: directory.accountDirectory(key: $0.key), post: { posted.record($0) }) },
-                            debounce: .zero, retryDelay: .zero)
+                            debounce: .zero, retryDelay: .zero, requeueDelay: requeueDelay)
     }
+
+    private var requeueDelay: @Sendable (Int) -> Duration = { _ in .seconds(3600) }
 
     private static func folder(_ id: String, _ name: String, parent: String = "root") -> String {
         """
@@ -405,6 +409,53 @@ final class PinningModelTests: XCTestCase {
         model.handle(notification: PinStore.pinnedContentNotificationName(key16: account.key16))
         await model.waitForAnnouncements()
         XCTAssertEqual(content.requested, [["f_1", "f_2"], ["f_2"]])
+    }
+
+    /// #120: requests that fail again are kept for the next batch, also across a relaunch.
+    func testFailedDownloadRequestsStayQueued() async throws {
+        let account = try addAccount(host: "a.test", serverId: "srvA")
+        let directory = harness.manager.accounts.accountDirectory(key: account.key)
+        try PinStore(stateDir: directory).setFolder("d_f", pinned: true, space: "personal")
+        let queue = PinnedDownloadQueue(accountDirectory: directory)
+        try queue.append(["f_1", "f_2"])
+        content.failAlways = ["f_2"]
+        let model = makeModel()
+        model.pinnedContentChanged(key16: account.key16)
+        await model.waitForAnnouncements()
+        XCTAssertEqual(content.requested, [["f_1", "f_2"], ["f_2"]])
+
+        content.failAlways = []
+        let relaunched = makeModel()
+        relaunched.pinnedContentChanged(key16: account.key16)
+        await relaunched.waitForAnnouncements()
+        XCTAssertEqual(content.requested.last, ["f_2"])
+        XCTAssertEqual(try queue.drain(), PinnedDownloadQueue.Batch())
+    }
+
+    /// The next batch comes by itself; after some failed ones deleted files are dropped and the others reported.
+    func testFilesThatKeepFailingAreReported() async throws {
+        let account = try addAccount(host: "a.test", serverId: "srvA")
+        let directory = harness.manager.accounts.accountDirectory(key: account.key)
+        try PinStore(stateDir: directory).setFolder("d_f", pinned: true, space: "personal")
+        let queue = PinnedDownloadQueue(accountDirectory: directory)
+        try queue.append(["f_1", "f_gone"])
+        content.failAlways = ["f_1", "f_gone"]
+        MockURLProtocol.reset { request in
+            request.path == "/api/sync/v1/items/f_1" ? .json(200, Self.file("f_1", "Bericht.pdf", size: 5))
+                : .json(404, #"{"statusCode":404,"message":"not found","code":"not_found"}"#)
+        }
+        requeueDelay = { $0 < PinningModel.roundsUntilReport ? .zero : .seconds(3600) }
+        let model = makeModel()
+        model.pinnedContentChanged(key16: account.key16)
+
+        let log = ErrorLog(container: harness.manager.accounts.directory)
+        let deadline = Date().addingTimeInterval(10)
+        while log.entries().isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        await model.waitForAnnouncements()
+        XCTAssertEqual(log.entries().map(\.fileName), ["Bericht.pdf"])
+        XCTAssertEqual(log.entries().map(\.code), ["download_failed"])
+        XCTAssertEqual(content.requested.count, 2 * PinningModel.roundsUntilReport)
+        XCTAssertEqual(try queue.drain().ids, ["f_1"], "the deleted file is not requested any more")
     }
 
     func testAnAnnouncementDuringARunningBatchLosesNoIds() async throws {

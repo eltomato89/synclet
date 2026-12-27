@@ -58,7 +58,7 @@ final class SyncProblemTests: XCTestCase {
 
     func testCodesAndMessagesInBothLanguages() {
         XCTAssertEqual(SyncProblem.Code.allCases.map(\.rawValue),
-                       ["too_large", "insufficient_storage", "invalid_name", "permission", "conflict_copy"])
+                       ["too_large", "insufficient_storage", "invalid_name", "permission", "conflict_copy", "download_failed", "attachment_failed"])
         let en = TestBundles.lproj("en"), de = TestBundles.lproj("de")
         for code in SyncProblem.Code.allCases {
             let problem = SyncProblem(code: code, fileName: "a.txt", itemIdentifier: nil, detail: "a (Konflikt).txt")

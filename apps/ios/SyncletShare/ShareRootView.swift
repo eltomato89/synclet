@@ -13,6 +13,8 @@ final class ShareModel {
         case choosing
         case enqueuing
         case failed(String)
+        /// Uploads are queued, but some attachments could not be added.
+        case incomplete(String)
     }
 
     let accounts: [StoredAccount]
@@ -48,6 +50,12 @@ final class ShareModel {
         target.flatMap { target in accounts.first { $0.key == target.accountKey } }
     }
 
+    /// Uploads are queued already: the sheet can only be closed.
+    var isIncomplete: Bool {
+        if case .incomplete = phase { return true }
+        return false
+    }
+
     /// Choosing another account starts at its "My Files".
     func select(accountKey: String) {
         guard accountKey != target?.accountKey, let account = accounts.first(where: { $0.key == accountKey }) else { return }
@@ -73,19 +81,26 @@ final class ShareModel {
     }
 
     /// "Upload": copies every attachment into the queue while its file is valid, starts the
-    /// extension's own background session and completes the request.
+    /// extension's own background session and completes the request, unless attachments are
+    /// missing: then the sheet stays and names them.
     func upload() async {
         guard let target, phase == .choosing else { return }
         phase = .enqueuing
         let queue = UploadQueue(appGroup: appGroup ?? "group.tech.jensk.synclet")
-        var added = 0
-        for provider in Self.providers(of: context) {
-            if await Self.enqueue(provider, into: queue, target: target) {
-                added += 1
+        var outcome = ShareOutcome()
+        for (index, provider) in Self.providers(of: context).enumerated() {
+            guard let type = ShareNaming.uploadType(provider.registeredContentTypes) else {
+                Self.log.info("attachment without a file type skipped")
+                continue
+            }
+            if await Self.enqueue(provider, type: type, into: queue, target: target) {
+                outcome.added += 1
                 UploadSignal.post()
+            } else {
+                outcome.failed.append(provider.suggestedName ?? String(localized: "Item \(index + 1)"))
             }
         }
-        guard added > 0 else {
+        guard outcome.next != .nothingAdded else {
             phase = .failed(String(localized: "These items can’t be uploaded."))
             return
         }
@@ -96,7 +111,12 @@ final class ShareModel {
         self.uploader = uploader
         await uploader.pump()
         UploadSignal.post()
-        close()
+        if case .showFailed(let message) = outcome.next {
+            outcome.recordFailed(accountKey: target.accountKey, accounts: accountStore)
+            phase = .incomplete(message)
+        } else {
+            close()
+        }
     }
 
     // MARK: - Attachments
@@ -107,11 +127,7 @@ final class ShareModel {
 
     /// Loads the attachment as a file and enqueues it inside the callback (the URL is only valid
     /// there). The queue copies by streaming; nothing is loaded into memory.
-    private static func enqueue(_ provider: NSItemProvider, into queue: UploadQueue, target: ShareTarget) async -> Bool {
-        guard let type = ShareNaming.uploadType(provider.registeredContentTypes) else {
-            log.info("attachment without a file type skipped")
-            return false
-        }
+    private static func enqueue(_ provider: NSItemProvider, type: UTType, into queue: UploadQueue, target: ShareTarget) async -> Bool {
         let suggested = provider.suggestedName
         return await withCheckedContinuation { continuation in
             _ = provider.loadFileRepresentation(for: type, openInPlace: false) { url, _, error in
@@ -170,6 +186,11 @@ struct ShareRootView: View {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Close") { model.close() }
             }
+        } else if model.isIncomplete {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Close") { model.close() }
+                    .accessibilityIdentifier("share.close")
+            }
         } else {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { model.cancel() }
@@ -216,12 +237,15 @@ struct ShareRootView: View {
             Section {
                 Text("\(model.itemCount) items")
                     .foregroundStyle(.secondary)
-                if case .failed(let message) = model.phase {
+                switch model.phase {
+                case .failed(let message), .incomplete(let message):
                     Text(verbatim: message).foregroundStyle(.red)
+                case .choosing, .enqueuing:
+                    EmptyView()
                 }
             }
         }
-        .disabled(model.phase == .enqueuing)
+        .disabled(model.phase == .enqueuing || model.isIncomplete)
     }
 
     private var accountBinding: Binding<String> {

@@ -67,7 +67,7 @@ public final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator, @
     private let lock = NSLock()
     /// Cursor before the first page and the space of the enumerated folder (`nil` = unknown).
     private var firstPage: (space: String?, cursor: String)?
-    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private let tasks = TaskRegistry()
     /// Parallel `GET /items/:id` checks of deletions (multi-space layouts).
     static let deleteCheckConcurrency = 8
 
@@ -93,32 +93,13 @@ public final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator, @
 
     private var isWorkingSet: Bool { containerIdentifier == .workingSet }
 
-    public func invalidate() {
-        let running = lock.withLock { () -> [Task<Void, Never>] in
-            defer { tasks.removeAll() }
-            return Array(tasks.values)
-        }
-        running.forEach { $0.cancel() }
-    }
+    public func invalidate() { tasks.cancelAll() }
 
-    /// Runs `operation` as a task that `invalidate()` cancels; finished tasks are forgotten.
-    private func track(_ operation: @escaping @Sendable () async -> Void) {
-        let id = UUID()
-        lock.withLock {
-            let task = Task { [weak self] in
-                await operation()
-                self?.finish(id)
-            }
-            tasks[id] = task
-        }
-    }
-
-    private func finish(_ id: UUID) {
-        _ = lock.withLock { tasks.removeValue(forKey: id) }
-    }
+    /// Runs `operation` as a task that `invalidate()` cancels.
+    private func track(_ operation: @escaping @Sendable () async -> Void) { tasks.run(operation) }
 
     /// Number of running tasks (tests).
-    var runningTaskCount: Int { lock.withLock { tasks.count } }
+    var runningTaskCount: Int { tasks.count }
 
     // MARK: - Items
 

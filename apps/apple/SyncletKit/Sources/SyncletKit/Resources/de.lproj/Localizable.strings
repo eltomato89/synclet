@@ -29,6 +29,8 @@
 "problem.invalidName" = "Der Name ist auf dem Server nicht erlaubt.";
 "problem.permission" = "Hier nicht erlaubt – die Änderung wurde nicht übertragen.";
 "problem.conflictCopy" = "Anderswo geändert – deine Fassung wurde als „%@“ gespeichert.";
+"problem.downloadFailed" = "Konnte nicht für die Offline-Nutzung geladen werden – neuer Versuch folgt.";
+"problem.attachmentFailed" = "Konnte beim Teilen nicht hinzugefügt werden – nicht hochgeladen.";
 
 /* Name of a conflict copy: "a (Conflict MacBook 2026-10-03 12-50).txt". */
 "conflict.word" = "Konflikt";

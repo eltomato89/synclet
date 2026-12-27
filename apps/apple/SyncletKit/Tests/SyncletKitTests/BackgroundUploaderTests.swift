@@ -827,7 +827,12 @@ final class HoldingURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var responder: (@Sendable (URLRequest) -> MockResponse)?
     private var stopped = false
 
-    static func reset() { lock.withLock { held = []; started = 0; responder = nil } }
+    nonisolated(unsafe) private static var onRequest: (@Sendable () -> Void)?
+
+    /// `onRequest` is called for every request that starts.
+    static func reset(onRequest: (@Sendable () -> Void)? = nil) {
+        lock.withLock { held = []; started = 0; responder = nil; self.onRequest = onRequest }
+    }
 
     /// Answers released requests with `respond` instead of `201` + item JSON.
     static func respond(_ respond: @escaping @Sendable (URLRequest) -> MockResponse) {
@@ -845,7 +850,12 @@ final class HoldingURLProtocol: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        Self.lock.withLock { Self.held.append(self); Self.started += 1 }
+        let onRequest = Self.lock.withLock {
+            Self.held.append(self)
+            Self.started += 1
+            return Self.onRequest
+        }
+        onRequest?()
     }
 
     override func stopLoading() { Self.lock.withLock { stopped = true } }
