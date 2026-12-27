@@ -48,18 +48,19 @@ fun LoginScreen(
     vm: LoginViewModel,
     prefillServer: String?,
     loginHint: String?,
+    accountKey: String?,
     onOpenBrowser: (HttpUrl) -> Unit,
-    onDone: () -> Unit,
+    onDone: (moved: Boolean) -> Unit,
 ) {
     val state by vm.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val prefill = prefillServer?.removePrefix("https://")?.trimEnd('/').orEmpty()
     var text by rememberSaveable(prefill) { mutableStateOf(prefill) }
     val submit = {
-        if (!state.busy && text.isNotBlank()) scope.launch { vm.prepare(text, loginHint)?.let(onOpenBrowser) }
+        if (!state.busy && text.isNotBlank()) scope.launch { vm.prepare(text, loginHint, accountKey)?.let(onOpenBrowser) }
     }
 
-    LaunchedEffect(state.done) { if (state.done != null) onDone() }
+    LaunchedEffect(state.done) { if (state.done != null) onDone(state.moved) }
 
     state.question?.let { question ->
         CertificateDialog(question.certificate, question.previous, changed = false,
@@ -105,6 +106,7 @@ private fun errorText(e: Throwable): String = if (e.refusedCertificate() != null
     is LoginError.InsecureAddress -> stringResource(R.string.login_error_insecure)
     is LoginError.NotSynclet -> stringResource(R.string.login_error_not_synclet, e.host)
     is LoginError.Unreachable -> stringResource(R.string.login_error_unreachable, e.host)
+    is LoginError.AccountAtOtherAddress -> stringResource(R.string.login_error_other_address, e.host, e.account)
     is LoginError.StateMismatch -> stringResource(R.string.login_error_state)
     is LoginError.Denied -> stringResource(R.string.login_error_denied, e.reason)
     is LoginError.Expired, is LoginError.MissingCode -> stringResource(R.string.login_error_expired)

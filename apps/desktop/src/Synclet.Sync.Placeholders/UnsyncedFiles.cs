@@ -23,7 +23,7 @@ public static class UnsyncedFiles
         {
             foreach (var disk in fs.GetChildren(folder))
             {
-                var stored = state.Get(disk.Path);
+                var stored = state.Find(disk.Path);
                 if (stored is null)
                 {
                     // Also at the account level (next to the space folders): it never syncs, so it is unsynced.

@@ -35,26 +35,31 @@ class LoginViewModel(
     private val workScope: CoroutineScope? = null,
 ) : ViewModel() {
     /** The server's certificate needs the user's decision; [previous]: SHA-256 of the one accepted before. */
-    data class CertificateQuestion(val input: String, val loginHint: String?, val certificate: ServerCertificate, val previous: String?)
+    data class CertificateQuestion(val input: String, val loginHint: String?, val certificate: ServerCertificate, val previous: String?,
+        val accountKey: String? = null)
     data class State(
         val busy: Boolean = false, val error: Throwable? = null, val done: Account? = null, val question: CertificateQuestion? = null,
+        /** With [done]: the account has another address now, so whatever still uses the old one has to go. */
+        val moved: Boolean = false,
     )
     private val mutableState = MutableStateFlow(State())
     val state: StateFlow<State> = mutableState.asStateFlow()
 
     /**
      * Checks the server and returns the authorize URL to open in a Custom Tab (null + error on failure, null + question
-     * when the user has to decide about the server's certificate).
+     * when the user has to decide about the server's certificate). [accountKey]: the account to sign in to again; the
+     * address may be a new one.
      */
-    suspend fun prepare(input: String, loginHint: String?): HttpUrl? = prepare(input, loginHint, null)
+    suspend fun prepare(input: String, loginHint: String?, accountKey: String? = null): HttpUrl? =
+        prepare(input, loginHint, accountKey, null)
 
     /** The user compared the fingerprint: only exactly this certificate passes from here on. */
     suspend fun acceptCertificate(question: CertificateQuestion): HttpUrl? =
-        prepare(question.input, question.loginHint, question.certificate.sha256)
+        prepare(question.input, question.loginHint, question.accountKey, question.certificate.sha256)
 
     fun declineCertificate() { mutableState.value = State() }
 
-    private suspend fun prepare(input: String, loginHint: String?, accepted: String?): HttpUrl? {
+    private suspend fun prepare(input: String, loginHint: String?, accountKey: String?, accepted: String?): HttpUrl? {
         mutableState.value = State(busy = true)
         var pin = accepted
         return try {
@@ -62,13 +67,13 @@ class LoginViewModel(
             if (pin == null) pin = acceptedBefore(origin, loginHint)
             check.check(origin, pin)
             val pkce = Pkce.create()
-            withContext(Dispatchers.IO) { pending.save(PendingLogin(origin.toString(), pkce.verifier, pkce.state, loginHint, clock(), pin)) }
+            withContext(Dispatchers.IO) { pending.save(PendingLogin(origin.toString(), pkce.verifier, pkce.state, loginHint, clock(), pin, accountKey)) }
             mutableState.value = State()
             login.authorizeUrl(origin, pkce.challenge, pkce.state, loginHint)
         } catch (e: CancellationException) {
             throw e
         } catch (e: LoginError.UntrustedCertificate) {
-            mutableState.value = State(question = CertificateQuestion(input, loginHint, e.certificate, previous = pin))
+            mutableState.value = State(question = CertificateQuestion(input, loginHint, e.certificate, previous = pin, accountKey))
             null
         } catch (e: Exception) {
             mutableState.value = State(error = e)
@@ -100,7 +105,9 @@ class LoginViewModel(
                 // Before the one-time code is spent: if the app cannot start, nothing is left half signed in.
                 ready()
                 val tokens = login.exchangeCode(origin, code, p.verifier, p.certificate)
-                mutableState.value = State(done = accounts.completeBrowserLogin(origin, tokens, p.certificate))
+                val before = accounts.accounts.value
+                val account = accounts.completeBrowserLogin(origin, tokens, p.certificate, p.accountKey)
+                mutableState.value = State(done = account, moved = before.any { it.key == account.key && it.serverUrl != account.serverUrl })
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

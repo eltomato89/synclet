@@ -98,6 +98,12 @@ fun AccountsScreen(graph: AppGraph, onBack: () -> Unit) {
                             } else {
                                 Text(stringResource(R.string.account_signed_in))
                             }
+                            // Always there: it is also how an account gets the new address of its server.
+                            if (!account.needsSignIn || account.certificateProblem != null) {
+                                TextButton(onClick = { signInAgain(context, account) }) {
+                                    Text(stringResource(R.string.account_sign_in_required))
+                                }
+                            }
                             if (!account.origin.isHttps) {
                                 Text(stringResource(R.string.account_not_encrypted), color = MaterialTheme.colorScheme.error)
                             }
@@ -138,6 +144,7 @@ internal fun signInAgain(context: Context, account: Account) {
     context.startActivity(
         Intent(context, LoginActivity::class.java)
             .putExtra(LoginActivity.EXTRA_SERVER, account.serverUrl)
-            .putExtra(LoginActivity.EXTRA_LOGIN_HINT, account.username),
+            .putExtra(LoginActivity.EXTRA_LOGIN_HINT, account.username)
+            .putExtra(LoginActivity.EXTRA_ACCOUNT, account.key),
     )
 }

@@ -289,6 +289,16 @@ public sealed class SyncStateDbTests : IDisposable
     }
 
     [Fact]
+    public void Deleting_a_subtree_terminates_on_parent_cycles()
+    {
+        using var db = SyncStateDb.InMemory();
+        db.UpsertItems([Item("a", "b", "a", true), Item("b", "a", "b", true), Item("f", "b", "f"), Item("s", "s", "s", true), Item("x", "p", "x")]);
+        Assert.Equal(["a", "b", "f"], db.DeleteSubtree("a"));
+        Assert.Equal(["s"], db.DeleteSubtree("s"));
+        Assert.NotNull(db.GetItem("x"));
+    }
+
+    [Fact]
     public void Exclusions_roundtrip_and_go_with_their_items()
     {
         using var db = SyncStateDb.InMemory();

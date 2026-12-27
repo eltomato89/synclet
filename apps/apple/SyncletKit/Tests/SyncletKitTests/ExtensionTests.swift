@@ -867,6 +867,31 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: result.url, encoding: .utf8), "Stand 2")
     }
 
+    /// The file is loaded, but asking for the item fails: nothing stays in the temporary directory.
+    func testDownloadLeavesNoFileBehindWhenTheItemCannotBeRead() async throws {
+        MockURLProtocol.reset { request in
+            request.path.hasSuffix("/content") ? .data(200, Data("PDF".utf8), headers: ["ETag": "\"v3\"", "Content-Length": "3"])
+                : .error(503, "unavailable")
+        }
+        do {
+            _ = try await makeExtension().download("f_1", client: Fixtures.client(), progress: Progress(totalUnitCount: 100))
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path), [])
+    }
+
+    /// A file that changes faster than it loads: item and file still belong together.
+    func testDownloadThatNeverMatchesReportsTheSizeOfTheFile() async throws {
+        MockURLProtocol.reset { request in
+            request.path.hasSuffix("/content") ? .data(200, Data("PDF".utf8), headers: ["ETag": "\"v3\"", "Content-Length": "3"])
+                : .json(200, Fixtures.itemJSON(id: "f_1", version: 4, contentEtag: "v4", etag: "v4", size: 99))
+        }
+        let result = try await makeExtension().download("f_1", client: Fixtures.client(), progress: Progress(totalUnitCount: 100))
+        XCTAssertEqual(result.item.contentEtag, "v3")
+        XCTAssertEqual(result.item.size, 3)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path).count, 1)
+    }
+
     /// #118: a response without a declared length that ends early is not handed over as the item's version.
     func testDownloadThatEndsEarlyIsNotHandedOver() async throws {
         for etag in ["\"v3\"", "\"v2\""] {

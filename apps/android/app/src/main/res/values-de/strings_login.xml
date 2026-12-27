@@ -3,7 +3,7 @@
     <string name="login_title">Anmelden</string>
     <string name="login_server_label">Server-Adresse</string>
     <string name="login_continue">Im Browser fortfahren</string>
-    <string name="login_again_notice">Melde dich erneut an, um %1$s wieder zu verbinden.</string>
+    <string name="login_again_notice">Melde dich erneut an, um %1$s wieder zu verbinden. Hat sich die Adresse des Servers geändert, gib die neue ein.</string>
     <string name="login_error_invalid_address">Bitte eine gültige Server-Adresse eingeben, z. B. files.example.com.</string>
     <string name="login_error_insecure">Nur https://-Adressen sind erlaubt. Selbst signierte Zertifikate funktionieren auch: Synclet zeigt dir das Zertifikat zum Prüfen.</string>
     <string name="login_error_not_synclet">Kein Synclet-Server unter %1$s</string>
@@ -12,5 +12,6 @@
     <string name="login_error_denied">Die Anmeldung wurde abgelehnt (%1$s).</string>
     <string name="login_error_expired">Die Anmeldung ist abgelaufen. Bitte neu beginnen.</string>
     <string name="login_error_no_browser">Kein Browser für die Anmeldung installiert.</string>
+    <string name="login_error_other_address">%1$s nennt das Konto %2$s, das unter einer anderen Adresse angemeldet ist. Hat sich die Adresse deines Servers geändert, wähle unter „Konten“ bei diesem Konto „Neu anmelden“ und gib die neue Adresse ein.</string>
     <string name="login_error_generic">Anmeldung fehlgeschlagen (%1$s).</string>
 </resources>

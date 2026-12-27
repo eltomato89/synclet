@@ -26,7 +26,7 @@ internal sealed class ChunkingStream : Stream
     {
         if (chunkSize <= 0 || chunkSize % Block != 0) throw new ArgumentOutOfRangeException(nameof(chunkSize));
         ArgumentOutOfRangeException.ThrowIfNegative(limit);
-        _buffer = new byte[chunkSize];
+        _buffer = new byte[Math.Min(chunkSize, limit)]; // never more than comes: most files are far smaller than a block
         _offset = startOffset;
         _limit = limit;
         _sink = sink;
