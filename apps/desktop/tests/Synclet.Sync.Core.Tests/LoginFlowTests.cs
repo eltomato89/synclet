@@ -222,8 +222,15 @@ public sealed class LoginFlowTests : IDisposable
         var http = new Uri("http://192.168.1.5:8080/");
         _store.Save(new Account("srv:u1", AccountStore.Key16("srv:u1"), http, "u1", "jens", "Jens", "Old", Now));
 
+        // Another account with the same user name was signed in again, but the server claims to be this one's.
         RespondHappyPath();
-        var account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct);
+        var account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, "other:u1");
+        Assert.Null(account.FolderOrigin);
+
+        _store.Save(account with { Origin = http });
+        await _vault.DeleteAsync("srv:u1");
+        RespondHappyPath();
+        account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, "srv:u1");
         Assert.Equal((Origin, http), (account.Origin, account.FolderOrigin));
 
         // It stays so at the next sign-in, however it was started.

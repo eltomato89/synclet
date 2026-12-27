@@ -1,3 +1,4 @@
+using Synclet.Sync.Core.Accounts;
 using Synclet.Sync.Core.Api;
 
 namespace Synclet.Desktop.UI.Services;
@@ -33,8 +34,9 @@ public interface IPlatformServices
     /// Signs in through the browser and starts the account; returns its session (it replaces a session of the same
     /// account, e.g. after <c>AuthRequired</c>). Throws <see cref="OperationCanceledException"/> when cancelled.
     /// </summary>
+    /// <param name="signInAgain">The account to sign in again (its user name is suggested, its folder stays); null adds one.</param>
     /// <param name="certificateSha256">The certificate the user accepted for <paramref name="origin"/>; null: only trusted ones.</param>
-    Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct);
+    Task<AccountSession> AddAccountAsync(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct);
 
     /// <summary>
     /// Stops the account, signs the device out and removes the local folder. With <paramref name="rescueFolder"/>,

@@ -49,11 +49,12 @@ public sealed class LoginFlow
     /// The certificate the user accepted for <paramref name="origin"/> (<see cref="SyncHttp.CheckCertificateAsync"/>); stored
     /// with the account. Null: only what the system trusts. The browser does not know it and shows its own warning.
     /// </param>
+    /// <param name="signInAgainKey"><see cref="Account.Key"/> of the account the user signs in again; null adds one.</param>
     /// <exception cref="ArgumentException">Plain http to another device.</exception>
     /// <exception cref="LoginException">The browser's return carried a wrong state, an error or no code.</exception>
     /// <exception cref="SyncApiException">A server call failed.</exception>
     public async Task<Account> SignInAsync(Uri origin, string? loginHint, LoginOptions options, Func<Uri, Task> openBrowser,
-        CancellationToken ct, string? certificateSha256 = null)
+        CancellationToken ct, string? certificateSha256 = null, string? signInAgainKey = null)
     {
         if (ServerUrl.IsUnencrypted(origin)) throw new HttpsRequiredException("Plain http is only allowed for this device; use https.", nameof(origin));
         var http = _http(origin, certificateSha256);
@@ -105,7 +106,7 @@ public sealed class LoginFlow
             : registration.Device.Name;
         var account = new Account(remote.OrganizationId, AccountStore.Key16(remote.OrganizationId), origin, remote.UserId,
             remote.Slug, remote.DisplayName, deviceName, existing?.AddedAt ?? _time.GetUtcNow(),
-            certificateSha256, FolderOrigin(existing, origin, loginHint));
+            certificateSha256, FolderOrigin(existing, origin, signInAgainKey));
         _accounts.Save(account);
         return account;
     }
@@ -114,11 +115,11 @@ public sealed class LoginFlow
     /// The sync folder stays with another address only when the user signed exactly this account in again there. A server
     /// that merely claims to be the account's does not get the folder of the existing one.
     /// </summary>
-    private static Uri? FolderOrigin(Account? existing, Uri origin, string? loginHint)
+    private static Uri? FolderOrigin(Account? existing, Uri origin, string? signInAgainKey)
     {
         if (existing is null) return null;
         if (ServerUrl.SameOrigin(existing.Origin, origin)) return existing.FolderOrigin;
-        if (loginHint != existing.Slug) return null;
+        if (signInAgainKey != existing.Key) return null;
         var first = existing.FolderOrigin ?? existing.Origin;
         return ServerUrl.SameOrigin(first, origin) ? null : first;
     }

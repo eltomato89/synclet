@@ -104,7 +104,7 @@ public sealed partial class AddAccountViewModel : ObservableObject
             }
             BusyText = Strings.Get("AddAccount_Waiting");
             BrowserWillWarn = accepted is not null;
-            var session = await _platform.AddAccountAsync(origin, LoginHint, accepted, cts.Token);
+            var session = await _platform.AddAccountAsync(origin, _account, accepted, cts.Token);
             Completed?.Invoke(session);
         }
         catch (Exception e)

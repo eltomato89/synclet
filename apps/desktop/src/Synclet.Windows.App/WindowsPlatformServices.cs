@@ -14,7 +14,7 @@ namespace Synclet.Windows.App;
 internal delegate Task<WindowsAccountHost> HostStarter(Account account, CancellationToken ct);
 
 /// <summary>Browser sign-in (production: <see cref="LoginFlow.SignInAsync"/>); stores token and account.</summary>
-internal delegate Task<Account> SignIn(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct);
+internal delegate Task<Account> SignIn(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct);
 
 /// <summary>
 /// The Windows side of the shared UI. Every stored account gets a session at once (<see cref="StartStoredAccounts"/>);
@@ -81,7 +81,7 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         var options = new LoginOptions("windows", "windows", version, MachineIdentity.DeviceName(), MachineIdentity.InstallationRawId());
         return new WindowsPlatformServices(paths, vault, log, new RunKeyAutostart(),
             (account, ct) => WindowsAccountHost.StartAsync(account, vault, paths, log, ct),
-            (origin, hint, certificate, ct) => login.SignInAsync(origin, hint, options, OpenUriAsync, ct, certificate),
+            (origin, again, certificate, ct) => login.SignInAsync(origin, again?.Slug, options, OpenUriAsync, ct, certificate, again?.Key),
             account => login.SignOutAsync(account, CancellationToken.None),
             (account, taken) => SignOutViewModel.DefaultBackupFolder(DateTime.Now, Label(account), taken));
     }
@@ -185,10 +185,10 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
         return Task.FromResult(Add(account, entry).Session);
     }
 
-    public async Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct)
+    public async Task<AccountSession> AddAccountAsync(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var account = await _signIn(origin, loginHint, certificateSha256, ct).ConfigureAwait(false);
+        var account = await _signIn(origin, signInAgain, certificateSha256, ct).ConfigureAwait(false);
         _log.Info($"Signed in: {account.Slug}@{account.Origin.Host}");
         AccountEntry? previous;
         lock (_lock) previous = _entries.FirstOrDefault(e => e.Account.Key == account.Key);

@@ -149,9 +149,9 @@ internal sealed class FakePlatform : IPlatformServices
         return Task.FromResult(Session(session.Account.Origin, session.Account.Key, certificate: certificateSha256));
     }
 
-    public Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct)
+    public Task<AccountSession> AddAccountAsync(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct)
     {
-        AddCalls.Add((origin, loginHint));
+        AddCalls.Add((origin, signInAgain?.Slug));
         SignInCertificates.Add(certificateSha256);
         return OnAdd?.Invoke(origin, ct) ?? Task.FromResult(Session(origin));
     }
