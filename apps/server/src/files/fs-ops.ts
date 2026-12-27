@@ -60,19 +60,20 @@ async function syncTree(abs: string): Promise<void> {
  * Copies `src` to a new file `dst` (exclusive create), keeping the mtime, fsynced.
  * The source is opened first and `dst` is created with O_EXCL, so a failure can only ever
  * remove the file this call created itself (checked by inode) – never a pre-existing one.
+ * `onBytes` gets the byte count of each chunk written; `buf` is reused when copying many files.
  */
-export async function copyNoReplace(src: string, dst: string): Promise<void> {
+export async function copyNoReplace(src: string, dst: string, onBytes?: (n: number) => void, buf = Buffer.allocUnsafe(1 << 20)): Promise<void> {
   const sfh = await open(src, 'r');
   try {
     const dfh = await open(dst, 'wx', 0o666).catch((e) => Promise.reject(code(e) === 'EEXIST' ? eexist(dst) : e));
     let ours: bigint | null = null;
     try {
       ours = (await dfh.stat({ bigint: true })).ino;
-      const buf = Buffer.allocUnsafe(1 << 20);
       for (;;) {
         const { bytesRead } = await sfh.read(buf, 0, buf.length, null);
         if (bytesRead === 0) break;
         for (let off = 0; off < bytesRead;) off += (await dfh.write(buf, off, bytesRead - off)).bytesWritten;
+        onBytes?.(bytesRead);
       }
       const st = await sfh.stat({ bigint: true });
       await dfh.utimes(st.atime, msSeconds(st));
@@ -199,36 +200,6 @@ export async function copyTree(src: string, dst: string): Promise<void> {
 
 const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
 
-/** Like copyNoReplace, but reports written bytes after every chunk. */
-async function copyFileTracked(src: string, dst: string, buf: Buffer, onBytes?: (n: number) => void): Promise<void> {
-  if (!onBytes) return copyNoReplace(src, dst);
-  const sfh = await open(src, 'r');
-  try {
-    const dfh = await open(dst, 'wx', 0o666).catch((e) => Promise.reject(code(e) === 'EEXIST' ? eexist(dst) : e));
-    let ours: bigint | null = null;
-    try {
-      ours = (await dfh.stat({ bigint: true })).ino;
-      for (;;) {
-        const { bytesRead } = await sfh.read(buf, 0, buf.length, null);
-        if (bytesRead === 0) break;
-        for (let off = 0; off < bytesRead;) off += (await dfh.write(buf, off, bytesRead - off)).bytesWritten;
-        onBytes(bytesRead);
-      }
-      const st = await sfh.stat({ bigint: true });
-      await dfh.utimes(st.atime, msSeconds(st));
-      await dfh.sync();
-      await dfh.close();
-    } catch (e) {
-      await dfh.close().catch(() => {});
-      const now = await lstatOrNull(dst).catch(() => null);
-      if (ours !== null && now && now.ino === ours) await unlink(dst).catch(() => {});
-      throw e;
-    }
-  } finally {
-    await sfh.close().catch(() => {});
-  }
-}
-
 /**
  * Copies a file or folder tree to the new path `dst` (refuses an existing `dst`) for bulk copies:
  * file contents and mtimes like copyNoReplace (fsynced), folder mtimes set after their content,
@@ -249,7 +220,7 @@ export async function copyTreeTracked(src: string, dst: string, opts: { onBytes?
     if (opts.signal?.aborted) throw abortError();
     const st = await lstat(from, { bigint: true });
     if (st.isFile()) {
-      await copyFileTracked(from, to, buf, opts.onBytes);
+      await copyNoReplace(from, to, opts.onBytes, buf);
       return;
     }
     if (!st.isDirectory()) return; // symlink, socket, device: not copied

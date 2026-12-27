@@ -356,9 +356,10 @@ export class IndexerService {
     if (entries.length === 0) return out;
     const windowStart = new Date(Date.now() - this.config.tombstoneWindowSec * 1000);
     const wanted = new Set(entries.map(inodeKey));
+    const devs = [...new Set(entries.map((e) => e.dev))]; // leads the index before `ino`; one, or a few with nested mounts
     for (const part of chunks([...new Set(entries.map((e) => e.ino))], BATCH)) {
       const rows = await tx.item.findMany({
-        where: { spaceId: space.id, ino: { in: part }, OR: [{ deletedAt: null }, { deletedAt: { gte: windowStart } }] },
+        where: { spaceId: space.id, dev: { in: devs }, ino: { in: part }, OR: [{ deletedAt: null }, { deletedAt: { gte: windowStart } }] },
         orderBy: { updatedAt: 'desc' },
       });
       for (const r of rows) {
