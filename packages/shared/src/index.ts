@@ -68,11 +68,6 @@ export interface PublicUser {
 }
 export interface AuthResponse { accessToken: string; user: PublicUser }
 export interface SetupStatus { needsSetup: boolean }
-export interface ServerStatus {
-  watch: 'active' | 'scan-only' | 'off';
-  lastFullScanAt: string | null;
-  users: number;
-}
 
 export interface TrashEntryWire {
   id: string; itemId: string; type: 'folder' | 'file'; name: string;
