@@ -1556,8 +1556,22 @@ public sealed class LocalChangeProcessor : IDisposable
         // The completed request: same key and file path, same item (a new file's request may have been pointed at
         // the uploaded item by the queue), the uploaded size. Older ones of the key are done or were replaced.
         var uploadedSize = (result.ConflictCopy ?? result.Item).Size;
-        var match = mine.LastOrDefault(u => u.Request.LocalPath == result.Request.LocalPath
-            && (u.Request.ItemId is null || u.Request.ItemId == result.Request.ItemId) && u.Size == uploadedSize);
+        // A newer save of the same size may be queued already: the uploaded file's time tells them apart.
+        var uploadedMtime = result.LocalModifiedAt?.UtcTicks;
+        var fitting = mine.Where(u => u.Request.LocalPath == result.Request.LocalPath
+            && (u.Request.ItemId is null || u.Request.ItemId == result.Request.ItemId) && u.Size == uploadedSize).ToList();
+        var match = fitting.LastOrDefault(u => uploadedMtime is null || u.Mtime == uploadedMtime) ?? fitting.LastOrDefault();
+        if (result is { ConflictCopy: not null, ServerVersionOf: null })
+        {
+            // A conflict, but a newer request of the file replaced this one meanwhile: the file keeps its content and
+            // its old base, and the newer request (still tracked) runs into its own conflict. Neither is the server's
+            // version loaded, nor the file marked as that version. Without a newer request it is evaluated again.
+            foreach (var u in mine.SkipLast(1)) Forget(u);
+            if (mine.Count > 1 || (mine.Count == 1 && mine[0] != match)) return;
+            if (match is not null) Forget(match);
+            Add(new LocalChange(LocalChangeKind.Changed, match?.CurrentPath ?? key));
+            return;
+        }
         if (match is not null)
             foreach (var u in mine.Where(u => u.Seq <= match.Seq)) Forget(u);
         else if (result.Request.ItemId is null)
@@ -1575,7 +1589,8 @@ public sealed class LocalChangeProcessor : IDisposable
         var path = match?.CurrentPath ?? mine.LastOrDefault()?.CurrentPath ?? key;
         var local = Read(() => _fs.GetEntry(path), null);
         var known = match is not null && local is not null
-            && local.ModifiedTicksUtc == match.Mtime && local.Size == match.Size;
+            && local.ModifiedTicksUtc == match.Mtime && local.Size == match.Size
+            && (uploadedMtime is null || uploadedMtime == match.Mtime);
         var (mtime, size) = known ? (match!.Mtime, match.Size) : (-1L, -1L);
         var item = _view.GetItem(result.Item.Id) ?? ToRecord(result.Item);
 

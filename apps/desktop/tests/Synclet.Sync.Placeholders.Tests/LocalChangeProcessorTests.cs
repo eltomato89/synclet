@@ -1720,6 +1720,80 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion); // dirty against v2: uploaded on top
     }
 
+    [Theory]
+    [InlineData(true)] // the queue knew the newer save when the first upload ended
+    [InlineData(false)] // it was queued just after that, before the result was handled
+    public async Task Conflict_of_an_older_save_keeps_the_newer_one_of_the_same_size(bool superseded)
+    {
+        Add(File("f1", Root, "notiz.txt"));
+        Start();
+        Write($"{Top}/notiz.txt", "Fassung 1", LocalChangeKind.Changed);
+        await Settle(2);
+        var firstMtime = _fs.Find($"{Top}/notiz.txt")!.Mtime;
+        Write($"{Top}/notiz.txt", "Fassung 2", LocalChangeKind.Changed);
+        await Settle(2);
+        Assert.Equal(2, _actions.Uploads.Count);
+
+        var server = File("f1", Root, "notiz.txt", size: 20) with { Version = 2, ModifiedAt = T0.AddHours(1) };
+        var copy = File("c1", Root, "notiz (Konflikt PC 2026-11-01 13-00).txt", size: 9);
+        _actions.Complete(_actions.Uploads[0], server, copy, superseded, firstMtime);
+        await _processor.WhenIdleAsync();
+
+        var node = _fs.Find($"{Top}/notiz.txt")!;
+        Assert.DoesNotContain(_ph.Calls, c => c.StartsWith("Reload", StringComparison.Ordinal));
+        Assert.Equal("Fassung 2", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.False(node.InSync);
+        await Settle(20);
+        Assert.Equal(2, _actions.Uploads.Count); // the newer request is still tracked, not queued again
+
+        // The newer save runs into its own conflict: now the server's version is loaded.
+        var copy2 = File("c2", Root, "notiz (Konflikt PC 2026-11-01 13-01).txt", size: 9);
+        _actions.Complete(_actions.Uploads[1], server, copy2, uploadedMtime: node.Mtime);
+        await _processor.WhenIdleAsync();
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.True(node.InSync);
+        await Settle(20);
+        Assert.Equal(2, _actions.Uploads.Count);
+    }
+
+    [Fact]
+    public async Task Superseded_conflict_without_a_newer_request_uploads_the_file_again_on_its_old_base()
+    {
+        Add(File("f1", Root, "notiz.txt"));
+        Start();
+        Write($"{Top}/notiz.txt", "Fassung 1", LocalChangeKind.Changed);
+        await Settle(2);
+
+        var server = File("f1", Root, "notiz.txt", size: 20) with { Version = 2, ModifiedAt = T0.AddHours(1) };
+        var copy = File("c1", Root, "notiz (Konflikt PC 2026-11-01 13-00).txt", size: 9);
+        _actions.Complete(_actions.Uploads[0], server, copy, superseded: true);
+        await Settle(5);
+
+        Assert.Equal("Fassung 1", _fs.ReadText($"{Top}/notiz.txt"));
+        Assert.Equal([$"Upload {Top}/notiz.txt f1 v1", $"Upload {Top}/notiz.txt f1 v1"], _actions.Calls);
+    }
+
+    [Fact]
+    public async Task Upload_of_an_older_save_does_not_mark_a_newer_one_of_the_same_size_as_uploaded()
+    {
+        Add(File("f1", Root, "notiz.txt"));
+        Start();
+        Write($"{Top}/notiz.txt", "Fassung 1", LocalChangeKind.Changed);
+        await Settle(2);
+        var firstMtime = _fs.Find($"{Top}/notiz.txt")!.Mtime;
+        Write($"{Top}/notiz.txt", "Fassung 2", LocalChangeKind.Changed);
+        await Settle(2);
+
+        _actions.Complete(_actions.Uploads[0], File("f1", Root, "notiz.txt", size: 9) with { Version = 2 }, superseded: true,
+            uploadedMtime: firstMtime);
+        await _processor.WhenIdleAsync();
+
+        var node = _fs.Find($"{Top}/notiz.txt")!;
+        Assert.False(node.InSync);
+        Assert.NotEqual(node.Mtime, _state.GetByItem("f1")!.LocalMtime);
+        Assert.Equal("Fassung 2", _fs.ReadText($"{Top}/notiz.txt"));
+    }
+
     // ----- startup scan -----
 
     [Fact]

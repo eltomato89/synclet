@@ -1,7 +1,8 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { CODE_EXTS, extOf, MARKDOWN_EXTS, OFFICE_EXTS, PDF_EXTS, TEXT_EXTS } from './preview-kind';
-import { pdfText, ToolOptions, unzipMembers } from './tools';
+import { pdfText, ToolOptions } from './tools';
+import { readZipMembers } from './zip-members';
 
 /** Extracted text is stored (and indexed) up to this many UTF-8 bytes. */
 export const MAX_TEXT_BYTES = 1024 * 1024;
@@ -11,12 +12,12 @@ const ZIP_MAX_OUTPUT = 32 * 1024 * 1024;
 
 const PLAIN_EXTS = new Set([...TEXT_EXTS, ...MARKDOWN_EXTS, ...CODE_EXTS]);
 
-/** Zip members holding the document text, per office format (unzip wildcard patterns). */
-const OFFICE_MEMBERS: Record<string, string[]> = {
-  docx: ['word/document.xml'],
-  xlsx: ['xl/sharedStrings.xml'],
-  pptx: ['ppt/slides/slide*.xml'],
-  odt: ['content.xml'], ods: ['content.xml'], odp: ['content.xml'],
+/** Zip member(s) holding the document text, per office format. */
+const OFFICE_MEMBERS: Record<string, string | RegExp> = {
+  docx: 'word/document.xml',
+  xlsx: 'xl/sharedStrings.xml',
+  pptx: /^ppt\/slides\/slide[^/]*\.xml$/,
+  odt: 'content.xml', ods: 'content.xml', odp: 'content.xml',
 };
 
 export type TextEncodingName = 'utf-8' | 'latin1';
@@ -114,7 +115,7 @@ function finish(text: string): string | null {
 /**
  * Searchable text of a file, by extension: plain text/markdown/code (first 1 MiB, UTF-8 or
  * latin1, null for binary content), PDF (first 50 pages via pdftotext) and office documents
- * (document XML via unzip). Result at most 1 MiB UTF-8; null if the type is not supported or
+ * (document XML in the zip). Result at most 1 MiB UTF-8; null if the type is not supported or
  * there is no text. Tool errors (missing, timeout, failure) are thrown.
  */
 export async function extractText(abs: string, name: string, size: number, opts: ToolOptions = {}): Promise<string | null> {
@@ -129,7 +130,7 @@ export async function extractText(abs: string, name: string, size: number, opts:
     return finish(await pdfText(abs, PDF_MAX_OUTPUT, opts));
   }
   if (OFFICE_EXTS.includes(ext)) {
-    const xml = await unzipMembers(abs, OFFICE_MEMBERS[ext], ZIP_MAX_OUTPUT, opts);
+    const xml = await readZipMembers(abs, OFFICE_MEMBERS[ext], ZIP_MAX_OUTPUT, { timeoutMs: opts.timeoutMs });
     return finish(xmlToText(xml));
   }
   return null;
