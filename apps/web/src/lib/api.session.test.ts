@@ -112,6 +112,7 @@ describe('cross-tab coordination', () => {
   });
 
   it('a login in another tab during a refresh: refreshes once more, with the new cookie', async () => {
+    mod.onAuthChange(() => {}); // an app tab: AuthProvider listens
     let answer!: (r: Response) => void;
     vi.spyOn(globalThis, 'fetch')
       .mockImplementationOnce(() => new Promise((r) => { answer = r; }))
