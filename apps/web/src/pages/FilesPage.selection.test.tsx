@@ -4,11 +4,12 @@ import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Topbar, TopbarProvider } from '@/components/app-shell/Topbar';
 import { TooltipProvider } from '@/components/ui/tooltip';
-import * as bulkMod from '@/features/files/bulk';
 import { ClipboardProvider } from '@/features/files/clipboard';
 import { OperationsProvider } from '@/features/operations/OperationsProvider';
 import * as apiMod from '@/lib/api';
+import { downloads } from '@/lib/download';
 import i18n from '@/lib/i18n';
+import { Toaster } from 'sonner';
 import { testQueryClient } from '@/test/query';
 import { SPACES, syncItem } from '@/test/spaces';
 import { FilesPage } from './FilesPage';
@@ -223,24 +224,38 @@ it('⌘C then ⌘V pastes into the current folder as a copy operation', async ()
   await waitFor(() => expect(posted()).toContainEqual(['/sync/v1/operations', { kind: 'copy', itemIds: ['f_0', 'f_1'], targetId: 'root' }]));
 });
 
-it('ZIP download asks for a ticket and navigates to it', async () => {
-  const assign = vi.spyOn(bulkMod.nav, 'assign').mockImplementation(() => {});
+it('ZIP download asks for a ticket and downloads with it', async () => {
+  const start = vi.spyOn(downloads, 'start').mockImplementation(() => {});
   renderAt('/files');
   await screen.findByText('a.txt');
   fireEvent.click(row('a.txt'));
   fireEvent.click(row('d.txt'), { shiftKey: true });
   fireEvent.click(screen.getByRole('button', { name: 'Download (ZIP)' }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith('/api/sync/v1/zip/t'));
+  await waitFor(() => expect(start).toHaveBeenCalledWith('/api/sync/v1/zip/t', expect.any(Function)));
   expect(posted()).toContainEqual(['/sync/v1/download-zip', { itemIds: ['f_0', 'f_1', 'f_2', 'f_3'] }]);
 });
 
-it('right-click on a single folder downloads it as a ZIP', async () => {
-  const assign = vi.spyOn(bulkMod.nav, 'assign').mockImplementation(() => {});
+it('says why a ZIP download failed instead of leaving the app', async () => {
+  const start = vi.spyOn(downloads, 'start').mockImplementation(() => {});
+  render(<Toaster />);
   renderAt('/files');
   await screen.findByText('Box');
   fireEvent.contextMenu(row('Box'));
   fireEvent.click(await screen.findByRole('menuitem', { name: 'Download (ZIP)' }));
-  await waitFor(() => expect(assign).toHaveBeenCalledWith('/api/sync/v1/zip/t'));
+  await waitFor(() => expect(start).toHaveBeenCalled());
+  act(() => start.mock.calls[0][1]({ status: 503, code: 'space_unavailable', message: 'x' }));
+  expect(await screen.findByText('This space is not available right now.')).toBeInTheDocument();
+  act(() => start.mock.calls[0][1]({ status: 0, code: 'unknown', message: 'x' }));
+  expect(await screen.findByText('The ZIP download couldn’t be started.')).toBeInTheDocument();
+});
+
+it('right-click on a single folder downloads it as a ZIP', async () => {
+  const start = vi.spyOn(downloads, 'start').mockImplementation(() => {});
+  renderAt('/files');
+  await screen.findByText('Box');
+  fireEvent.contextMenu(row('Box'));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Download (ZIP)' }));
+  await waitFor(() => expect(start).toHaveBeenCalledWith('/api/sync/v1/zip/t', expect.any(Function)));
   expect(posted()).toContainEqual(['/sync/v1/download-zip', { itemIds: ['d_9'] }]);
 });
 

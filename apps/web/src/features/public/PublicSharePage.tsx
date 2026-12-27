@@ -14,7 +14,7 @@ import { Label } from '@/components/ui/label';
 import { formatBytes } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { fetchShareInfo, listShareItems, PublicError, shareUrls, unlockShare } from './api';
-import { ShareErrorContext, useProbedDownload } from './download';
+import { ShareErrorContext, useProbedDownload, useZipDownload } from './download';
 import { type Crumb, FolderBrowser } from './FolderBrowser';
 import { type GateError, gateReducer, initialGate } from './gate';
 import { publicPreviewSource } from './preview';
@@ -202,6 +202,7 @@ function initials(name: string): string {
 function Hero({ token, info }: { token: string; info: PublicShareInfo }) {
   const { t, i18n } = useTranslation();
   const probed = useProbedDownload();
+  const zipDownload = useZipDownload();
   const urls = shareUrls(token);
   const expires = info.expiresAt
     ? new Intl.DateTimeFormat(i18n.language, { dateStyle: 'long' }).format(new Date(info.expiresAt))
@@ -246,7 +247,7 @@ function Hero({ token, info }: { token: string; info: PublicShareInfo }) {
           {info.type === 'folder' ? (
             <>
               <Button asChild size="lg" className="px-4">
-                <a href={urls.zip()} download>
+                <a href={urls.zip()} download onClick={zipDownload}>
                   <Download />
                   {t('publicShare.downloadAll')}
                 </a>

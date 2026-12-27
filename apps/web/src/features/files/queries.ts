@@ -1,6 +1,7 @@
 import type { SyncChildrenPage, SyncItem } from '@synclet/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ApiError, api } from '@/lib/api';
+import { type DownloadFailure, downloads } from '@/lib/download';
 
 export const ROOT_ID = 'root';
 
@@ -88,9 +89,10 @@ export function useAncestors(folderId: string) {
   });
 }
 
-export async function downloadItem(item: SyncItem) {
+/** `onError` gets a failure of the download itself; the promise rejects when there is no token for it. */
+export async function downloadItem(item: SyncItem, onError: (e: DownloadFailure) => void) {
   const { url } = await api<{ url: string }>(`/sync/v1/items/${item.id}/download-token`, { method: 'POST' });
-  window.location.assign(url);
+  downloads.start(url, onError);
 }
 
 export function useFileMutations() {

@@ -56,7 +56,8 @@ export function VersionsPanel({ item, open, onOpenChange, onRestored, onClosed }
   useEffect(() => revokeVersionBlobs, []);
 
   const download = (v: VersionWire) => {
-    downloadVersion(item.id, v.id).catch((err: unknown) => toast.error(t(errorKey(err)), { position: 'bottom-center' }));
+    const failed = (err: unknown) => toast.error(t(errorKey(err)), { position: 'bottom-center' });
+    downloadVersion(item.id, v.id, (e) => failed(e.code)).catch(failed);
   };
 
   const list = versions.data ?? [];
