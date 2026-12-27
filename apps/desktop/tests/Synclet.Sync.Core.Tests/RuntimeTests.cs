@@ -737,6 +737,27 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Reconnecting_retries_waiting_uploads_at_once()
+    {
+        await StartAsync();
+        var offline = true;
+        _server.BeforeCall = c =>
+        {
+            if (offline && c.StartsWith("upload ", StringComparison.Ordinal))
+                throw SyncApiException.Transport(new HttpRequestException("offline"));
+        };
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "x.txt", LocalFile("x.txt", "x"), null));
+        await _time.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        Assert.Equal(1, _runtime.Status.PendingUploads);
+
+        offline = false;
+        await _events.PushAsync(new SyncEvent.Hello("c", new Dictionary<string, string>()));
+
+        await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0); // the clock did not move
+        Assert.Equal(2, CallCount("upload "));
+    }
+
+    [Fact]
     public async Task Blocked_upload_is_one_problem_per_key()
     {
         var team = _server.AddSpace("Team");

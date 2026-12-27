@@ -274,17 +274,54 @@ public sealed class UploadQueueTests : IAsyncDisposable
             _server.Calls);
     }
 
-    [Fact]
-    public async Task Transient_errors_back_off_and_give_up_after_10()
+    [Theory]
+    [InlineData(0, false)] // no connection: the account's state shows it
+    [InlineData(500, true)]
+    [InlineData(503, true)]
+    [InlineData(429, true)]
+    public async Task Server_or_connection_errors_are_never_given_up(int status, bool reported)
     {
+        var failing = true;
         _server.BeforeCall = c =>
         {
-            if (c.StartsWith("upload", StringComparison.Ordinal)) throw Error(HttpStatusCode.ServiceUnavailable, null);
+            if (failing && c.StartsWith("upload", StringComparison.Ordinal))
+                throw status == 0 ? SyncApiException.Transport(new HttpRequestException("offline")) : Error((HttpStatusCode)status, null);
+        };
+        var blocked = 0;
+        Queue.Blocked += (_, _) => Interlocked.Increment(ref blocked);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300, 300 })
+        {
+            await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(seconds), Ct);
+            Assert.Equal(1, Queue.Pending);
+            if (seconds < 300) Assert.Equal(0, Volatile.Read(ref blocked));
+            _clock.Advance(TimeSpan.FromSeconds(seconds));
+        }
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(300), Ct);
+        Assert.False(_failed.Reader.TryRead(out _));
+        Assert.Equal(reported, Volatile.Read(ref blocked) > 0);
+
+        failing = false;
+        _clock.Advance(TimeSpan.FromSeconds(300));
+        Assert.Equal("lokal", _server.ContentText((await NextResultAsync()).Item.Id));
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Repeated_not_found_is_given_up_after_10_whatever_failed_before()
+    {
+        var calls = 0;
+        _server.BeforeCall = c =>
+        {
+            if (!c.StartsWith("upload", StringComparison.Ordinal)) return;
+            throw ++calls <= 2 ? Error(HttpStatusCode.BadGateway, null) : Error(HttpStatusCode.NotFound, SyncErrorCodes.NotFound);
         };
         Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
 
         Run();
-        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300 })
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300 })
         {
             await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(seconds), Ct);
             Assert.Equal(1, Queue.Pending);
@@ -293,8 +330,8 @@ public sealed class UploadQueueTests : IAsyncDisposable
         var (request, error) = await NextFailureAsync();
 
         Assert.Equal("k1", request.Key);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, error.Status);
-        Assert.Equal(10, Uploads("upload"));
+        Assert.Equal(HttpStatusCode.NotFound, error.Status);
+        Assert.Equal(12, Uploads("upload"));
         await WaitEmptyAsync();
         Assert.Empty(_db.NextDueUploads(DateTimeOffset.MaxValue, 10));
     }
