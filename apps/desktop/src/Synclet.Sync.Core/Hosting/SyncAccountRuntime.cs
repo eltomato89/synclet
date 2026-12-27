@@ -781,7 +781,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         switch (e)
         {
             case SyncApiException { IsAuthFailure: true } auth:
-                SetState(auth.IsDeviceRevoked ? SyncState.SignedOut : SyncState.AuthRequired);
+                // SignedOut deletes local data. Over plain http anybody on the network can forge this answer: then the
+                // user only has to sign in again.
+                var trusted = Account.Origin.Scheme == Uri.UriSchemeHttps || Account.Origin.IsLoopback;
+                SetState(auth.IsDeviceRevoked && trusted ? SyncState.SignedOut : SyncState.AuthRequired);
                 CancelStop();
                 break;
             case SyncApiException { IsTransient: true }:
