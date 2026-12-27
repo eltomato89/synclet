@@ -195,6 +195,22 @@ describe('tus uploads', () => {
     expect((await tus('HEAD', location)).headers['upload-offset']).toBe('0');
   });
 
+  it('only ids as the server makes them reach the staging directory', async () => {
+    const location = (await create(10, { name: 'a.txt' })).headers.location;
+    const id = location.slice(location.lastIndexOf('/') + 1);
+    const info = await readFile(path.join(stagingDir(), `${id}.json`), 'utf8');
+    const crafted = `${userId}-crafted`;
+    await writeFile(path.join(stagingDir(), crafted), '');
+    await writeFile(path.join(stagingDir(), `${crafted}.json`), info.replaceAll(id, crafted));
+    for (const bad of [crafted, `${id}0`, `${id}.json`, `${userId}-..%2F${userId}`, `${userId}-%2e%2e%2f%2e%2e%2fsecret.key`]) {
+      expect([bad, (await tus('HEAD', `${TUS_PATH}/${bad}`)).statusCode]).toEqual([bad, 404]);
+      expect([bad, (await patch(`${TUS_PATH}/${bad}`, 0, Buffer.from('x'))).statusCode]).toEqual([bad, 404]);
+      expect([bad, (await tus('DELETE', `${TUS_PATH}/${bad}`)).statusCode]).toEqual([bad, 404]);
+    }
+    expect(await readFile(path.join(stagingDir(), `${id}.json`), 'utf8')).toBe(info);
+    expect((await tus('HEAD', location)).statusCode).toBe(200);
+  });
+
   it('accepts device tokens', async () => {
     const device = (await ctx.app.inject({
       method: 'POST', url: '/api/sync/v1/devices', headers: { authorization: `Bearer ${token}` },

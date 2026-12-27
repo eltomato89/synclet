@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { constants } from 'node:fs';
-import { mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import { type FileHandle, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { APP_CONFIG, AppConfig } from '../config';
@@ -32,27 +32,40 @@ const HEIF_EXTS = new Set(['heic', 'heif']);
 
 const tryOpen = async (abs: string) => open(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
 
+/** The first `length` bytes (fewer at the end of the file); one read() may return less than asked for. */
+async function readStart(fh: FileHandle, length: number): Promise<Buffer> {
+  const buf = Buffer.alloc(length);
+  let done = 0;
+  while (done < length) {
+    const { bytesRead } = await fh.read(buf, done, length - done, done);
+    if (bytesRead === 0) break;
+    done += bytesRead;
+  }
+  return buf.subarray(0, done);
+}
+
 /** Reads at most `max` bytes; throws BadInputError if the file is larger. */
 async function readCapped(abs: string, max: number): Promise<Buffer> {
   const fh = await tryOpen(abs);
   try {
     const st = await fh.stat();
     if (!st.isFile() || st.size > max) throw new BadInputError(`file too large to rasterize (${st.size} bytes)`);
-    const buf = Buffer.alloc(st.size);
-    const { bytesRead } = await fh.read(buf, 0, st.size, 0);
-    return buf.subarray(0, bytesRead);
+    return await readStart(fh, st.size);
   } finally {
     await fh.close();
   }
 }
 
-/** True if the file starts like XML/SVG (libvips would otherwise sniff and render it from the path). */
+/**
+ * True if the file starts like XML/SVG (libvips would otherwise sniff and render it from the path).
+ * Throws BadInputError for gzip data: no image format we accept, but libvips would open it as SVGZ.
+ */
 async function looksLikeXml(abs: string): Promise<boolean> {
   const fh = await tryOpen(abs);
   try {
-    const buf = Buffer.alloc(512);
-    const { bytesRead } = await fh.read(buf, 0, 512, 0);
-    const head = buf.subarray(0, bytesRead).toString('utf8').replace(/^﻿/, '').trimStart();
+    const buf = await readStart(fh, 512);
+    if (buf[0] === 0x1f && buf[1] === 0x8b) throw new BadInputError('gzip data is not an image');
+    const head = buf.toString('utf8').replace(/^﻿/, '').trimStart();
     return head.startsWith('<');
   } finally {
     await fh.close();

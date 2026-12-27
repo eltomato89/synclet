@@ -27,6 +27,9 @@ export const TUS_PATH = '/api/sync/v1/uploads';
 /** Unfinished uploads older than this are refused (410) and removed by maintenance. */
 export const UPLOAD_EXPIRY_MS = 24 * 3600 * 1000;
 
+/** What `namingFunction` puts after `<user id>-`. */
+const UPLOAD_ID_SUFFIX = /^[0-9a-f]{32}$/;
+
 type TusRequest = Parameters<NonNullable<ServerOptions['onIncomingRequest']>>[0];
 type TusError = { status_code: number; body: string };
 
@@ -129,7 +132,9 @@ export class TusService implements OnModuleInit {
       namingFunction: (req) => `${this.caller(req).id}-${randomBytes(16).toString('hex')}`,
       onIncomingRequest: async (req, id) => {
         // Upload ids are namespaced by user; someone else's upload is indistinguishable from none.
-        if (!id.startsWith(`${this.caller(req).id}-`)) throw tusError(404, 'The file for this url was not found\n');
+        // Only ids as made by namingFunction: they become file names below `directory`.
+        const user = this.caller(req).id;
+        if (!id.startsWith(`${user}-`) || !UPLOAD_ID_SUFFIX.test(id.slice(user.length + 1))) throw tusError(404, 'The file for this url was not found\n');
         // Neither append to nor terminate an upload that is being published right now.
         if (this.finishing.has(id) && (req.method === 'PATCH' || req.method === 'DELETE')) throw tusError(423, 'Upload is being finished\n');
       },

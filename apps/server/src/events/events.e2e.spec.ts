@@ -1,6 +1,7 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
+import { AuthGuard } from '../auth/auth.guard';
 import { AuthService } from '../auth/auth.service';
 import { JournalService } from '../journal/journal.service';
 import { AccountSignal } from '../spaces/account-signal';
@@ -182,6 +183,26 @@ describe('GET /api/sync/v1/events (SSE)', () => {
   it('sends `: ping` at the configured interval', async () => {
     const s = await opened();
     await s.until(() => s.pings >= 1, 3000, 'ping');
+  });
+
+  it('pings do not pile up while the database hangs', async () => {
+    const s = await opened();
+    let release!: () => void;
+    const hang = new Promise<void>((resolve) => { release = resolve; });
+    const real = AuthGuard.prototype.resolveFromHeaders;
+    const check = jest.spyOn(AuthGuard.prototype, 'resolveFromHeaders').mockImplementation(async function (this: AuthGuard, req) { await hang; return real.call(this, req); });
+    try {
+      await sleep(3500); // three ping intervals
+      expect(check).toHaveBeenCalledTimes(1);
+      const pings = s.pings;
+      release();
+      await sleep(300);
+      expect(check.mock.calls.length).toBeLessThanOrEqual(2); // the waiting one, at most one regular one
+      await s.until(() => s.pings >= pings + 2, 4000, 'pings go on');
+    } finally {
+      release();
+      check.mockRestore();
+    }
   });
 
   it('revoking the device ends the stream at the next ping', async () => {

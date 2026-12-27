@@ -46,6 +46,8 @@ describe('listenConnectionString (Prisma DATABASE_URL → pg)', () => {
   it("detects Prisma's transaction-pooler flag", () => {
     expect(usesTransactionPooler('postgresql://u:p@db/s?pgbouncer=true')).toBe(true);
     expect(usesTransactionPooler('postgresql://u:p@db/s')).toBe(false);
+    // Must not stop the module from loading: Prisma reports the unusable URL when it connects.
+    expect(usesTransactionPooler('postgresql://u:p@db:port/s')).toBe(false);
   });
 });
 
