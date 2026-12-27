@@ -48,6 +48,7 @@ import tech.jensk.synclet.core.layout.SpaceLayout
 import tech.jensk.synclet.core.upload.dropReplacesOf
 import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadNotifications
+import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.core.upload.WorkingCopies
 import tech.jensk.synclet.core.upload.WorkingEdit
 import tech.jensk.synclet.ui.components.nameProblemMessage
@@ -60,7 +61,8 @@ import tech.jensk.synclet.ui.components.syncErrorMessage
  * providers are created before Application.onCreate.
  *
  * Writes go to a working copy ([WorkingCopies]); on close a changed copy is handed to the upload queue as a `replace` with the etag seen at open.
- * Until that upload is done, reads serve the queued copy (read-after-write returns the new content).
+ * Until that upload is done, reads serve the queued copy (read-after-write returns the new content), also after the
+ * upload failed: the row then says so, and the user retries or discards the edit in the app's Uploads view.
  *
  * Limitation: a client that calls `ParcelFileDescriptor.detachFd()` on a writable descriptor reports "detached"
  * through the close channel, which the listener sees as an error. Like a crashed writer's, its edit is then kept as a
@@ -280,7 +282,7 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
         val pendingCopy = pending?.let { env.uploadQueue.copyFile(it.id) }?.takeIf { it.exists() }
 
         if (!writing) {
-            // A local change that is not uploaded yet is the current content.
+            // A local change that is not uploaded yet (or could not be) is the current content.
             val file = pendingCopy ?: readable(session, ref.accountKey, item, signal)
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         }
@@ -575,13 +577,15 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
 
     private fun addItem(cursor: MatrixCursor, accountKey: String, layout: SpaceLayout, item: SyncItem) {
         layout.spaceForRootId(item.id)?.let { addSpace(cursor, accountKey, it, layout); return }
+        val edit = if (item.isFolder) null else env.uploadQueue.currentEdit(accountKey, item.id)
         cursor.newRow()
             .add(Document.COLUMN_DOCUMENT_ID, DocumentIds.of(accountKey, item.id))
             .add(Document.COLUMN_DISPLAY_NAME, item.name)
             .add(Document.COLUMN_MIME_TYPE, mimeOf(item))
-            .add(Document.COLUMN_SIZE, if (item.isFolder) null else item.size)
+            .add(Document.COLUMN_SIZE, if (item.isFolder) null else edit?.size ?: item.size)
             .add(Document.COLUMN_LAST_MODIFIED, runCatching { Instant.parse(item.modifiedAt).toEpochMilli() }.getOrNull())
             .add(Document.COLUMN_FLAGS, DocumentRows.flags(item, layout))
+            .add(Document.COLUMN_SUMMARY, if (edit?.status == UploadStatus.FAILED) ctx.getString(R.string.provider_not_uploaded) else null)
     }
 
     private fun mimeOf(item: SyncItem): String = DocumentRows.mime(item) { MimeTypeMap.getSingleton().getMimeTypeFromExtension(it) }

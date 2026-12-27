@@ -187,6 +187,32 @@ class UploadQueueTest {
         assertEquals("two", q.copyFile(second.id).readText())
     }
 
+    @Test fun aFailedEditIsCurrentUntilALaterOneIsOnTheServer() = runBlocking {
+        val q = queue()
+        val first = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.claimNext("k")
+        // Started before the first one failed, so it is an upload of its own.
+        val second = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, first.id)
+        q.markFailed(first.id, UploadFailure.READ_ONLY, null)
+        assertEquals(second.id, q.pendingReplace("k", F1)!!.id)
+        q.claimNext("k")
+        q.markDone(second.id, item(F1, version = 4), null)
+        assertNull(q.pendingReplace("k", F1))
+        now += 24 * 3_600_000L + 1
+        q.prune()                                             // the finished one is forgotten
+        assertNull(q.pendingReplace("k", F1))
+        assertEquals("one", q.copyFile(first.id).readText())  // still there for the user
+    }
+
+    @Test fun anEditNotBasedOnAFailedOneDoesNotReplaceIt() = runBlocking {
+        val q = queue()
+        val failed = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.markFailed(failed.id, UploadFailure.READ_ONLY, null)
+        q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, null)
+        assertEquals(2, q.entries.value.size)
+        assertEquals("one", q.copyFile(failed.id).readText())
+    }
+
     @Test fun markDoneRecordsResultAndDeletesTheCopy() = runBlocking {
         val q = queue()
         val e = q.enqueueCreate("k", "root", "", "a", source("a"))

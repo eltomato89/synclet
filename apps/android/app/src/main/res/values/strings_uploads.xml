@@ -8,6 +8,7 @@
     <string name="uploads_conflict_copy">Saved as a conflict copy: %1$s</string>
     <string name="uploads_retry">Try Again</string>
     <string name="uploads_remove">Remove</string>
+    <string name="uploads_discard">Discard Change</string>
     <string name="uploads_cancel">Cancel</string>
     <string name="uploads_clear_done">Remove Finished</string>
     <string name="uploads_to">To %1$s</string>

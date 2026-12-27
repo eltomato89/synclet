@@ -8,6 +8,7 @@
     <string name="uploads_conflict_copy">Als Konfliktkopie gesichert: %1$s</string>
     <string name="uploads_retry">Erneut versuchen</string>
     <string name="uploads_remove">Entfernen</string>
+    <string name="uploads_discard">Änderung verwerfen</string>
     <string name="uploads_cancel">Abbrechen</string>
     <string name="uploads_clear_done">Erledigte entfernen</string>
     <string name="uploads_to">Nach %1$s</string>
