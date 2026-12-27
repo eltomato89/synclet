@@ -97,6 +97,20 @@ public enum SyncAPIError: Error, Sendable, Equatable {
         return false
     }
 
+    /// A network error. A refused server certificate always becomes `.serverCertificateUntrusted`.
+    init(_ error: URLError) {
+        self = error.isCertificateFailure
+            ? .transport(.serverCertificateUntrusted, message: L10n.string(
+                "error.certificate", "The server’s certificate is not trusted. Check it in Synclet under “Accounts”."))
+            : .transport(error.code, message: error.localizedDescription)
+    }
+
+    /// The connection was refused because of the server's certificate; nothing was sent.
+    public var isCertificateFailure: Bool {
+        if case .transport(.serverCertificateUntrusted, _) = self { return true }
+        return false
+    }
+
     /// Temporary error – try again later.
     public var isTransient: Bool {
         switch self {

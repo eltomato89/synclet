@@ -134,7 +134,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                 case .notFound: throw SyncAPIError.unauthorized(message: "no device token")
                 case .failed: throw keychainUnavailableError
                 }
-            })
+            }, session: AccountSessions.session(for: key, in: accounts))
             return Context(client: client, deviceName: account.deviceName ?? "Mac",
                            layout: SpaceLayout(spaces: account.spaces),
                            cursorSink: { spaceID, cursor in

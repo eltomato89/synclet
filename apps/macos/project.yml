@@ -49,7 +49,10 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: tech.jensk.synclet.oauth
             CFBundleURLSchemes: [synclet]
-        # Local servers (http://localhost:<port>, LAN addresses) without an ATS exception for other hosts.
+        # Shown when the app first connects to a server in the local network. Localized in InfoPlist.xcstrings.
+        NSLocalNetworkUsageDescription: Synclet connects to your server when it is in your local network.
+        # Local servers without an ATS exception for other hosts. It is also what lets the app accept a
+        # self-signed certificate there (after asking); for public host names ATS keeps refusing it.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         ITSAppUsesNonExemptEncryption: false

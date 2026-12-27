@@ -215,6 +215,7 @@ final class UploadCenter {
     /// Removes an account's uploads when it signs out; unfinished ones are copied away before.
     func bind(to accounts: AccountsModel) {
         accounts.onSignOut = { [weak self] key in await self?.accountSignedOut(key) }
+        accounts.onCertificateAccepted = { [weak self] key in await self?.retryWaiting(accountKey: key) }
         accounts.preserveChanges = { [queue] key, folder in try queue.copyUnfinished(accountKey: key, into: folder) }
     }
 
@@ -328,6 +329,15 @@ final class UploadCenter {
     func removeFinished() {
         for entry in entries where entry.status == .done { queue.remove(id: entry.id) }
         reload()
+    }
+
+    /// The server accepts connections again: waiting uploads do not sit out their delay.
+    func retryWaiting(accountKey: String) async {
+        for entry in queue.all() where entry.accountKey == accountKey && entry.status == .waiting {
+            queue.update(id: entry.id) { if $0.status == .waiting { $0.nextAttemptAt = nil } }
+        }
+        reload()
+        await pump()
     }
 
     /// After a sign-out: running transfers stop (also the Share extension's), all of the

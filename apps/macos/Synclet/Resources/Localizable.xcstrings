@@ -750,6 +750,46 @@
           }
         }
       }
+    },
+    "The server’s certificate has changed": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Das Zertifikat des Servers hat sich geändert"
+          }
+        }
+      }
+    },
+    "The server’s certificate is not trusted": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dem Zertifikat des Servers wird nicht vertraut"
+          }
+        }
+      }
+    },
+    "Check Certificate…": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Zertifikat prüfen …"
+          }
+        }
+      }
+    },
+    "Connection not encrypted. Sign in again with an https:// address.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verbindung nicht verschlüsselt. Melde dich mit einer https://-Adresse neu an."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -140,7 +140,7 @@ public struct AuthAPI: Sendable {
             (data, response) = try await session.data(for: request, delegate: NoRedirects())
         } catch let error as URLError {
             if error.code == .cancelled { throw CancellationError() }
-            throw SyncAPIError.transport(error.code, message: error.localizedDescription)
+            throw SyncAPIError(error)
         }
         guard let http = response as? HTTPURLResponse else { throw SyncAPIError.invalidResponse("Not an HTTP response") }
         guard (200...299).contains(http.statusCode) else { throw SyncAPIClient.error(http, data: data) }

@@ -37,6 +37,8 @@ struct AccountMenuState: Equatable, Sendable {
         case connecting
         case offline
         case needsLogin
+        /// The server's certificate is not (`changed`: any more) trusted; syncing pauses.
+        case certificate(changed: Bool)
         /// A non-informational problem of this account within ``recentProblemWindow``.
         case error
         case unknown
@@ -47,10 +49,11 @@ struct AccountMenuState: Equatable, Sendable {
 
     var kind: Kind
 
-    /// Precedence: sign-in > offline > recent error > connection.
+    /// Precedence: sign-in > certificate > offline > recent error > connection.
     static func derive(status: AccountStatus, connection: SyncConnectionState, lastSync: Date?,
                        problems: [ErrorLogEntry], accountKey: String, now: Date) -> AccountMenuState {
         if status == .needsLogin || connection == .authFailed { return AccountMenuState(kind: .needsLogin) }
+        if case .certificateRefused(let changed) = status { return AccountMenuState(kind: .certificate(changed: changed)) }
         if connection == .offline { return AccountMenuState(kind: .offline) }
         if hasRecentProblem(problems, accountKey: accountKey, now: now) { return AccountMenuState(kind: .error) }
         switch connection {
@@ -68,12 +71,16 @@ struct AccountMenuState: Equatable, Sendable {
         }
     }
 
-    /// The menu bar icon carries a badge: an account needs signing in again, or a recent problem.
+    /// The menu bar icon carries a badge: an account needs signing in again or has a refused certificate, or a recent problem.
     static func showsBadge(statuses: [AccountStatus], problems: [ErrorLogEntry], now: Date) -> Bool {
-        statuses.contains(.needsLogin) || hasRecentProblem(problems, accountKey: nil, now: now)
+        statuses.contains { $0 != .ok } || hasRecentProblem(problems, accountKey: nil, now: now)
     }
 
     var showsSignInAgain: Bool { kind == .needsLogin }
+    var showsCheckCertificate: Bool {
+        if case .certificate = kind { return true }
+        return false
+    }
 
     var symbol: String {
         switch kind {
@@ -81,6 +88,7 @@ struct AccountMenuState: Equatable, Sendable {
         case .connecting: return "arrow.triangle.2.circlepath"
         case .offline: return "wifi.slash"
         case .needsLogin: return "person.crop.circle.badge.exclamationmark"
+        case .certificate: return "exclamationmark.shield"
         case .error: return "exclamationmark.triangle"
         case .unknown: return "questionmark.circle"
         }
@@ -96,6 +104,7 @@ struct AccountMenuState: Equatable, Sendable {
         case .connecting: return String(localized: "Connecting…")
         case .offline: return String(localized: "Offline")
         case .needsLogin: return String(localized: "Sign-in required")
+        case .certificate(let changed): return AccountStatus.certificateRefused(changed: changed).label
         case .error: return String(localized: "Error")
         case .unknown: return String(localized: "Status unknown")
         }

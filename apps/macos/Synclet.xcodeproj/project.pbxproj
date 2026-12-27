@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		003D3093ACFB98AEAA31D7A4 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1134399FB18B2F00CD3A86B1 /* Assets.xcassets */; };
 		03CD7451B882E670BE53CEEF /* BrowserLogin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F21569AA77C665C13230E0D /* BrowserLogin.swift */; };
+		1360AA9E4DEB69FF87413BD5 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 5C709D6F5000258674CAA1AB /* InfoPlist.xcstrings */; };
 		1456A5996BBCE3E3EAA8B070 /* SyncletApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32D73CFA702E4FE76780D862 /* SyncletApp.swift */; };
 		1866A9D5D2851D9D590E45EF /* SystemIntegration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98CDF2ADD7967B204D325FDF /* SystemIntegration.swift */; };
 		190ED6BF5373EDBCB3FA9A63 /* LoginModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B95538C4E2F3B17506ED94 /* LoginModelTests.swift */; };
@@ -83,6 +84,7 @@
 		5978CDE2723F53AC909B6B79 /* MenuStatusTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuStatusTests.swift; sourceTree = "<group>"; };
 		5B90A721D2F5C4F0CC408F7F /* PinningModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinningModel.swift; sourceTree = "<group>"; };
 		5C012770316EF6E044EF2A5B /* SyncletTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SyncletTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		5C709D6F5000258674CAA1AB /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 		6168701B33DB1A48BB8DBA61 /* AccountsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountsSettingsView.swift; sourceTree = "<group>"; };
 		68C462B589EC6802F050E35E /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		6E1C09F4365D1A544933145F /* PinningModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinningModelTests.swift; sourceTree = "<group>"; };
@@ -212,6 +214,7 @@
 			isa = PBXGroup;
 			children = (
 				1134399FB18B2F00CD3A86B1 /* Assets.xcassets */,
+				5C709D6F5000258674CAA1AB /* InfoPlist.xcstrings */,
 				7788E4FC410E32DE5F3596B2 /* Localizable.xcstrings */,
 			);
 			path = Resources;
@@ -357,6 +360,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				003D3093ACFB98AEAA31D7A4 /* Assets.xcassets in Resources */,
+				1360AA9E4DEB69FF87413BD5 /* InfoPlist.xcstrings in Resources */,
 				9A3AA15C41860550080179EE /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

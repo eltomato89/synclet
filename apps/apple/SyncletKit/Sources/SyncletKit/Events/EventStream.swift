@@ -99,7 +99,7 @@ public final class EventStream: Sendable {
     ///     monotonic clock in seconds).
     public init(url: URL, token: @escaping @Sendable () async throws -> String, session: URLSession = .shared,
                 timing: EventStreamTiming = EventStreamTiming(),
-                sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                sleep: @escaping @Sendable (Duration) async throws -> Void = EventStream.pause,
                 random: @escaping @Sendable (ClosedRange<Double>) -> Double = { Double.random(in: $0) },
                 uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.url = url
@@ -109,6 +109,13 @@ public final class EventStream: Sendable {
         self.sleep = sleep
         self.random = random
         self.uptime = uptime
+    }
+
+    /// `Task.sleep(for:)` in a closure as the default of `sleep` aborts when built with Xcode 26.6 ("freed
+    /// pointer was not the last allocation") once the stream ends during the delay.
+    public static let pause: @Sendable (Duration) async throws -> Void = { duration in
+        let (seconds, attoseconds) = duration.components
+        try await Task.sleep(nanoseconds: UInt64(max(0, seconds)) * 1_000_000_000 + UInt64(max(0, attoseconds) / 1_000_000_000))
     }
 
     /// `<origin>/api/sync/v1/events`.
@@ -223,7 +230,8 @@ public final class EventStream: Sendable {
         let bytes: URLSession.AsyncBytes
         let http: HTTPURLResponse
         do {
-            let (stream, response) = try await session.bytes(for: request)
+            // `bytes(for:)` never asks the session's delegate about the server's certificate, only the task's.
+            let (stream, response) = try await session.bytes(for: request, delegate: session.delegate as? ServerTrust)
             guard let response = response as? HTTPURLResponse else {
                 return .disconnected(.http(status: 0), openFor: nil, retryAfter: nil, serverRetry: nil)
             }
@@ -266,7 +274,7 @@ public final class EventStream: Sendable {
         if Task.isCancelled || error is CancellationError { return .cancelled }
         if let urlError = error as? URLError {
             // A `.cancelled` we did not cause (session/system) is a disconnect like any other.
-            return .disconnected(.network(urlError.code), openFor: nil, retryAfter: nil, serverRetry: nil)
+            return .disconnected(.network(urlError.isCertificateFailure ? .serverCertificateUntrusted : urlError.code), openFor: nil, retryAfter: nil, serverRetry: nil)
         }
         return .disconnected(.network(.unknown), openFor: nil, retryAfter: nil, serverRetry: nil)
     }

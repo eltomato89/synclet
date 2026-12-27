@@ -18,6 +18,12 @@ struct MockResponse {
     var status: Int
     var body: Data
     var contentType: String
+    /// Fails the request with this transport error instead of answering.
+    var failure: URLError.Code?
+
+    static func failure(_ code: URLError.Code) -> MockResponse {
+        MockResponse(status: 0, body: Data(), contentType: "", failure: code)
+    }
 
     static func json(_ status: Int, _ text: String) -> MockResponse {
         MockResponse(status: status, body: Data(text.utf8), contentType: "application/json")
@@ -78,6 +84,10 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             return
         }
         let mock = handler(recordedRequest)
+        if let failure = mock.failure {
+            client?.urlProtocol(self, didFailWithError: URLError(failure))
+            return
+        }
         let response = HTTPURLResponse(url: request.url!, statusCode: mock.status, httpVersion: "HTTP/1.1",
                                        headerFields: ["Content-Type": mock.contentType])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)

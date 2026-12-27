@@ -680,7 +680,10 @@ public final class BackgroundUploader: NSObject, Sendable {
     static func isOffline(_ error: Error) -> Bool {
         switch (error as? URLError)?.code {
         case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
-             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .callIsActive: return true
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .callIsActive,
+             // The server's certificate is refused: the upload waits until the user accepted it.
+             .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid: return true
         default: return false
         }
     }
@@ -797,6 +800,22 @@ extension BackgroundUploader: URLSessionDataDelegate, URLSessionDownloadDelegate
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         complete(task, error: error)
         state.withLock { _ = $0.running.remove(task) }
+    }
+
+    /// The session serves all accounts, so the certificate is judged per task: accepted when it is
+    /// the one pinned for the account of the task's entry, otherwise the system decides.
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                           completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let tag = TaskTag(task.taskDescription), let entry = queue.entry(id: tag.entryId) else {
+            return completionHandler(.performDefaultHandling, nil)
+        }
+        let answer = ServerTrust(accounts: accounts, key: entry.accountKey).answer(challenge)
+        completionHandler(answer.disposition, answer.credential)
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(ServerTrust.redirect(from: response.url, to: request))
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

@@ -120,6 +120,9 @@ private struct ShareFolderList: View {
             return
         } catch let error as SyncAPIError where error.isSpaceUnavailable {
             failure = String(localized: "Not Available")
+        } catch let error as SyncAPIError where error.isCertificateFailure {
+            // Only the app may ask about a certificate.
+            failure = error.localizedDescription
         } catch {
             failure = String(localized: "Folders can’t be loaded.")
         }

@@ -52,6 +52,12 @@ struct AccountRow: View {
             Label(entry.status.label, systemImage: entry.status == .ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(entry.status == .ok ? Color.secondary : Color.orange)
+            if entry.account.isUnencrypted {
+                Label("Connection not encrypted. Sign in again with an https:// address.", systemImage: "lock.open.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("account.unencrypted")
+            }
         }
     }
 }

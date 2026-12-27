@@ -9,11 +9,16 @@ enum AccountStatus: Equatable, Sendable {
     case ok
     /// The server rejected the device token (or none is stored) ⇒ "Sign In Again" (keeps the domain).
     case signInRequired
+    /// The server's certificate is not (any more) trusted: nothing is sent until the user
+    /// accepts it or the server has a trusted one. `changed`: another one was accepted before.
+    case certificateRefused(changed: Bool)
 
     var label: String {
         switch self {
         case .ok: return String(localized: "Signed in")
         case .signInRequired: return String(localized: "Sign-in required")
+        case .certificateRefused(true): return String(localized: "The server’s certificate has changed")
+        case .certificateRefused(false): return String(localized: "The server’s certificate is not trusted")
         }
     }
 }
@@ -72,6 +77,12 @@ final class AccountsModel {
     static let selectedAccountKey = "selectedAccount"
 
     private(set) var entries: [AccountEntry] = []
+    /// The question about an account's changed certificate (dialog of the account list).
+    let certificateConfirmation = CertificateConfirmation()
+    /// Why a certificate check failed; shown once.
+    var certificateError: String?
+    /// Called with the key after a certificate check succeeded (waiting uploads start at once).
+    @ObservationIgnored var onCertificateAccepted: ((String) async -> Void)?
     /// The account the browser shows; persisted. Always one of ``entries`` (or `nil` without accounts).
     var selectedKey: String? {
         didSet {
@@ -128,7 +139,9 @@ final class AccountsModel {
             let failed = AuthFailureSignal.pending(container: container, key16: account.key16) != nil
             // Only a missing token asks for a sign-in; a keychain read error is transient.
             let missingToken = manager.credentials.lookupToken(for: account.key) == .notFound
-            return AccountEntry(account: account, status: failed || missingToken ? .signInRequired : .ok)
+            let refused = CertificateSignal.isPending(accounts: manager.accounts, key: account.key)
+            return AccountEntry(account: account, status: failed || missingToken ? .signInRequired
+                                : refused ? .certificateRefused(changed: account.pin != nil) : .ok)
         }
         if selectedKey.flatMap(entry(key:)) == nil {
             selectedKey = entries.first?.id
@@ -146,8 +159,8 @@ final class AccountsModel {
     /// Adds (or replaces) the account of a finished browser login and selects it. Signing in
     /// again clears the auth-failure marker and keeps the domain.
     @discardableResult
-    func add(server: URL, tokens: AppTokens) async throws -> StoredAccount {
-        let stored = try await manager.add(server: server, tokens: tokens)
+    func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
+        let stored = try await manager.add(server: server, tokens: tokens, pin: pin)
         await didSignIn(stored)
         return stored
     }
@@ -155,6 +168,11 @@ final class AccountsModel {
     /// Shared tail of every sign-in (also the DEBUG test login).
     func didSignIn(_ stored: StoredAccount) async {
         AuthFailureSignal.clear(container: container, key16: stored.key16)
+        if let known = entry(key: stored.key), known.account.serverURL != stored.serverURL {
+            // The monitor's stream goes to the previous address (http until now): start a new one.
+            monitors[stored.key]?.stop()
+            monitors[stored.key] = nil
+        }
         let existingMonitor = monitors[stored.key]
         reload()
         selectedKey = stored.key
@@ -200,6 +218,27 @@ final class AccountsModel {
         await onSignOut?(key)
     }
 
+    // MARK: - Server certificate
+
+    /// "Check Certificate": asks the user when the certificate is still not trusted; accepting it
+    /// lets the account go on. Errors end up in ``certificateError``.
+    func checkCertificate(key: String) async {
+        do {
+            try await manager.checkCertificate(key: key) { [certificateConfirmation] in await certificateConfirmation.ask($0) }
+        } catch CertificateError.declined {
+            return
+        } catch is CancellationError {
+            return
+        } catch {
+            certificateError = error.localizedDescription
+            return
+        }
+        reload()
+        monitors[key]?.restart()
+        await resolver.resolveTransientErrors(domain: manager.domain(for: key))
+        await onCertificateAccepted?(key)
+    }
+
     // MARK: - Foreground monitors
 
     /// App active: one ``ForegroundMonitor`` per signed-in account (tests pass a factory).
@@ -239,7 +278,8 @@ final class AccountsModel {
                 // New or lost spaces, changed rights: the browser and the sidebar follow.
                 monitor.onSpacesChanged = { [weak self] in self?.reload() }
                 monitors[entry.id] = monitor
-                if entry.status == .ok { monitor.start() }
+                // A refused certificate goes on trying: it recovers by itself when the server's is fine again.
+                if entry.status != .signInRequired { monitor.start() }
             }
             if entry.status == .signInRequired, monitor.state != .authFailed {
                 monitor.suspendForSignIn()

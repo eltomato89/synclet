@@ -10,11 +10,16 @@ enum AccountStatus: Equatable, Sendable {
     case ok
     /// The extension reported a rejected device token ⇒ sign in again (keeps the domain).
     case needsLogin
+    /// The server's certificate is not (any more) trusted: nothing is sent until the user
+    /// accepts it or the server has a trusted one. `changed`: another one was accepted before.
+    case certificateRefused(changed: Bool)
 
     var label: String {
         switch self {
         case .ok: return String(localized: "OK")
         case .needsLogin: return String(localized: "Sign-in required")
+        case .certificateRefused(true): return String(localized: "The server’s certificate has changed")
+        case .certificateRefused(false): return String(localized: "The server’s certificate is not trusted")
         }
     }
 }
@@ -42,6 +47,8 @@ enum PendingChanges: Equatable, Sendable {
 @Observable
 final class AccountsModel {
     private(set) var entries: [AccountEntry] = []
+    /// The question about an account's changed certificate (dialog of the account list).
+    let certificateConfirmation = CertificateConfirmation()
     /// Last error of an action (open in Finder …), shown by the app.
     var lastActionError: String?
     /// Live-change monitor per account key (connection state and last sync for the menu).
@@ -89,7 +96,9 @@ final class AccountsModel {
             let failed = AuthFailureSignal.pending(container: container, key16: account.key16) != nil
             // Only a missing token asks for a sign-in; a keychain read error is transient.
             let missingToken = manager.credentials.lookupToken(for: account.key) == .notFound
-            return AccountEntry(account: account, status: failed || missingToken ? .needsLogin : .ok)
+            let refused = CertificateSignal.isPending(accounts: manager.accounts, key: account.key)
+            return AccountEntry(account: account, status: failed || missingToken ? .needsLogin
+                                : refused ? .certificateRefused(changed: account.pin != nil) : .ok)
         }
         syncMonitors()
     }
@@ -132,7 +141,8 @@ final class AccountsModel {
             } else {
                 monitor = makeMonitor(entry.account)
                 monitors[entry.id] = monitor
-                if entry.status == .ok { monitor.start() }
+                // A refused certificate goes on trying: it recovers by itself when the server's is fine again.
+                if entry.status != .needsLogin { monitor.start() }
             }
             if entry.status == .needsLogin, monitor.state != .authFailed {
                 monitor.suspendForSignIn()
@@ -150,10 +160,15 @@ final class AccountsModel {
     /// Adds (or replaces) the account of a finished browser login. Re-login of an account
     /// that needed it clears the marker and keeps the domain.
     @discardableResult
-    func add(server: URL, tokens: AppTokens) async throws -> StoredAccount {
+    func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
         let wasEmpty = manager.accounts.all().isEmpty
-        let stored = try await manager.add(server: server, tokens: tokens)
+        let stored = try await manager.add(server: server, tokens: tokens, pin: pin)
         AuthFailureSignal.clear(container: container, key16: stored.key16)
+        if let known = entry(key: stored.key), known.account.serverURL != stored.serverURL {
+            // The monitor's stream goes to the previous address (http until now): start a new one.
+            monitors[stored.key]?.stop()
+            monitors[stored.key] = nil
+        }
         let existingMonitor = monitors[stored.key]
         reload()
         // A monitor from before the sign-in reconnects with the new token (also out of `.authFailed`).
@@ -191,6 +206,26 @@ final class AccountsModel {
         ErrorLog(container: container).remove(accountKey: key)
         reload()
         return preserved
+    }
+
+    // MARK: - Server certificate
+
+    /// "Check Certificate": asks the user when the certificate is still not trusted; accepting it
+    /// lets the account go on. Errors end up in ``lastActionError``.
+    func checkCertificate(key: String) async {
+        do {
+            try await manager.checkCertificate(key: key) { [certificateConfirmation] in await certificateConfirmation.ask($0) }
+        } catch CertificateError.declined {
+            return
+        } catch is CancellationError {
+            return
+        } catch {
+            lastActionError = error.localizedDescription
+            return
+        }
+        reload()
+        monitors[key]?.restart()
+        await finder.resolveTransientErrors(domain: manager.domain(for: key))
     }
 
     // MARK: - Finder / web

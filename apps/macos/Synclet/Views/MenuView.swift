@@ -9,6 +9,8 @@ struct AppActions {
     /// `nil` = add an account; an account = sign in again (prefilled).
     var signIn: (StoredAccount?) -> Void
     var signOut: (String) -> Void
+    /// Asks about the account's refused server certificate.
+    var checkCertificate: (String) -> Void = { _ in }
     var showSettings: () -> Void
     var quit: () -> Void
     /// Opens Finder at the file of a "Letzte Probleme" entry.
@@ -76,6 +78,7 @@ enum AccountMenuSection {
         switch status {
         case .ok: return "checkmark.circle"
         case .needsLogin: return "person.crop.circle.badge.exclamationmark"
+        case .certificateRefused: return "exclamationmark.shield"
         }
     }
 }

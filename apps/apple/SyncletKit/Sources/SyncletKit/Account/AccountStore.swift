@@ -24,10 +24,14 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
     /// `Date` reference, so it round-trips exactly). An auth failure of an operation that started before it may have used the
     /// previous token and is ignored (it must not mark the fresh sign-in as rejected).
     public var signedInAt: Date?
+    /// SHA-256 (hex) of the server certificate the user accepted although the system does not trust
+    /// it; `nil` for a server with a trusted certificate. Counts for ``serverURL`` only (``pin``).
+    public var pinnedCertificate: String?
 
     public init(key: String, serverURL: URL, userId: String, username: String, displayName: String,
                 spaces: [SyncSpace], addedAt: Date = Date(), deviceName: String? = nil,
-                deviceId: String? = nil, email: String? = nil, signedInAt: Date? = nil) {
+                deviceId: String? = nil, email: String? = nil, signedInAt: Date? = nil,
+                pinnedCertificate: String? = nil) {
         self.key = key
         self.serverURL = serverURL
         self.userId = userId
@@ -39,6 +43,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
         self.deviceId = deviceId
         self.email = email
         self.signedInAt = signedInAt
+        self.pinnedCertificate = pinnedCertificate
     }
 
     public var id: String { key }
@@ -46,13 +51,22 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
     /// Directory name and File Provider domain identifier (see ``AccountStore/key16(for:)``).
     public var key16: String { AccountStore.key16(for: key) }
 
+    /// The accepted certificate, bound to host and port of ``serverURL``.
+    public var pin: PinnedCertificate? { PinnedCertificate(server: serverURL, fingerprint: pinnedCertificate) }
+
+    /// An account of an earlier version that still talks http to a server in the local network.
+    /// It keeps working; the app advises to sign in again with https.
+    public var isUnencrypted: Bool {
+        serverURL.scheme?.lowercased() != "https" && !ServerURL.isThisDevice(serverURL.host(percentEncoded: false) ?? "")
+    }
+
     /// `Synclet – <username>@<host>`.
     public var domainDisplayName: String {
         "Synclet – \(username)@\(ServerURL.displayHost(serverURL))"
     }
 
     private enum CodingKeys: String, CodingKey {
-        case v, key, serverURL, userId, username, displayName, spaces, addedAt, deviceName, deviceId, email, signedInAt
+        case v, key, serverURL, userId, username, displayName, spaces, addedAt, deviceName, deviceId, email, signedInAt, pinnedCertificate
     }
 
     public init(from decoder: Decoder) throws {
@@ -68,6 +82,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
         deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId)
         email = try c.decodeIfPresent(String.self, forKey: .email)
         signedInAt = try c.decodeIfPresent(Double.self, forKey: .signedInAt).map(Date.init(timeIntervalSinceReferenceDate:))
+        pinnedCertificate = try c.decodeIfPresent(String.self, forKey: .pinnedCertificate)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -85,6 +100,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
         try c.encodeIfPresent(email, forKey: .email)
         // Sub-second precision (the ISO 8601 dates of this file have whole seconds only).
         try c.encodeIfPresent(signedInAt?.timeIntervalSinceReferenceDate, forKey: .signedInAt)
+        try c.encodeIfPresent(pinnedCertificate, forKey: .pinnedCertificate)
     }
 }
 
@@ -200,6 +216,24 @@ public final class AccountStore: Sendable {
     /// directory (leftovers of an earlier sign-in are removed).
     @discardableResult
     public func upsert(_ account: StoredAccount) throws -> StoredAccount {
+        try Self.writing.withLock { try store(account) }
+    }
+
+    /// Changes a stored account; `nil` when it does not exist (any more). Without a change nothing is written.
+    @discardableResult
+    func update(key: String, _ change: (inout StoredAccount) -> Void) throws -> StoredAccount? {
+        try Self.writing.withLock {
+            guard let existing = account(key: key) else { return nil }
+            var changed = existing
+            change(&changed)
+            return changed == existing ? existing : try store(changed)
+        }
+    }
+
+    /// Accounts are only written by the app; its read-modify-writes must not undo each other.
+    private static let writing = NSLock()
+
+    private func store(_ account: StoredAccount) throws -> StoredAccount {
         var stored = account
         // Whole seconds: the JSON stores ISO 8601 without fractions.
         stored.addedAt = Date(timeIntervalSince1970: account.addedAt.timeIntervalSince1970.rounded(.down))

@@ -24,23 +24,38 @@ final class ServerURLTests: XCTestCase {
         XCTAssertEqual(try normalized("http://127.0.0.1"), "http://127.0.0.1")
     }
 
-    func testPrivateIPsHTTPAllowed() throws {
-        XCTAssertEqual(try normalized("http://192.168.1.10:3000/api"), "http://192.168.1.10:3000")
-        XCTAssertEqual(try normalized("http://10.0.0.5"), "http://10.0.0.5")
-        XCTAssertEqual(try normalized("http://172.20.1.1"), "http://172.20.1.1")
+    func testHTTPToAnotherDeviceIsNotAllowed() {
+        for address in ["http://192.168.1.10:3000/api", "http://10.0.0.5", "http://172.20.1.1", "http://nas", "http://nas.local",
+                        "http://8.8.8.8", "http://synclet.dw83.de", "http://127.0.0.1.example.com"] {
+            XCTAssertThrowsError(try ServerURL.normalize(address), address) {
+                XCTAssertEqual($0 as? ServerURLError, .httpNotAllowed, address)
+            }
+        }
+    }
+
+    func testPrivateAddressWithoutSchemeMeansHTTPS() throws {
+        XCTAssertEqual(try normalized("192.168.1.10:3000"), "https://192.168.1.10:3000")
+        XCTAssertEqual(try normalized("http://[::1]:3000"), "http://[::1]:3000")
+        XCTAssertEqual(try normalized("http://127.0.0.53"), "http://127.0.0.53")
+    }
+
+    /// Accounts of earlier versions stay as they are; only the app's note tells them apart.
+    func testStoredHTTPAccountIsKeptAndMarkedAsUnencrypted() throws {
+        let store = AccountStore(directory: Fixtures.tempDirectory())
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        func account(_ url: String) throws -> StoredAccount {
+            try store.upsert(StoredAccount(key: url, serverURL: URL(string: url)!, userId: "u1", username: "jens",
+                                           displayName: "Jens", spaces: [Fixtures.personal]))
+            return try XCTUnwrap(store.account(key: url))
+        }
+        XCTAssertTrue(try account("http://192.168.1.10:3000").isUnencrypted)
+        XCTAssertFalse(try account("http://localhost:3000").isUnencrypted)
+        XCTAssertFalse(try account("https://192.168.1.10:3000").isUnencrypted)
+        XCTAssertNil(try account("http://192.168.1.10:3000").pin)
     }
 
     func testFTPThrows() {
         XCTAssertThrowsError(try ServerURL.normalize("ftp://x")) { XCTAssertEqual($0 as? ServerURLError, .invalid) }
-    }
-
-    func testPublicIPOverHTTPThrows() {
-        XCTAssertThrowsError(try ServerURL.normalize("http://8.8.8.8")) { XCTAssertEqual($0 as? ServerURLError, .invalid) }
-        XCTAssertThrowsError(try ServerURL.normalize("http://172.32.0.1"))
-    }
-
-    func testPublicHostOverHTTPThrows() {
-        XCTAssertThrowsError(try ServerURL.normalize("http://synclet.dw83.de"))
     }
 
     func testEmptyAndGarbageThrow() {

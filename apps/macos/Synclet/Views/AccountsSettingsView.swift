@@ -41,9 +41,17 @@ struct AccountRow: View {
                 Text(verbatim: "\(entry.account.displayName) · \(entry.status.label)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if entry.account.isUnencrypted {
+                    Label("Connection not encrypted. Sign in again with an https:// address.", systemImage: "lock.open")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
             }
             Spacer()
-            if entry.status == .needsLogin {
+            if case .certificateRefused = entry.status {
+                Button("Check Certificate…") { actions.checkCertificate(entry.id) }
+            }
+            if entry.status == .needsLogin || entry.account.isUnencrypted {
                 Button("Sign In Again…") { actions.signIn(entry.account) }
             }
             Button("Sign Out…") { actions.signOut(entry.id) }

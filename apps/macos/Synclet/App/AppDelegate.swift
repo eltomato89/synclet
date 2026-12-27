@@ -46,6 +46,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 Task { await self.confirmSignOut(key: key) }
             },
+            checkCertificate: { [weak self] key in
+                guard let self else { return }
+                // The dialog is a sheet of the settings window.
+                self.showSettings()
+                Task {
+                    await self.accounts.checkCertificate(key: key)
+                    self.presentActionError()
+                }
+            },
             showSettings: { [weak self] in self?.showSettings() },
             quit: { NSApp.terminate(nil) },
             revealProblem: { [weak self] entry in

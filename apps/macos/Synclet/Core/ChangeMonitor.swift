@@ -352,15 +352,6 @@ final class ChangeMonitor {
 // MARK: - Production
 
 extension ChangeMonitor {
-    /// Session of the event streams (no cache, fails fast while offline).
-    private static let streamSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        configuration.urlCache = nil
-        configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
-    }()
-
     /// The monitor of a stored account, wired to the system (`NSFileProviderManager`,
     /// keychain, `NWPathMonitor`, `NSWorkspace`).
     static func live(account: StoredAccount, manager: AccountManager, container: URL,
@@ -373,7 +364,7 @@ extension ChangeMonitor {
         let stream = EventStream(url: EventStream.url(origin: account.serverURL), token: {
             guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
             return token
-        }, session: streamSession)
+        }, session: manager.session(for: key, .events))
         let domains = SystemFileProviderDomains()
         let dependencies = Dependencies(
             events: { stream.events() },

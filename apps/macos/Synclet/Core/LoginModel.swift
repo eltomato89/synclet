@@ -30,7 +30,8 @@ enum LoginError: Error, Equatable, LocalizedError {
 }
 
 /// "Add account":
-/// 1. Server field → ``ServerURL/normalize(_:)`` → `GET /api/health` (200 JSON) →
+/// 1. Server field → ``ServerURL/normalize(_:)`` → the server's certificate (``SignInConnection``: a
+///    dialog only when the system does not trust it) → `GET /api/health` (200 JSON) →
 ///    `GET /api/sync/v1/capabilities` (200, 401/403 with a Sync API error body, or 404 for an
 ///    older Synclet); anything else ⇒ "No Synclet server at <host>".
 /// 2. ``PKCE/make()`` → `ASWebAuthenticationSession` on `<server>/app-login` (`client_id=macos`,
@@ -53,16 +54,21 @@ final class LoginModel {
     var errorMessage: String?
 
     @ObservationIgnored private let accounts: AccountsModel
-    @ObservationIgnored private let session: URLSession
+    /// The question about a certificate the system does not trust.
+    let certificateConfirmation = CertificateConfirmation()
+    @ObservationIgnored private let connect: (URL) -> SignInConnection
     @ObservationIgnored private let browser: WebAuthenticating
     @ObservationIgnored private let loginHint: String?
+    /// Accepted before (sign in again).
+    @ObservationIgnored private let previousPin: PinnedCertificate?
     /// The running sign-in (``start()``); cancelled when the window closes.
     @ObservationIgnored private var task: Task<Void, Never>?
 
-    init(accounts: AccountsModel, prefill: StoredAccount? = nil, session: URLSession = .shared,
-         browser: WebAuthenticating? = nil) {
+    init(accounts: AccountsModel, prefill: StoredAccount? = nil, session: URLSession? = nil,
+         browser: WebAuthenticating? = nil, connect: ((URL) -> SignInConnection)? = nil) {
         self.accounts = accounts
-        self.session = session
+        self.connect = connect ?? { SignInConnection(server: $0, session: session) }
+        previousPin = prefill?.pin
         self.browser = browser ?? BrowserLogin()
         serverInput = prefill.map { Self.input(for: $0.serverURL) } ?? ""
         loginHint = prefill?.username
@@ -72,10 +78,11 @@ final class LoginModel {
         }
     }
 
-    /// Server field text for a stored origin (scheme only when it is not https).
+    /// Server field text for a stored origin. An http address of another device becomes one without
+    /// a scheme: signing in again needs https.
     static func input(for url: URL) -> String {
         let host = ServerURL.displayHost(url)
-        return url.scheme == "https" ? host : "\(url.scheme ?? "http")://\(host)"
+        return url.scheme == "https" || !ServerURL.isThisDevice(url.host() ?? "") ? host : "\(url.scheme ?? "http")://\(host)"
     }
 
     /// Starts ``signIn()`` as a task that ``cancel()`` can stop (buttons of the login window).
@@ -89,6 +96,7 @@ final class LoginModel {
     func cancel() {
         task?.cancel()
         task = nil
+        certificateConfirmation.answer(false)
     }
 
     /// Runs the whole flow; errors end up in ``errorMessage``.
@@ -98,11 +106,18 @@ final class LoginModel {
         errorMessage = nil
         defer { isBusy = false }
         do {
-            let server = try await checkServer(serverInput)
+            let connection = try await checkServer(serverInput)
+            let server = connection.server
             let pkce = PKCE.make()
-            let auth = AuthAPI(session: session)
+            let auth = AuthAPI(session: connection.session)
             let url = auth.authorizeURL(server: server, challenge: pkce.challenge, state: pkce.state, loginHint: loginHint)
-            let redirect = try await browser.authenticate(url: url, callbackScheme: AuthAPI.callbackScheme)
+            let redirect: URL
+            do {
+                redirect = try await browser.authenticate(url: url, callbackScheme: AuthAPI.callbackScheme)
+            } catch BrowserLoginError.cancelled where connection.pin != nil && !Task.isCancelled {
+                // The browser does not know the accepted certificate; it asks on its own.
+                throw CertificateError.browserStopped
+            }
             let code: String
             do {
                 code = try AuthAPI.code(fromRedirect: redirect, expectedState: pkce.state)
@@ -113,10 +128,12 @@ final class LoginModel {
             }
             let tokens = try await auth.exchangeCode(server: server, code: code, verifier: pkce.verifier)
             try Task.checkCancellation()
-            let stored = try await accounts.add(server: server, tokens: tokens)
+            let stored = try await accounts.add(server: server, tokens: tokens, pin: connection.pin)
             step = .done(title: "\(stored.username)@\(ServerURL.displayHost(stored.serverURL))")
         } catch BrowserLoginError.cancelled {
             // Window closed by the user: no message.
+        } catch CertificateError.declined {
+            // "Cancel" in the certificate dialog: nothing was sent.
         } catch is CancellationError {
             // Login window closed meanwhile.
         } catch {
@@ -125,23 +142,36 @@ final class LoginModel {
         }
     }
 
-    /// Normalizes the input and checks that a Synclet server answers there. Returns the origin.
-    func checkServer(_ input: String) async throws -> URL {
+    /// Normalizes the input, checks the server's certificate and that a Synclet server answers
+    /// there (no request carries credentials). Returns the connection for the rest of the sign-in.
+    func checkServer(_ input: String) async throws -> SignInConnection {
         let server: URL
         do {
             server = try ServerURL.normalize(input)
+        } catch ServerURLError.httpNotAllowed {
+            throw ServerURLError.httpNotAllowed
         } catch {
             throw LoginError.invalidAddress
         }
         let host = ServerURL.displayHost(server)
+        let connection = connect(server)
+        do {
+            let previous = previousPin.flatMap { PinnedCertificate(server: server, fingerprint: $0.fingerprint) == $0 ? $0 : nil }
+            try await connection.establish(previousFingerprint: previous?.fingerprint, isSignIn: true) { [certificateConfirmation] in
+                await certificateConfirmation.ask($0)
+            }
+        } catch is SyncAPIError {
+            throw LoginError.unreachable(host: host)
+        }
 
-        let (healthStatus, healthBody) = try await get(server.appending(path: "api/health"), host: host)
+        let (healthStatus, healthBody) = try await get(server.appending(path: "api/health"), host: host, session: connection.session)
         guard healthStatus == 200,
               (try? JSONSerialization.jsonObject(with: healthBody)) as? [String: Any] != nil else {
             throw LoginError.notSynclet(host: host)
         }
 
-        let (capStatus, capBody) = try await get(server.appending(path: "api/sync/v1/capabilities"), host: host)
+        let (capStatus, capBody) = try await get(server.appending(path: "api/sync/v1/capabilities"), host: host,
+                                                session: connection.session)
         switch capStatus {
         case 200:
             guard (try? JSONSerialization.jsonObject(with: capBody)) as? [String: Any] != nil else {
@@ -157,10 +187,10 @@ final class LoginModel {
         default:
             throw LoginError.notSynclet(host: host)
         }
-        return server
+        return connection
     }
 
-    private func get(_ url: URL, host: String) async throws -> (Int, Data) {
+    private func get(_ url: URL, host: String, session: URLSession) async throws -> (Int, Data) {
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
         request.httpShouldHandleCookies = false

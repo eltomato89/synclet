@@ -187,7 +187,7 @@ struct BrowserShell: View {
                     } header: {
                         HStack {
                             Text(verbatim: entry.title)
-                            if entry.status == .signInRequired {
+                            if entry.status != .ok || entry.account.isUnencrypted {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                             }
                         }
@@ -371,7 +371,7 @@ struct AccountMenu: View {
             Button("Manage Accounts…", systemImage: "person.2") { showAccounts() }
                 .accessibilityIdentifier("root.manageAccounts")
         } label: {
-            Label("Accounts", systemImage: accounts.selectedEntry?.status == .signInRequired
+            Label("Accounts", systemImage: accounts.selectedEntry.map { $0.status != .ok || $0.account.isUnencrypted } ?? false
                   ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
         }
         .accessibilityIdentifier("root.accounts")

@@ -44,6 +44,8 @@
 	</dict>
 	<key>NSHumanReadableCopyright</key>
 	<string>© Jens Köhler</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Synclet connects to your server when it is in your local network.</string>
 	<key>SyncletAppGroup</key>
 	<string>$(SYNCLET_APP_GROUP)</string>
 	<key>SyncletKeychainAccessGroup</key>

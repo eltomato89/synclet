@@ -69,7 +69,7 @@ final class ShareModel {
         return SyncAPIClient(baseURL: account.serverURL, token: {
             guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
             return token
-        })
+        }, session: AccountSessions.session(for: key, in: accountStore))
     }
 
     func close() {
