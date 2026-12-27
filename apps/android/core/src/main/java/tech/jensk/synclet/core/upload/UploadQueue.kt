@@ -79,10 +79,11 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         val waiting = state.value.lastOrNull {
             it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && it.status == UploadStatus.WAITING &&
                 !it.asCopy
-        }
+        } ?: currentEdit(accountKey, itemId)?.takeIf { it.status == UploadStatus.FAILED && it.id == chainAfter }
         if (waiting != null) {
-            // Newest content wins; the base (ifMatch / chainAfter) of the waiting upload stays.
-            val merged = waiting.copy(name = name, size = size, tusUrl = null, tusOffset = 0, sent = 0,
+            // Newest content wins; the base (ifMatch / chainAfter) of the waiting upload stays. A failed one is continued
+            // like that only by an edit that started from its content.
+            val merged = waiting.copy(status = UploadStatus.WAITING, failure = null, finishedAt = null, name = name, size = size, tusUrl = null, tusOffset = 0, sent = 0,
                 attempts = 0, nextAttemptAt = null, message = null)
             recordThenMove(state.value.map { if (it.id == waiting.id) merged else it }, workingCopy, copyFile(waiting.id))
             return@withLock merged
@@ -141,11 +142,20 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         }
     }
 
-    suspend fun pendingReplace(accountKey: String, itemId: String): UploadEntry? = mutex.withLock {
-        ensureLoaded()
-        state.value.lastOrNull {
-            it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && !it.asCopy &&
-                (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING)
+    /** The local content of a file that is not on the server yet, see [currentEdit]. */
+    suspend fun pendingReplace(accountKey: String, itemId: String): UploadEntry? =
+        mutex.withLock { ensureLoaded(); currentEdit(accountKey, itemId) }
+
+    /**
+     * The latest edit of the file that waits, runs or failed: its copy is the file's current content on this device.
+     * For a loaded queue (the provider lists documents with it). Leaves out edits that may be incomplete, failed ones
+     * that became a separate copy or whose copy is broken, and failed ones with a later edit on the server.
+     */
+    fun currentEdit(accountKey: String, itemId: String): UploadEntry? = state.value.lastOrNull {
+        it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && !it.asCopy && when (it.status) {
+            UploadStatus.WAITING, UploadStatus.UPLOADING -> true
+            UploadStatus.FAILED -> it.conflictCopyName == null && !it.superseded && it.failure != UploadFailure.SOURCE_MISSING
+            UploadStatus.DONE -> false
         }
     }
 
@@ -188,13 +198,25 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         new
     }
 
-    suspend fun markDone(id: String, item: SyncItem, conflictCopyName: String?) {
-        update(id) {
+    suspend fun markDone(id: String, item: SyncItem, conflictCopyName: String?) = mutex.withLock {
+        ensureLoaded()
+        val index = state.value.indexOfFirst { it.id == id }
+        if (index < 0) return@withLock
+        val done = state.value[index].let {
             it.copy(status = UploadStatus.DONE, failure = null, message = null, tusUrl = null, sent = it.size,
                 resultItemId = item.id, resultEtag = item.contentEtag ?: item.etag,
                 conflictCopyName = conflictCopyName, finishedAt = clock())
-        } ?: return
+        }
+        write(state.value.mapIndexed { i, entry ->
+            when {
+                i == index -> done
+                i < index && conflictCopyName == null && entry.accountKey == done.accountKey && entry.status == UploadStatus.FAILED &&
+                    sameFile(entry, done) -> entry.copy(superseded = true)
+                else -> entry
+            }
+        })
         withContext(Dispatchers.IO) { copyFile(id).delete() }
+        Unit
     }
 
     suspend fun markFailed(id: String, failure: UploadFailure, message: String?) {

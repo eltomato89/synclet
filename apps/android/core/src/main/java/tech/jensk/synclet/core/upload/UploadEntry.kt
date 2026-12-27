@@ -28,6 +28,7 @@ data class UploadEntry(
     val chainAfter: String? = null,      // replace: earlier upload of the same file this one is based on
     val asCopy: Boolean = false,         // replace whose content may be incomplete: only ever uploaded as a new file
     val status: UploadStatus = UploadStatus.WAITING,
+    val superseded: Boolean = false,     // failed replace: a later edit of the same file is on the server
     val failure: UploadFailure? = null,  // unknown values in a newer file decode as null (coerceInputValues)
     val message: String? = null,
     val tusUrl: String? = null,

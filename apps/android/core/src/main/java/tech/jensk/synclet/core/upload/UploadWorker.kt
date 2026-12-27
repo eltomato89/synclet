@@ -52,6 +52,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 }
                 is UploadOutcome.Failed -> {
                     queue.markFailed(entry.id, outcome.failure, outcome.message)
+                    env.onUploadFailed(entry)
                     UploadNotifications.failed(applicationContext, entry.name)
                     if (outcome.failure == UploadFailure.SIGNED_OUT) break   // the rest waits for the next sign-in
                 }
@@ -59,6 +60,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                     val attempts = queue.markRetry(entry.id, outcome.message, backOff = !outcome.accountWide)
                     if (attempts >= MAX_ATTEMPTS) {
                         queue.markFailed(entry.id, if (unexpected) UploadFailure.OTHER else UploadFailure.NETWORK, outcome.message)
+                        env.onUploadFailed(entry)
                         UploadNotifications.failed(applicationContext, entry.name)
                     } else if (outcome.accountWide) {
                         return Result.retry()

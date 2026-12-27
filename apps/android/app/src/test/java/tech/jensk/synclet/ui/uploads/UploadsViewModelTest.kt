@@ -60,9 +60,11 @@ class UploadsViewModelTest {
         val copy: File = q.copyFile(e.id)
         assertTrue(copy.exists())
         val terminated = mutableListOf<String>()
-        val vm = UploadsViewModel(q, { _, _ -> }, { terminated += it.id })
+        val removed = mutableListOf<String>()
+        val vm = UploadsViewModel(q, { _, _ -> }, { terminated += it.id }, { removed += it.id })
         vm.remove(q.entry(e.id)!!).join()
         assertEquals(listOf(e.id), terminated)
+        assertEquals(listOf(e.id), removed)
         assertFalse(copy.exists())
         assertNull(q.entry(e.id))
     }

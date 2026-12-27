@@ -131,6 +131,15 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         publishLocalChange(FolderChange.Folders(entry.accountKey, setOf(item.parentId ?: entry.parentId)))
     }
 
+    override fun onUploadFailed(entry: UploadEntry) = editChanged(entry)
+
+    /** A local edit failed or was discarded: what the provider shows for the file changes. */
+    fun editChanged(entry: UploadEntry) {
+        val itemId = entry.itemId ?: return
+        notifier.documentChanged(entry.accountKey, itemId)
+        notifier.childrenChanged(entry.accountKey, entry.parentId)
+    }
+
     /** A change the app made itself: listings stale, provider notified, open views refreshed. */
     fun publishLocalChange(change: FolderChange) = foregroundSync.publish(change)
 

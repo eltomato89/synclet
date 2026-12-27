@@ -22,6 +22,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.testing.D1
 import tech.jensk.synclet.testing.F1
@@ -63,6 +64,33 @@ class ProviderWriteTest : ProviderTestBase() {
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         assertEquals("new", read("srv:u1/$F1"))
         assertEquals(2, server.requestCount)            // no content download
+    }
+
+    @Test fun aFailedEditStaysTheContentAndIsFlagged() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        write("srv:u1/$F1", "w", "my edit")
+        val id = env.uploadQueue.entries.value.single().id
+        runBlocking { env.uploadQueue.markFailed(id, UploadFailure.INSUFFICIENT_STORAGE, "full") }
+
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+        assertEquals("my edit", read("srv:u1/$F1"))
+        val row = provider.queryDocument("srv:u1/$F1", null)
+        assertTrue(row.moveToFirst())
+        assertEquals("Not uploaded. See Uploads in Synclet.", row.getString(row.getColumnIndexOrThrow(Document.COLUMN_SUMMARY)))
+        assertEquals(7L, row.getLong(row.getColumnIndexOrThrow(Document.COLUMN_SIZE)))
+
+        // A new edit continues it: one upload, still based on the version the user started from.
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+        write("srv:u1/$F1", "w", "my next edit")
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.WAITING, entry.status)
+        assertNull(entry.failure)
+        assertEquals("v3", entry.ifMatch)
+
+        runBlocking { env.uploadQueue.remove(entry.id) }             // discarded: the server's content again
+        val clean = provider.queryDocument("srv:u1/$F1", null)
+        assertTrue(clean.moveToFirst())
+        assertNull(clean.getString(clean.getColumnIndexOrThrow(Document.COLUMN_SUMMARY)))
     }
 
     @Test fun readRightAfterCloseWaitsForTheHandOver() {

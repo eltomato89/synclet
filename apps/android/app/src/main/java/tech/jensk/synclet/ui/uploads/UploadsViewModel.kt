@@ -16,6 +16,7 @@ class UploadsViewModel(
     private val queue: UploadQueue,
     private val schedule: (accountKey: String, restart: Boolean) -> Unit,
     private val terminate: suspend (UploadEntry) -> Unit,
+    private val onRemoved: (UploadEntry) -> Unit = {},
 ) : ViewModel() {
     val rows: StateFlow<List<UploadEntry>> = queue.entries.map { entries ->
         val order = mapOf(UploadStatus.UPLOADING to 0, UploadStatus.WAITING to 1, UploadStatus.FAILED to 2, UploadStatus.DONE to 3)
@@ -29,6 +30,7 @@ class UploadsViewModel(
 
     fun remove(entry: UploadEntry) = viewModelScope.launch {
         val removed = queue.remove(entry.id) ?: return@launch
+        onRemoved(removed)
         if (removed.tusUrl != null) {
             try { terminate(removed) } catch (e: CancellationException) { throw e } catch (_: Exception) { /* best effort */ }
         }
