@@ -302,6 +302,7 @@
     "empty": {
       "action": "Papierkorb leeren",
       "title": "Papierkorb leeren?",
+      "titleSpace": "Papierkorb von „{{space}}“ leeren?",
       "body_one": "{{count}} Element wird endgültig gelöscht. Das lässt sich nicht rückgängig machen.",
       "body_other": "Alle {{count}} Elemente werden endgültig gelöscht. Das lässt sich nicht rückgängig machen.",
       "submitting": "Wird geleert …"
@@ -335,6 +336,7 @@
       "deleted_other": "{{count}} Elemente endgültig gelöscht",
       "partialRestore": "{{ok}} wiederhergestellt, {{failed}} fehlgeschlagen",
       "partialDelete": "{{ok}} gelöscht, {{failed}} fehlgeschlagen",
+      "reason": "{{name}}: {{reason}}",
       "confirmTitle_one": "{{count}} Element endgültig löschen?",
       "confirmTitle_other": "{{count}} Elemente endgültig löschen?",
       "confirmBody": "Die Elemente werden mit allen Versionen gelöscht. Das lässt sich nicht rückgängig machen."

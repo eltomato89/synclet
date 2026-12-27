@@ -53,7 +53,7 @@ it('restores several entries one after another; failed ones stay selected', asyn
   fireEvent.click(rowOf('c.txt'), { shiftKey: true });
   expect(screen.getByText('3 selected')).toBeInTheDocument();
   fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
-  await waitFor(() => expect(toast.error).toHaveBeenCalledWith('2 restored, 1 failed', expect.anything()));
+  await waitFor(() => expect(toast.error).toHaveBeenCalledWith('2 restored, 1 failed', expect.objectContaining({ description: "b.txt: This item isn't in the trash anymore." })));
   expect(calls).toEqual(['POST /trash/1/restore', 'POST /trash/2/restore', 'POST /trash/3/restore']);
   await waitFor(() => expect(screen.queryByText('a.txt')).toBeNull());
   expect(rowOf('b.txt')).toHaveAttribute('aria-selected', 'true');
