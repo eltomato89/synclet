@@ -53,6 +53,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private readonly ConcurrentDictionary<Task, byte> _background = new();
     private readonly object _backgroundLock = new();
     private readonly HostRelay _relay = new();
+    /// <summary>Shown <see cref="HostProblemCodes.ApplyFailed"/> problems by item id, until the change is applied.</summary>
+    private readonly ConcurrentDictionary<string, LocalProblem> _applyFailed = new(StringComparer.Ordinal);
     private bool _closing; // under _backgroundLock: no new background work
     private readonly AsyncLocal<List<string>?> _capture = new();
     private readonly ConcurrentDictionary<string, List<string>> _deferred = new(StringComparer.Ordinal);
@@ -88,6 +90,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         Engine.ApplyDeferred += (itemId, error, delay) =>
             _log.Warn($"Applying a remote change of {itemId} failed; tried again in {delay.TotalSeconds:0} s.", error);
         Engine.ApplyFailed += OnApplyFailed;
+        Engine.ApplyRecovered += itemId =>
+        {
+            if (_applyFailed.TryRemove(itemId, out var problem)) RaiseResolved(problem);
+        };
         Engine.Problem += RaiseProblem;
         _hydrator.Failed += (path, e) =>
         {
@@ -96,17 +102,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         };
         Engine.LocalMoveWins += path => RaiseProblem(new LocalProblem(path, LocalProblemCodes.LocalMoveWins));
         Processor.Problem += RaiseProblem;
-        Processor.ProblemResolved += problem =>
-        {
-            try
-            {
-                ProblemResolved?.Invoke(problem);
-            }
-            catch (Exception ex)
-            {
-                _log.Warn("Problem handler failed.", ex);
-            }
-        };
+        Processor.ProblemResolved += RaiseResolved;
         Processor.Error += e => _log.Error("Evaluating local changes failed.", e);
         Processor.PinChanged += Pins.OnAttributesChanged;
         Provider.ActionDenied += (full, reason) => RaiseProblem(new LocalProblem(FileSystem.ToRelPath(full) ?? full, reason));
@@ -117,10 +113,24 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// The engine retried a failed apply (file open in a program, access denied, …; see
     /// <see cref="PlaceholderEngine.DefaultRetryDelays"/>) and gave up: the user is told.
     /// </summary>
+    private void RaiseResolved(LocalProblem problem)
+    {
+        try
+        {
+            ProblemResolved?.Invoke(problem);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Problem handler failed.", ex);
+        }
+    }
+
     private void OnApplyFailed(string itemId, Exception error)
     {
-        _log.Warn($"Applying a remote change of {itemId} failed; given up.", error);
-        RaiseProblem(new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed));
+        _log.Warn($"Applying a remote change of {itemId} keeps failing; reported and still tried again.", error);
+        var problem = new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed);
+        _applyFailed[itemId] = problem;
+        RaiseProblem(problem);
     }
 
     private void OnEventsLost()
@@ -820,7 +830,9 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
         public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces) => Target?.OnSpacesChanged(spaces);
 
-        public void OnRemoteChanged(IReadOnlyList<ItemChange> changes) => Target?.OnRemoteChanged(changes);
+        /// <summary>Without a target (shutting down) it throws: the changes were not applied and must come again at the next start.</summary>
+        public void OnRemoteChanged(IReadOnlyList<ItemChange> changes) =>
+            (Target ?? throw new InvalidOperationException("The host is stopping.")).OnRemoteChanged(changes);
     }
 }
 

@@ -34,7 +34,7 @@ namespace Synclet.Sync.Placeholders;
 /// rest of the batch continues when one fails. A failed item is tried again (the mirror's current state of it) after
 /// <see cref="DefaultRetryDelays"/> (a timer of the <see cref="TimeProvider"/>, outside the lock; remembered in
 /// <see cref="LocalState.MarkRetry"/>, so a restart tries again too); <see cref="ApplyDeferred"/> tells about each
-/// retry, <see cref="ApplyFailed"/> about giving up. Events are raised after the lock was released.
+/// retry, <see cref="ApplyFailed"/> once when they all failed (it goes on at the last delay). Events are raised after the lock was released.
 /// <para>
 /// Local to remote (<see cref="LocalChangeProcessor"/>) shares the lock and the state. Every provider call is first
 /// registered in <see cref="Echoes"/>, so the events Windows reports for it are not taken for user changes. A local
@@ -68,7 +68,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// </summary>
     private readonly Dictionary<string, string> _claimedItems = new(StringComparer.Ordinal);
 
-    /// <summary>Delays of the retries of a failed apply (then it is given up).</summary>
+    /// <summary>Delays of the retries of a failed apply (the last one repeats until it succeeds).</summary>
     public static IReadOnlyList<TimeSpan> DefaultRetryDelays { get; } =
         [TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(4), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(60)];
 
@@ -96,10 +96,14 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     public event Action<string>? ContentNeeded;
 
     /// <summary>
-    /// A change could not be applied locally (file locked, access denied, any other error) and every retry failed too:
-    /// it is given up until the item changes again. Arguments: item id, the last error.
+    /// A change could not be applied locally (file locked, access denied, any other error) and every retry failed too.
+    /// Raised once; it is still tried again at the last delay (and after a restart) until it succeeds
+    /// (<see cref="ApplyRecovered"/>). Arguments: item id, the last error.
     /// </summary>
     public event Action<string, Exception>? ApplyFailed;
+
+    /// <summary>A change reported by <see cref="ApplyFailed"/> was applied after all. Argument: item id.</summary>
+    public event Action<string>? ApplyRecovered;
 
     /// <summary>A change could not be applied locally and is tried again. Arguments: item id, the error, the delay.</summary>
     public event Action<string, Exception, TimeSpan>? ApplyDeferred;
@@ -976,7 +980,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
 
     /// <summary>
     /// Under the lock, after a batch: a failed item gets a retry (unless one is pending: it applies the current state
-    /// anyway). The retry's own item is rescheduled with the next delay, given up after the last, or done.
+    /// anyway). The retry's own item is rescheduled with the next delay (after the last: reported once, then tried
+    /// at that delay for good), or done.
     /// </summary>
     private void ScheduleRetries(Batch batch)
     {
@@ -1012,21 +1017,16 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         {
             _retries.Remove(retried);
             _state.ClearRetry(retried);
+            if (current.Reported) batch.Recovered.Add(retried);
         }
         else if (++current.Attempt >= _retryDelays.Count)
         {
-            if (_state.GetByItem(retried) is { } aside && IsAsideName(aside.LocalName))
-            {
-                // Never left at a temporary name: told once, then tried again at the longest delay for good.
-                if (!current.Reported) batch.GivenUp.Add((retried, failure.Error));
-                current.Reported = true;
-                current.Attempt = _retryDelays.Count - 1;
-                Arm(retried, current);
-                return;
-            }
-            _retries.Remove(retried);
-            _state.ClearRetry(retried);
-            batch.GivenUp.Add((retried, failure.Error));
+            // Never dropped: the item would stay on its old state without anyone knowing (a document open for hours).
+            // Told once, then tried again at the longest delay for good.
+            if (!current.Reported) batch.GivenUp.Add((retried, failure.Error));
+            current.Reported = true;
+            current.Attempt = _retryDelays.Count - 1;
+            Arm(retried, current);
         }
         else
         {
@@ -1101,7 +1101,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         /// <summary>Retries that failed so far; the next one waits <c>_retryDelays[Attempt]</c>.</summary>
         public int Attempt { get; set; }
         public ITimer? Timer { get; set; }
-        /// <summary>Its giving up was reported (an entry at a temporary name is tried again anyway).</summary>
+        /// <summary>Its failure was reported (<see cref="ApplyFailed"/>); it is still tried again.</summary>
         public bool Reported { get; set; }
     }
 
@@ -1141,6 +1141,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     {
         foreach (var (id, ex, delay) in batch.Deferred) ApplyDeferred?.Invoke(id, ex, delay);
         foreach (var (id, ex) in batch.GivenUp) ApplyFailed?.Invoke(id, ex);
+        foreach (var id in batch.Recovered) ApplyRecovered?.Invoke(id);
         foreach (var problem in batch.Problems) Problem?.Invoke(problem);
         foreach (var path in batch.ContentNeeded.Distinct(StringComparer.Ordinal)) ContentNeeded?.Invoke(path);
         foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
@@ -1164,6 +1165,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public string? Retrying { get; set; }
         public List<(string ItemId, Exception Error, TimeSpan Delay)> Deferred { get; } = [];
         public List<(string ItemId, Exception Error)> GivenUp { get; } = [];
+        /// <summary>Items reported by <see cref="ApplyFailed"/> before whose apply succeeded now.</summary>
+        public List<string> Recovered { get; } = [];
         public List<LocalProblem> Problems { get; } = [];
         public List<string> Deleted { get; } = [];
     }

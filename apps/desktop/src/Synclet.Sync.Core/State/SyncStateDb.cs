@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Naming;
@@ -11,8 +13,8 @@ namespace Synclet.Sync.Core.State;
 /// </summary>
 public sealed class SyncStateDb : IDisposable, ITusStateStore
 {
-    /// <summary>1: initial layout. 2: <c>pin_exclusions</c>.</summary>
-    public const int SchemaVersion = 2;
+    /// <summary>1: initial layout. 2: <c>pin_exclusions</c>. 3: <c>pending_changes</c>.</summary>
+    public const int SchemaVersion = 3;
     public static readonly TimeSpan TusRetention = TimeSpan.FromHours(24);
 
     private const string ItemColumns =
@@ -93,6 +95,8 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
             CREATE TABLE IF NOT EXISTS tus(
               key TEXT PRIMARY KEY, location TEXT NOT NULL, length INTEGER NOT NULL,
               modified_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_changes(
+              seq INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, old TEXT NULL);
             """);
 
         var existing = Scalar("SELECT value FROM meta WHERE key='schema'");
@@ -100,7 +104,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         if (version > SchemaVersion)
             throw new InvalidOperationException($"State database schema {existing} is newer than supported {SchemaVersion}.");
         // Migrations only add tables, which the CREATE ... IF NOT EXISTS above already did; 1 → 2 added pin_exclusions
-        // (empty: no exclusions before). Then the version is recorded.
+        // and 2 → 3 pending_changes (both start empty). Then the version is recorded.
         if (version < SchemaVersion)
             Exec("INSERT INTO meta(key, value) VALUES('schema', $v) ON CONFLICT(key) DO UPDATE SET value=$v",
                 ("$v", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)));
@@ -303,6 +307,32 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         return chain;
     }
 
+    // ----- changes the host has not taken yet -----
+
+    /// <summary>
+    /// Remembers that the platform still has to be told of these items' changes (called in the transaction that
+    /// commits them). Only the id and the state before are kept: a replay reports the then current state.
+    /// Returns the last sequence number, 0 when nothing was added.
+    /// </summary>
+    internal long AddPendingChanges(IEnumerable<(string ItemId, ItemRecord? Old)> changes) => RunInTransaction(() =>
+    {
+        long last = 0;
+        foreach (var (id, old) in changes)
+            last = long.Parse(Scalar("INSERT INTO pending_changes(item_id, old) VALUES($i, $o) RETURNING seq", ("$i", id),
+                ("$o", old is null ? null : JsonSerializer.Serialize(old, StateJsonContext.Default.ItemRecord)))!,
+                System.Globalization.CultureInfo.InvariantCulture);
+        return last;
+    });
+
+    /// <summary>The changes not removed yet, oldest first.</summary>
+    internal IReadOnlyList<(long Seq, string ItemId, ItemRecord? Old)> GetPendingChanges() =>
+        Query("SELECT seq, item_id, old FROM pending_changes ORDER BY seq", r => (r.GetInt64(0), r.GetString(1),
+            r.IsDBNull(2) ? null : JsonSerializer.Deserialize(r.GetString(2), StateJsonContext.Default.ItemRecord)));
+
+    /// <summary>The platform took the changes <paramref name="first"/> to <paramref name="last"/>.</summary>
+    internal void RemovePendingChanges(long first, long last) =>
+        Exec("DELETE FROM pending_changes WHERE seq BETWEEN $f AND $l", ("$f", first), ("$l", last));
+
     // ----- pins -----
 
     public void Pin(string itemId, string spaceId) =>
@@ -410,3 +440,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     private void PurgeTus() =>
         Exec("DELETE FROM tus WHERE created_at < $cutoff", ("$cutoff", Ms(_time.GetUtcNow() - TusRetention)));
 }
+
+/// <summary>Source-generated JSON metadata of what the state database stores as JSON.</summary>
+[JsonSerializable(typeof(ItemRecord))]
+internal sealed partial class StateJsonContext : JsonSerializerContext;

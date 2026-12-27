@@ -172,6 +172,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         await Task.Yield(); // StartAsync returns its task before the first round runs
         lock (_statusLock) _pendingUploads = _uploads.Pending;
         RaiseStatus();
+        _mirror.ReplayPending(); // what the last run did not get to the platform; needs no connection
         await RoundAsync(token).ConfigureAwait(false);
         lock (_lifeLock)
         {

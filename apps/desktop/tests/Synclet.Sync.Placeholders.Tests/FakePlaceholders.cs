@@ -27,6 +27,7 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
 
     public void Update(string path, PlaceholderInfo info, bool dehydrate)
     {
+        Check($"Update {path}");
         Calls.Add($"Update {path}{(dehydrate ? " dehydrate" : "")}");
         var n = Get(path);
         n.PlaceholderId = info.Id;
