@@ -50,7 +50,7 @@ directly; tests that need FUSE or the libfuse3 headers are skipped there.
 To run the tests on Windows from a Mac or Linux machine, `windows-remote.sh` ships the current working tree
 (tracked and untracked files that are not ignored, so uncommitted work counts) over SSH to
 `C:\src\synclet-build\<worktree folder>` on the build server, runs `dotnet test` there, streams the output and
-exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (default `jens@172.20.90.23`) selects the server:
+exits with its exit code. Extra arguments go to `dotnet test`; set `WIN_HOST` to the server's SSH destination (`user@host`):
 
 ```bash
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
@@ -66,6 +66,8 @@ apps/desktop/scripts/windows-remote.sh setup     # publish + Inno Setup: apps/de
 rights, installs to `%LOCALAPPDATA%\Programs\Synclet`, Start menu entry, optional autostart (`HKCU\...\Run\Synclet`; unchecked by default),
 "Start Synclet" at the end. It is not code-signed yet (SmartScreen warns). Building needs Inno Setup 6 on the Windows
 machine (`winget install JRSoftware.InnoSetup`; `build.ps1` finds `ISCC.exe` per user, in Program Files or on the PATH).
+`build.ps1 -Task setup` writes it to `out/setup/` (CI uploads it from there); `windows-remote.sh setup` copies it to
+`out/windows/` on your machine.
 
 Uninstall quits the running app through its own switch (`Synclet.exe --quit`, by the app's per-user mutex, never by process
 name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: files that were only

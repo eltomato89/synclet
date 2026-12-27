@@ -5,16 +5,15 @@ using static Vanara.PInvoke.CldApi;
 namespace Synclet.Sync.Windows.Tests;
 
 /// <summary>
-/// Manual stress test for the cancel path (a TRANSFER_DATA cancel once answered E_ABORT, cause unknown): two sync roots
-/// at once, reads that wait for data, then both providers disconnect while the reads are waiting, several rounds. Not
-/// run by default; run it with <c>windows-remote.sh test --project tests/Synclet.Sync.Windows.Tests -- --explicit only</c>.
+/// Stress test for the cancel path (a TRANSFER_DATA cancel once answered E_ABORT, cause unknown): two sync roots
+/// at once, reads that wait for data, then both providers disconnect while the reads are waiting, several rounds.
 /// </summary>
 [Collection(CloudFilesCollection.Name)]
 public sealed class StressTests
 {
     private const int Rounds = 5;
 
-    [Fact(Explicit = true)]
+    [Fact]
     public async Task Two_roots_cancel_waiting_reads_cleanly()
     {
         CloudFilesAvailability.Require();
