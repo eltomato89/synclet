@@ -48,6 +48,11 @@ export interface AppConfig {
    * Without it, issuers must use https.
    */
   ssoAllowHttpIssuer: boolean;
+  /**
+   * The operator's own proxy strips the custom forward-auth header names from client requests. Only
+   * needed when that proxy does not send the peer marker of the bundled Caddy (see ForwardAuthService).
+   */
+  forwardAuthCustomHeadersStripped: boolean;
   /** Interval of the `: ping` comment on SSE event streams; the token is re-checked before each ping. */
   eventsPingSeconds: number;
   /** Version baked into the image (`1.2.3`, `edge`, ...); `dev` for source builds. */
@@ -133,6 +138,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     officeInternalUrl: env.OFFICE_INTERNAL_URL || 'http://office',
     ssoEmergency: bool(env.SYNCLET_SSO_EMERGENCY, false),
     ssoAllowHttpIssuer: env.SYNCLET_SSO_ALLOW_HTTP_ISSUER === '1',
+    forwardAuthCustomHeadersStripped: bool(env.SYNCLET_FORWARD_AUTH_CUSTOM_HEADERS_STRIPPED, false),
     eventsPingSeconds: pingSeconds(int(env.SYNCLET_EVENTS_PING_SECONDS, 25)),
     buildVersion: env.SYNCLET_BUILD_VERSION?.trim() || 'dev',
     buildRevision: env.SYNCLET_BUILD_REVISION?.trim() || null,

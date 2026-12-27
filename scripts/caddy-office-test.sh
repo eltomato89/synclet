@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the office routing of deploy/Caddyfile (+ Caddyfile.office) against a stub Document
+# Checks the forward-auth headers and the office routing of deploy/Caddyfile (+ Caddyfile.office) against a stub Document
 # Server: /documentserver on/off, prefix stripping and forwarded headers, the welcome/example
 # block (incl. path tricks) and the subdomain mode. Needs Docker; touches only its own containers
 # and network. CADDY_IMAGE selects the Caddy image (default caddy:2.11-alpine, as in the web image).
@@ -10,9 +10,10 @@ ID=$$
 NET=synclet-caddytest-$ID
 UP=synclet-caddytest-up-$ID
 MAIN=synclet-caddytest-main-$ID
+API=synclet-caddytest-api-$ID
 WORK=$(mktemp -d)
 cleanup() {
-  docker rm -f "$MAIN" "$UP" >/dev/null 2>&1 || true
+  docker rm -f "$MAIN" "$UP" "$API" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -22,6 +23,10 @@ trap cleanup EXIT
 printf ':80 {\n\trespond "up {uri} {header.X-Forwarded-Host} {header.X-Forwarded-Proto}"\n}\n' > "$WORK/up.caddy"
 docker network create "$NET" >/dev/null
 docker run -d --name "$UP" --network "$NET" --network-alias office -v "$WORK/up.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
+
+# The stub Synclet server echoes the forward-auth headers it would see.
+printf ':3000 {\n\trespond "api user=[{header.Remote-User}] custom=[{header.X-Custom-User}] peer=[{header.X-Synclet-Forward-Auth-Peer}]"\n}\n' > "$WORK/api.caddy"
+docker run -d --name "$API" --network "$NET" --network-alias server -v "$WORK/api.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
 
 PORT=
 start() { # env assignments for the main Caddy
@@ -47,6 +52,15 @@ check() { # <expected status> <expected body substring or -> <path> [curl args..
     echo "ok   $p $*"
   fi
 }
+
+echo "# forward-auth headers: untrusted peers are stripped and marked, whatever they send"
+SPOOF=(-H 'Remote-User: admin' -H 'X-Custom-User: admin' -H 'X-Synclet-Forward-Auth-Peer: trusted')
+start SYNCLET_FORWARD_AUTH_PROXIES=
+check 200 "api user=[] custom=[admin] peer=[untrusted]" /api/auth/forward "${SPOOF[@]}"
+start SYNCLET_FORWARD_AUTH_PROXIES=192.0.2.7/32
+check 200 "api user=[] custom=[admin] peer=[untrusted]" /api/auth/forward "${SPOOF[@]}" -H 'X-Forwarded-For: 192.0.2.7'
+start SYNCLET_FORWARD_AUTH_PROXIES=0.0.0.0/0
+check 200 "api user=[admin] custom=[admin] peer=[trusted]" /api/auth/forward "${SPOOF[@]}"
 
 echo "# office off (default)"
 start SYNCLET_OFFICE_ENABLED= SYNCLET_CADDY_OFFICE=
