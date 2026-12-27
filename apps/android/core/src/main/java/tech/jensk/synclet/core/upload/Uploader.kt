@@ -3,7 +3,9 @@ package tech.jensk.synclet.core.upload
 import java.io.File
 import java.time.ZonedDateTime
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tech.jensk.synclet.core.api.ErrorCodes
@@ -11,6 +13,7 @@ import tech.jensk.synclet.core.api.OnConflict
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
+import tech.jensk.synclet.core.api.sha256Hex
 
 sealed interface UploadOutcome {
     data class Done(val item: SyncItem, val conflictCopyName: String?) : UploadOutcome
@@ -74,6 +77,8 @@ class Uploader(
             UploadOutcome.Done(item, null)
         } catch (e: SyncError.Http) {
             when {
+                // Our own content: an earlier attempt was applied but its response got lost.
+                e.status == 412 && e.item?.let { holds(it, itemId, copy) } == true -> UploadOutcome.Done(e.item, null)
                 // Changed on the server meanwhile: keep our content as a conflict copy next to it (§6.3).
                 e.status == 412 && e.code == ErrorCodes.CONFLICT -> uploadAsCopy(entry, copy, e.item?.parentId ?: entry.parentId, onProgress)
                 // The file was deleted meanwhile: the content is not lost, it comes back as a new file (Spec-Klärung 9).
@@ -84,6 +89,10 @@ class Uploader(
                 else -> throw e
             }
         }
+    }
+
+    private suspend fun holds(item: SyncItem, itemId: String, copy: File): Boolean = withContext(Dispatchers.IO) {
+        item.id == itemId && item.size == copy.length() && item.sha256.equals(sha256Hex(copy), ignoreCase = true)
     }
 
     private suspend fun uploadAsCopy(entry: UploadEntry, copy: File, parentId: String, onProgress: (Long) -> Unit): UploadOutcome {
