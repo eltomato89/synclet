@@ -64,6 +64,12 @@ describe('loadConfig', () => {
     expect(loadConfig({ OFFICE_JWT_SECRET: 'x'.repeat(32) }).officeJwtSecret).toHaveLength(32);
   });
 
+  it('SYNCLET_SECRET_KEY needs at least 32 characters', () => {
+    expect(loadConfig({}).secretKey).toBeNull();
+    expect(() => loadConfig({ SYNCLET_SECRET_KEY: 'short' })).toThrow(/SYNCLET_SECRET_KEY must have at least 32 characters/);
+    expect(loadConfig({ SYNCLET_SECRET_KEY: 'x'.repeat(32) }).secretKey).toHaveLength(32);
+  });
+
   it('OFFICE_URL: only with OFFICE_JWT_SECRET, normalized, absolute http(s) required', () => {
     // compose always passes a default URL below SYNCLET_PUBLIC_URL; without the secret office stays off.
     expect(loadConfig({ OFFICE_URL: 'https://files.example.com/documentserver' }).officeUrl).toBeNull();

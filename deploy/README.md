@@ -104,7 +104,7 @@ Consequence: a space you empty on purpose counts as "not available" until a file
 
 ### Backup and leaving
 
-Team folders and external storage are ordinary folders; you back them up like `SYNCLET_DATA`. The metadata (trash, versions, previews) still lives in `SYNCLET_META`.
+Team folders and external storage are ordinary folders; you back them up like `SYNCLET_DATA`. The metadata (trash, versions, previews) still lives in `SYNCLET_META`, together with the key for the secrets in the database (`secret.key`); see [Backup](../docs/installation.md#backup).
 
 ### Update and downgrade
 

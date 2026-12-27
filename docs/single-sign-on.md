@@ -1,6 +1,6 @@
 # Single sign-on
 
-Synclet supports two kinds of SSO, configured by an admin in the web app (admin area, "Single sign-on"); the settings are stored in the database (the OIDC client secret is encrypted).
+Synclet supports two kinds of SSO, configured by an admin in the web app (admin area, "Single sign-on"); the settings are stored in the database (the OIDC client secret is encrypted; see [Backup](installation.md#backup) for the key).
 
 - **OpenID Connect (OIDC):** a "Sign in with ..." button on the login page. Works with Authentik, Keycloak, Authelia and any other standards-compliant IdP.
 - **Forward-auth:** a trusted reverse proxy in front of Synclet authenticates users and passes the identity in headers (Authelia, Authentik proxy outpost, ...).
