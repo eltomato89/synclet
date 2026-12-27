@@ -507,7 +507,20 @@ describe('Versions', () => {
   describe('versions off', () => {
     beforeEach(() => setup({ versions: false }));
 
-    it('creates no rows or files and prune is a no-op', async () => {
+    it('prune touches nothing that was kept while versions were on', async () => {
+      const stray = path.join(versionsDir(), user.id, randomUUID(), 'old');
+      await mkdir(path.dirname(stray), { recursive: true });
+      await writeFile(stray, 'one');
+      const old = new Date(0);
+      await utimes(stray, old, old);
+      // An orphan (its item is gone), older than every retention bucket.
+      await ctx.prisma.fileVersion.create({ data: { itemId: randomUUID(), spaceId: user.id, version: 1, sha: 'a'.repeat(64), size: 3n, mtime: old, createdAt: old, source: 'api', storePath: stray } });
+      expect(await versions.prune(new Date(Date.now() + 365 * 24 * 3600 * 1000))).toEqual({ orphaned: 0, expired: 0, evicted: 0, stray: 0 });
+      expect(await rows()).toHaveLength(1);
+      expect(await readFile(stray, 'utf8')).toBe('one');
+    });
+
+    it('creates no rows or files', async () => {
       const f = await files.upload(space, null, 'a.txt', body('1'), {});
       await files.replaceContent(space, f.id, body('2'), { ifMatchVersion: null });
       expect(await rows()).toEqual([]);

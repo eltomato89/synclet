@@ -37,7 +37,8 @@ import Synchronization
 public final class BackgroundUploader: NSObject, Sendable {
     /// In-flight entries per process.
     public static let maxConcurrent = 2
-    /// Attempts until an entry fails with ``UploadFailure/network``.
+    /// Attempts until an entry fails with ``UploadFailure/network``. Tries without a connection
+    /// (``isOffline(_:)``) do not count: the upload waits as long as it takes.
     public static let maxAttempts = 10
     /// Upper bound of the retry delay (seconds).
     public static let maxBackoff: TimeInterval = 300
@@ -135,6 +136,8 @@ public final class BackgroundUploader: NSObject, Sendable {
         }()
         // Bounds every task's lifetime, so a lease set at its start outlives it (``leaseDuration``).
         configuration.timeoutIntervalForResource = Self.resourceTimeout
+        // The foreground session waits for the network like a background session always does.
+        configuration.waitsForConnectivity = true
         let delegateQueue = OperationQueue()
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.name = "tech.jensk.synclet.upload.delegate"
@@ -155,6 +158,9 @@ public final class BackgroundUploader: NSObject, Sendable {
     var sessionResourceTimeout: TimeInterval {
         session.configuration.timeoutIntervalForResource
     }
+
+    /// `waitsForConnectivity` of the session (tests).
+    var sessionWaitsForConnectivity: Bool { session.configuration.waitsForConnectivity }
 
     /// Switches a running uploader to drain-only (tests: a task started earlier completes while draining).
     func enterDrainOnly() {
@@ -475,7 +481,7 @@ public final class BackgroundUploader: NSObject, Sendable {
                 return
             }
             Log.upload.info("upload request failed: \(error.localizedDescription, privacy: .public)")
-            result = .retry
+            result = Self.isOffline(error) ? .offline : .retry
         } else if let answer {
             result = answer
             if case .tusPatch(_, 0) = tag.step, case .tusOffset = result {
@@ -557,6 +563,7 @@ public final class BackgroundUploader: NSObject, Sendable {
             updated = queue.update(id: entryId) { e in
                 guard e.status == .uploading, e.owner == identifier else { return }
                 mine = true
+                e.offlineAttempts = nil
                 if offset <= e.size {
                     e.tusOffset = offset
                     e.leaseUntil = lease
@@ -603,6 +610,7 @@ public final class BackgroundUploader: NSObject, Sendable {
                 // Delay 2 s · 2^n, n = retries before this one (2, 4, 8 … 300 s).
                 let delay = Self.backoff(retriesBefore: e.attempts)
                 e.attempts += 1
+                e.offlineAttempts = nil
                 e.owner = nil
                 e.leaseUntil = nil
                 if e.attempts >= Self.maxAttempts {
@@ -613,6 +621,17 @@ public final class BackgroundUploader: NSObject, Sendable {
                     e.status = .waiting
                     e.nextAttemptAt = at.addingTimeInterval(delay)
                 }
+            }
+        case .offline:
+            updated = queue.update(id: entryId) { e in
+                guard e.status == .uploading, e.owner == identifier else { return }
+                mine = true
+                let tries = e.offlineAttempts ?? 0
+                e.offlineAttempts = tries + 1
+                e.status = .waiting
+                e.nextAttemptAt = at.addingTimeInterval(Self.backoff(retriesBefore: e.attempts + tries))
+                e.owner = nil
+                e.leaseUntil = nil
             }
         case .fail(let failure, let message):
             updated = queue.update(id: entryId) { e in
@@ -644,6 +663,15 @@ public final class BackgroundUploader: NSObject, Sendable {
         } else {
             release(entryId)
             pumpLater()
+        }
+    }
+
+    /// The device is offline or the server cannot be reached; nothing is wrong with the upload.
+    static func isOffline(_ error: Error) -> Bool {
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .callIsActive: return true
+        default: return false
         }
     }
 

@@ -321,7 +321,8 @@ final class BackgroundUploaderTests: XCTestCase {
         XCTAssertEqual(create.path, "/api/sync/v1/uploads")
         XCTAssertEqual(create.header("Upload-Length"), String(size))
         XCTAssertEqual(FakeTusServer.decodeMetadata(create.header("Upload-Metadata") ?? ""),
-                       ["name": "Film.mov", "parentId": "d_1", "onConflict": "rename"])
+                       ["name": "Film.mov", "parentId": "d_1", "onConflict": "rename",
+                        "modifiedAt": SyncDate.format(try XCTUnwrap(entry.modifiedAt))])
         let patches = requests.dropFirst()
         XCTAssertEqual(patches.map { $0.header("Upload-Offset") }, ["0", String(16 << 20), String(32 << 20)])
         XCTAssertEqual(patches.map(\.body.count), [16 << 20, 16 << 20, 8 << 20])
@@ -373,7 +374,33 @@ final class BackgroundUploaderTests: XCTestCase {
         XCTAssertEqual(requests[2].header("Upload-Offset"), "0")
     }
 
-    func testNetworkErrorsBackOffThenFail() async throws {
+    /// #115: hours without a connection do not fail an upload; the pause between tries still grows.
+    func testOfflineTriesAreNotCounted() async throws {
+        let codes: [URLError.Code] = [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost]
+        let tries = Counter()
+        MockURLProtocol.reset { _ in throw URLError(codes[tries.next() % codes.count]) }
+        let entry = try enqueueSmall()
+        for attempt in 1...15 {
+            await uploader.pump()
+            await waitUntil("try \(attempt)") { status(entry.id) == .waiting && queue.entry(id: entry.id)?.nextAttemptAt != nil }
+            let e = try XCTUnwrap(queue.entry(id: entry.id))
+            XCTAssertEqual(e.attempts, 0)
+            XCTAssertNil(e.failure)
+            let delay = BackgroundUploader.backoff(retriesBefore: attempt - 1)
+            XCTAssertEqual(e.nextAttemptAt, clock.now.addingTimeInterval(delay), "try \(attempt)")
+            guard e.status == .waiting else { return }
+            queue.update(id: entry.id) { $0.nextAttemptAt = nil }
+        }
+        MockURLProtocol.reset(RenamingServer().handle)
+        await uploader.pump()
+        await waitUntil("done") { status(entry.id) == .done }
+    }
+
+    func testSessionWaitsForConnectivity() {
+        XCTAssertTrue(uploader.sessionWaitsForConnectivity)
+    }
+
+    func testServerErrorsBackOffThenFail() async throws {
         MockURLProtocol.reset { _ in .error(503, "unavailable") }
         let entry = try enqueueSmall()
         for attempt in 1...10 {

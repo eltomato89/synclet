@@ -107,6 +107,17 @@ final class ItemMappingTests: XCTestCase {
         XCTAssertEqual(ItemMapping.contentType(forFileName: "x.unbekannt123", mime: nil), .data)
     }
 
+    func testNamesThatAreNoFileNamesAreReplaced() {
+        func filename(_ name: String) -> String { FileProviderItem(Fixtures.item(id: "f_1", name: name), layout: Fixtures.layout).filename }
+        XCTAssertEqual(filename("a/b.txt"), "a-b.txt")
+        XCTAssertEqual(filename("."), "_")
+        XCTAssertEqual(filename(".."), "_")
+        XCTAssertEqual(filename(""), "_")
+        XCTAssertEqual(filename(".profile"), ".profile")
+        let space = SyncSpace(id: "s1", kind: .shared, name: "Sales/Marketing", rootId: "r_s1", canWrite: true)
+        XCTAssertEqual(SpaceLayout(spaces: [space]).topLevelItems().map(\.filename), ["Sales-Marketing"])
+    }
+
     func testIgnoredNames() {
         for name in [".DS_Store", "Thumbs.db", "._Foto.jpg", "~$Bericht.docx", "~WRL0001.tmp", ".~lock.Tabelle.ods#",
                      ".synclet-tmp-abc", ".synclet-trash-abc", "@eaDir", "desktop.ini"] {

@@ -277,7 +277,7 @@ describe('SSO', () => {
       expect(await ctx.prisma.user.count()).toBe(1);
     });
 
-    it('rejects a nonce mismatch, a wrong issuer and a wrong audience', async () => {
+    it('rejects a nonce mismatch, a wrong issuer, a wrong audience and an expired id_token', async () => {
       await enableOidc();
       idp.tamper = { nonce: 'other-nonce' };
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
@@ -285,7 +285,11 @@ describe('SSO', () => {
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
       idp.tamper = { aud: 'someone-else' };
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
+      idp.tamper = { expired: true };
+      expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
       expect(await ctx.prisma.user.count()).toBe(1);
+      idp.tamper = {};
+      expect((await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' })).headers.location).toBe('/files/docs'); // only the tampering was refused
     });
 
     it('reports IdP errors and a disabled OIDC', async () => {

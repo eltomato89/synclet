@@ -1,9 +1,11 @@
+import { JwtService } from '@nestjs/jwt';
 import { mkdir, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TEST_SETUP_TOKEN, TestContext } from '../../test/context';
 import type { AppConfig } from '../config';
 import { AuthService } from './auth.service';
 import { RateLimits } from './rate-limit';
+import { ServerConfigService } from './server-config.service';
 import { SetupToken } from './setup-token';
 
 describe('first-run setup', () => {
@@ -190,9 +192,33 @@ describe('auth', () => {
   });
 
   it('rejects missing/invalid bearer tokens with code unauthorized', async () => {
-    const res = await ctx.app.inject({ method: 'GET', url: '/api/auth/me', headers: { authorization: 'Bearer garbage' } });
-    expect(res.statusCode).toBe(401);
-    expect(res.json().code).toBe('unauthorized');
+    const { accessToken, user } = (await setup()).json();
+    const me = (authorization?: string) => ctx.app.inject({ method: 'GET', url: '/api/auth/me', headers: authorization === undefined ? {} : { authorization } });
+    const { jwtSecret } = await ctx.app.get(ServerConfigService).get();
+    const jwt = new JwtService();
+    const claims = { sub: user.id, username: 'jens', role: 'admin', typ: 'access', ep: 0 };
+    const b64 = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    // The same claims are accepted when they are signed as the server does it.
+    expect((await me(`Bearer ${jwt.sign(claims, { secret: jwtSecret, expiresIn: 60 })}`)).statusCode).toBe(200);
+    const [head, payload, signature] = accessToken.split('.');
+    const bad: Record<string, string | undefined> = {
+      missing: undefined,
+      empty: 'Bearer ',
+      'not a token': 'Bearer garbage',
+      'other scheme': `Basic ${accessToken}`,
+      'other secret': `Bearer ${jwt.sign(claims, { secret: 'x'.repeat(64), expiresIn: 60 })}`,
+      'alg none': `Bearer ${b64({ alg: 'none', typ: 'JWT' })}.${b64({ ...claims, iat: now, exp: now + 60 })}.`,
+      'alg none, old signature': `Bearer ${b64({ alg: 'none', typ: 'JWT' })}.${payload}.${signature}`,
+      'changed claims': `Bearer ${head}.${b64({ ...claims, iat: now, exp: now + 9999 })}.${signature}`,
+      expired: `Bearer ${jwt.sign({ ...claims, iat: now - 120, exp: now - 60 }, { secret: jwtSecret })}`,
+      'other type': `Bearer ${jwt.sign({ ...claims, typ: 'dl' }, { secret: jwtSecret, expiresIn: 60 })}`,
+      'unknown device': `Bearer syd_${'a'.repeat(43)}`,
+    };
+    for (const [name, authorization] of Object.entries(bad)) {
+      const res = await me(authorization);
+      expect([name, res.statusCode, res.json().code]).toEqual([name, 401, 'unauthorized']);
+    }
   });
 
   it('admin creates users; non-admins cannot', async () => {
