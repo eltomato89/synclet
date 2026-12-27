@@ -57,22 +57,38 @@ final class FileBlocksTests: XCTestCase {
     }
 
     /// Highest growth of the process's memory footprint during `work`, in MiB.
-    private func growth(_ work: @Sendable () async throws -> Void) async throws -> Int64 {
+    private func growth(_ work: () async throws -> Void) async throws -> Int64 {
         let start = Self.footprint()
-        let sampler = Task.detached { () -> Int64 in
-            var highest = start
-            while !Task.isCancelled {
-                highest = max(highest, Self.footprint())
-                try? await Task.sleep(for: .milliseconds(2))
-            }
-            return max(highest, Self.footprint())
-        }
-        do { try await work() } catch { sampler.cancel(); throw error }
-        sampler.cancel()
-        return (await sampler.value - start) >> 20
+        let sampler = Sampler(Self.footprint)
+        defer { sampler.stop() }
+        try await work()
+        return (sampler.stop() - start) >> 20
     }
 
-    private static func footprint() -> Int64 {
+    /// Reads a value every 2 ms on its own queue and keeps the highest.
+    private final class Sampler: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "sampler")
+        private let timer: DispatchSourceTimer
+        private var highest: Int64 = 0   // on `queue`
+
+        init(_ read: @escaping @Sendable () -> Int64) {
+            timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now(), repeating: .milliseconds(2))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                highest = max(highest, read())
+            }
+            timer.resume()
+        }
+
+        @discardableResult
+        func stop() -> Int64 {
+            timer.cancel()
+            return queue.sync { highest }
+        }
+    }
+
+    @Sendable private static func footprint() -> Int64 {
         var info = task_vm_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
         _ = withUnsafeMutablePointer(to: &info) {
