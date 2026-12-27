@@ -105,6 +105,8 @@ final class TLSServer {
         process.executableURL = URL(filePath: "/usr/bin/python3")
         process.arguments = [script.path, String(port), certificate.certificate.path, certificate.key.path, answers.path, log.path]
         process.standardOutput = ready
+        // Nothing of ours may stay open in it: `swift test` would wait for it if the tests crash.
+        process.standardError = FileHandle.nullDevice
         try process.run()
         guard let line = String(data: ready.fileHandleForReading.availableData, encoding: .utf8),
               let port = Int(line.trimmingCharacters(in: .whitespacesAndNewlines)) else {
