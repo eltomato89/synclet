@@ -63,9 +63,10 @@ final class AppEnvironment {
         #endif
     }
 
-    /// Re-adds domains the system lost.
+    /// Removes domains without an account and re-adds domains the system lost.
     func restoreDomains() async {
         do {
+            if let saved = try await manager.removeOrphanDomains().first { accounts.savedChanges = saved }
             try await manager.restoreMissingDomains()
         } catch {
             Logger.app.error("restoring domains failed: \(String(describing: error), privacy: .public)")

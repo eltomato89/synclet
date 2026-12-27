@@ -22,6 +22,7 @@ The Mac app (`apps/macos`, macOS 26 or later) is a menu bar app with a File Prov
 - **Live updates:** changes made on the web or by other devices appear in Finder within seconds over a live event stream (`GET /api/sync/v1/events`, server-sent events). A reverse proxy in front of Synclet must not buffer that response, and its idle timeout must be above 25 s. Otherwise the app falls back to polling every 60 s.
 - **Large files:** files over 32 MiB upload resumably (tus), new files and replaced ones alike. When the same file changed on the server meanwhile, your version is kept as a "(Konflikt …)" copy.
 - **Offline folders:** choose folders, or a whole space, under Settings → Offline. They stay downloaded, including new files.
+- **Sign-out:** changes that were not uploaded yet are kept in a separate folder (macOS chooses the place); the app shows where. If the folder cannot be removed, the account stays signed in and the app says so.
 - **More:** server thumbnails for files that are not downloaded yet; a status menu with recent problems; several accounts at once.
 
 Build, tests, signing and notarization, plus the manual Finder checklist: [apps/macos/README.md](../apps/macos/README.md). Distribution is a notarized DMG (`apps/macos/build_and_notarize.sh`).

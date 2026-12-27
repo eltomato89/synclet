@@ -9,6 +9,13 @@ struct AccountsView: View {
     @State private var login: LoginTarget?
     @State private var signOutCandidate: AccountEntry?
     @State private var signingOut: Set<String> = []
+    /// A sign-out that failed (the account is still there).
+    @State private var failure: SignOutFailure?
+
+    private struct SignOutFailure {
+        let entry: AccountEntry
+        let message: String
+    }
 
     private struct LoginTarget: Identifiable {
         let id = UUID()
@@ -18,6 +25,9 @@ struct AccountsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let saved = accounts.savedChanges {
+                    Section { SavedChangesView(url: saved) { accounts.savedChanges = nil } }
+                }
                 Section {
                     ForEach(accounts.entries) { entry in
                         row(entry)
@@ -43,7 +53,13 @@ struct AccountsView: View {
                     .accessibilityIdentifier("accounts.confirmSignOut")
                 Button("Cancel", role: .cancel) {}
             } message: { _ in
-                Text("Your files stay on the server. The copies on this device and changes that have not been uploaded are removed.")
+                Text("Your files stay on the server. The copies on this device are removed. Changes that have not been uploaded are saved in the Files app under “On My iPhone” or “On My iPad” → “Synclet”.")
+            }
+            .alert("Sign-out failed", isPresented: showsFailure, presenting: failure) { failure in
+                Button("Discard Changes and Sign Out", role: .destructive) { signOut(failure.entry, discardingChanges: true) }
+                Button("Cancel", role: .cancel) {}
+            } message: { failure in
+                Text("\(failure.message) You can try again later. If you discard the changes, everything that has not been uploaded is lost.")
             }
         }
     }
@@ -79,11 +95,43 @@ struct AccountsView: View {
         Binding(get: { signOutCandidate != nil }, set: { if !$0 { signOutCandidate = nil } })
     }
 
-    private func signOut(_ entry: AccountEntry) {
+    private var showsFailure: Binding<Bool> {
+        Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })
+    }
+
+    private func signOut(_ entry: AccountEntry, discardingChanges: Bool = false) {
         signingOut.insert(entry.id)
         Task {
-            await accounts.signOut(key: entry.id)
+            do {
+                try await accounts.signOut(key: entry.id, discardingChanges: discardingChanges)
+            } catch {
+                failure = SignOutFailure(entry: entry, message: error.localizedDescription)
+            }
             signingOut.remove(entry.id)
         }
+    }
+}
+
+/// Tells where the changes of a signed-out account were saved and offers to share them.
+struct SavedChangesView: View {
+    let url: URL
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Changes that had not been uploaded were saved", systemImage: "folder.badge.checkmark")
+            Text("Files app → “On My iPhone” or “On My iPad” → “Synclet” → “\(url.lastPathComponent)”")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack {
+                ShareLink(item: url)
+                Spacer()
+                Button("Done", action: dismiss)
+            }
+            .buttonStyle(.bordered)
+        }
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("accounts.savedChanges")
     }
 }

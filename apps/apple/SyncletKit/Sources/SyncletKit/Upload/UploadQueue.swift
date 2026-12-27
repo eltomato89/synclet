@@ -192,6 +192,18 @@ public final class UploadQueue: Sendable {
         removeWhere { $0.accountKey == accountKey }
     }
 
+    /// Copies the files of the account's unfinished uploads into `folder` (before a sign-out,
+    /// which removes them). Throws when that is not possible for all of them.
+    public func copyUnfinished(accountKey: String, into folder: PreservedFolder) throws {
+        try locked(exclusive: true) {
+            for entry in try loadSettingAside() where entry.accountKey == accountKey && entry.status != .done {
+                let copy = fileURL(for: entry.id)
+                guard FileManager.default.fileExists(atPath: copy.path) else { continue }
+                try folder.add(copy, path: [entry.name])
+            }
+        }
+    }
+
     public func prune() {
         _ = try? locked(exclusive: true) {
             var entries = try loadSettingAside()

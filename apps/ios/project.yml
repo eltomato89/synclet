@@ -63,6 +63,9 @@ targets:
         # Localized in InfoPlist.xcstrings.
         NSPhotoLibraryUsageDescription: Synclet uploads the photos and videos you choose to your server.
         ITSAppUsesNonExemptEncryption: false
+        # "On My iPhone → Synclet" in Files: changes kept at a sign-out (documents directory).
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UILaunchScreen: {}
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true

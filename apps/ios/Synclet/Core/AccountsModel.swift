@@ -90,6 +90,11 @@ final class AccountsModel {
     @ObservationIgnored private var subscribers: [UUID: AsyncStream<String>.Continuation] = [:]
     /// Called with the key after an account was signed out (the upload center drops its uploads).
     @ObservationIgnored var onSignOut: ((String) async -> Void)?
+    /// Called before a sign-out that preserves changes: copies what is not uploaded yet (the
+    /// upload center's files) into the folder, or throws to stop the sign-out.
+    @ObservationIgnored var preserveChanges: ((String, PreservedFolder) throws -> Void)?
+    /// Folder with the changes a sign-out (or the clean-up at launch) kept; shown until dismissed.
+    var savedChanges: URL?
     /// Removes opened files and thumbnails on sign-out (spec §2.2: the account's data goes;
     /// the caches are not keyed for a per-account sweep, so all of them are cleared).
     @ObservationIgnored private let clearCaches: () async -> Void
@@ -159,16 +164,31 @@ final class AccountsModel {
         await resolver.resolveAuthentication(domain: manager.domain(for: stored.key))
     }
 
-    /// Signs out: revokes the device (best effort), removes the domain, token and state, and
-    /// clears the opened-file and thumbnail caches. The selection moves to the next account in
+    /// Signs out: removes the domain, revokes the device (best effort), removes token and state,
+    /// and clears the opened-file and thumbnail caches. Changes that are not uploaded yet are
+    /// copied to ``savedChanges`` first, unless `discardingChanges`. Throws when that or the
+    /// removal of the domain fails; the account then stays. The selection moves to the next account in
     /// the list (the previous one for the last).
-    func signOut(key: String) async {
+    func signOut(key: String, discardingChanges: Bool = false, savingIn parent: URL = .documentsDirectory) async throws {
         let key16 = AccountStore.key16(for: key)
         let wasSelected = selectedKey == key
         let index = entries.firstIndex { $0.id == key }
         monitors[key]?.stop()
         monitors[key] = nil
-        await manager.remove(key: key)
+        let folder = PreservedFolder(in: parent)
+        do {
+            if discardingChanges {
+                try await manager.remove(key: key, .discardingChanges)
+            } else {
+                try preserveChanges?(key, folder)
+                try await manager.remove(key: key, .preservingChanges(folder))
+            }
+        } catch {
+            folder.discard()
+            reload()
+            throw error
+        }
+        if folder.exists { savedChanges = folder.url }
         AuthFailureSignal.clear(container: container, key16: key16)
         await clearCaches()
         if wasSelected { selectedKey = nil }

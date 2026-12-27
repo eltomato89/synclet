@@ -163,6 +163,10 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
     → Account B's Synclet location disappears from the Files app; its uploads disappear from
     "Uploads". Previously opened files and thumbnails are deleted from the device (Settings →
     cache size 0, or thumbnails reload the next time they are opened).
+    Repeat with airplane mode on, after changing a file in the Files app and queueing an upload.
+    → Both files are in "On My iPhone" → "Synclet" → "Synclet – Saved <date time>", and the app offers
+    to share that folder. If a change cannot be copied, the sign-out stops with a message and the
+    account stays (iOS has no way to keep them when the location is removed, so the app copies them before).
 15. **iPad:** Steps 2–7 on an iPad; additionally Split View with a second app, and rotation.
     → Sidebar with accounts and "My Files"/"Recent"/"Search"/"Trash"/"Uploads", content
     on the right; the layout stays usable in Split View and when rotating (narrow width: tab bar as

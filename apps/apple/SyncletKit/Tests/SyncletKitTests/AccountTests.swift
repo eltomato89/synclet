@@ -5,6 +5,10 @@ import XCTest
 final class MockDomains: FileProviderDomainControlling, @unchecked Sendable {
     private let lock = NSLock()
     var failAdd = false
+    var failRemove = false
+    /// Where the "system" kept changes that were not uploaded.
+    var preservedLocation: URL?
+    private(set) var preservingRemovals: [Bool] = []
     private var domains: [String: String] = [:]
     private(set) var addCalls = 0
 
@@ -17,8 +21,17 @@ final class MockDomains: FileProviderDomainControlling, @unchecked Sendable {
             domains[identifier] = displayName
         }
     }
-    func removeDomain(identifier: String) async throws {
-        _ = lock.withLock { domains.removeValue(forKey: identifier) }
+    func removeDomain(identifier: String, _ removal: DomainRemoval) async throws -> URL? {
+        if failRemove { throw CocoaError(.fileWriteUnknown) }
+        return lock.withLock {
+            domains.removeValue(forKey: identifier)
+            guard case .preservingChanges = removal else {
+                preservingRemovals.append(false)
+                return nil
+            }
+            preservingRemovals.append(true)
+            return preservedLocation
+        }
     }
     func domainIdentifiers() async throws -> [String] {
         lock.withLock { Array(domains.keys) }
@@ -328,7 +341,7 @@ final class AccountManagerTests: XCTestCase {
         let stored = try await manager.add(server: Fixtures.server, tokens: tokens)
         _ = try accounts.spaceStateDirectory(key: stored.key, spaceId: "personal")
 
-        await manager.remove(key: stored.key)
+        try await manager.remove(key: stored.key)
         let revoke = MockURLProtocol.requests.first { $0.method == "DELETE" }
         XCTAssertEqual(revoke?.path, "/api/sync/v1/devices/current")
         XCTAssertEqual(revoke?.header("Authorization"), "Bearer syd_1")
@@ -343,10 +356,64 @@ final class AccountManagerTests: XCTestCase {
         serve()
         let stored = try await manager.add(server: Fixtures.server, tokens: tokens)
         MockURLProtocol.reset { _ in throw URLError(.notConnectedToInternet) }
-        await manager.remove(key: stored.key)
+        try await manager.remove(key: stored.key)
         XCTAssertTrue(domains.all.isEmpty)
         XCTAssertNil(credentials.token(for: stored.key))
         XCTAssertTrue(accounts.all().isEmpty)
+    }
+
+    func testRemovePreservesChangesAndReturnsTheirLocation() async throws {
+        let (manager, domains, _, _) = makeManager()
+        domains.preservedLocation = URL(filePath: "/tmp/preserved")
+        serve()
+        let stored = try await manager.add(server: Fixtures.server, tokens: tokens)
+        let location = try await manager.remove(key: stored.key)
+        XCTAssertEqual(location?.path, "/tmp/preserved")
+        XCTAssertEqual(domains.preservingRemovals, [true])
+
+        _ = try await manager.add(server: Fixtures.server, tokens: tokens)
+        let discarded = try await manager.remove(key: stored.key, .discardingChanges)
+        XCTAssertNil(discarded)
+        XCTAssertEqual(domains.preservingRemovals, [true, false])
+    }
+
+    func testFailingDomainRemovalKeepsTheAccountSignedIn() async throws {
+        let (manager, domains, credentials, accounts) = makeManager()
+        serve()
+        let stored = try await manager.add(server: Fixtures.server, tokens: tokens)
+        domains.failRemove = true
+        do {
+            try await manager.remove(key: stored.key)
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(accounts.all(), [stored])
+        XCTAssertEqual(credentials.token(for: stored.key), "syd_1")
+        XCTAssertFalse(MockURLProtocol.requests.contains { $0.method == "DELETE" }, "the device is still in use")
+
+        domains.failRemove = false
+        try await manager.remove(key: stored.key)
+        XCTAssertTrue(accounts.all().isEmpty)
+        XCTAssertTrue(domains.all.isEmpty)
+    }
+
+    func testOrphanDomainsAreRemovedPreservingChanges() async throws {
+        let (manager, domains, _, accounts) = makeManager()
+        try await domains.addDomain(identifier: "0123456789abcdef", displayName: "Synclet – gone@example.test")
+        // Nothing is known without a readable store.
+        var preserved = try await manager.removeOrphanDomains()
+        XCTAssertEqual(preserved, [])
+        XCTAssertEqual(domains.all.count, 1)
+
+        serve(serverId: "srvA")
+        let good = try await manager.add(server: Fixtures.server, tokens: tokens)
+        serve(serverId: "srvB")
+        let damaged = try await manager.add(server: Fixtures.server, tokens: tokens)
+        try Data("garbage".utf8).write(to: accounts.accountDirectory(key: damaged.key).appending(path: "account.json"))
+        domains.preservedLocation = URL(filePath: "/tmp/preserved")
+        preserved = try await manager.removeOrphanDomains()
+        XCTAssertEqual(preserved.map(\.path), ["/tmp/preserved"])
+        XCTAssertEqual(Set(domains.all.keys), [good.key16, damaged.key16], "an unreadable account is not gone")
+        XCTAssertEqual(domains.preservingRemovals, [true])
     }
 
     func testDomainForKeyAndClient() async throws {
@@ -368,7 +435,7 @@ final class AccountManagerTests: XCTestCase {
         let (manager, domains, _, _) = makeManager()
         serve()
         let stored = try await manager.add(server: Fixtures.server, tokens: tokens)
-        try await domains.removeDomain(identifier: stored.key16)
+        _ = try await domains.removeDomain(identifier: stored.key16, .discardingChanges)
         let restored = try await manager.restoreMissingDomains()
         XCTAssertEqual(restored, [stored.key])
         XCTAssertNotNil(domains.all[stored.key16])

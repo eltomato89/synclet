@@ -111,72 +111,7 @@ struct SystemFinderIntegration: FinderIntegrating {
 
     func pendingItemCount(domain: NSFileProviderDomain) async -> Int? {
         guard let manager = NSFileProviderManager(for: domain) else { return nil }
-        return await PendingCounter.count(manager.enumeratorForPendingItems(), timeout: .seconds(3))
-    }
-}
-
-/// Counts the items of a pending set enumerator (all pages); `nil` on error or timeout.
-private final class PendingCounter: NSObject, NSFileProviderEnumerationObserver, @unchecked Sendable {
-    private let enumerator: NSFileProviderEnumerator
-    private let lock = NSLock()
-    // Guarded by `lock`.
-    private var total = 0
-    private var finished = false
-    private var continuation: CheckedContinuation<Int?, Never>?
-    private var timeoutTask: Task<Void, Never>?
-
-    private init(enumerator: NSFileProviderEnumerator) {
-        self.enumerator = enumerator
-    }
-
-    static func count(_ enumerator: NSFileProviderEnumerator, timeout: Duration) async -> Int? {
-        let counter = PendingCounter(enumerator: enumerator)
-        let result = await withCheckedContinuation { continuation in
-            let timeoutTask = Task {
-                try? await Task.sleep(for: timeout)
-                if !Task.isCancelled { counter.finish(nil) }
-            }
-            counter.lock.withLock {
-                counter.continuation = continuation
-                counter.timeoutTask = timeoutTask
-            }
-            enumerator.enumerateItems(for: counter, startingAt: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage)
-        }
-        enumerator.invalidate()
-        return result
-    }
-
-    /// Resumes once (enumeration end or timeout, whichever comes first); later calls are ignored.
-    private func finish(_ value: Int?) {
-        let (continuation, timeoutTask) = lock.withLock { () -> (CheckedContinuation<Int?, Never>?, Task<Void, Never>?) in
-            guard !finished else { return (nil, nil) }
-            finished = true
-            defer {
-                self.continuation = nil
-                self.timeoutTask = nil
-            }
-            return (self.continuation, self.timeoutTask)
-        }
-        timeoutTask?.cancel()
-        continuation?.resume(returning: value)
-    }
-
-    func didEnumerate(_ updatedItems: [NSFileProviderItemProtocol]) {
-        lock.withLock { total += updatedItems.count }
-    }
-
-    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
-        let (done, count) = lock.withLock { (finished, total) }
-        guard !done else { return }   // timed out: the enumerator is (being) invalidated, stop paging
-        if let nextPage {
-            enumerator.enumerateItems(for: self, startingAt: nextPage)
-        } else {
-            finish(count)
-        }
-    }
-
-    func finishEnumeratingWithError(_ error: Error) {
-        finish(nil)
+        return await PendingItems.read(manager.enumeratorForPendingItems(), timeout: .seconds(3))?.count
     }
 }
 

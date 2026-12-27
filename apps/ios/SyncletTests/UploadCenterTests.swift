@@ -76,8 +76,24 @@ final class UploadCenterTests: XCTestCase {
         await center.enqueue(urls: [try tempFile("2.txt", "2")], accountKey: second.key, parentId: "root", parentName: "Meine Dateien")
         XCTAssertEqual(center.entries.count, 2)
 
-        await harness.accounts.signOut(key: first.key)
+        // A sign-out that fails keeps the uploads and leaves no copies.
+        let saved = harness.directory.appending(path: "saved", directoryHint: .isDirectory)
+        harness.domains.failRemove = true
+        do {
+            try await harness.accounts.signOut(key: first.key, savingIn: saved)
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(center.entries.count, 2)
+        XCTAssertEqual(harness.accounts.entries.count, 2)
+        XCTAssertNil(harness.accounts.savedChanges)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: saved.path), [])
 
+        harness.domains.failRemove = false
+        try await harness.accounts.signOut(key: first.key, savingIn: saved)
+
+        let kept = try XCTUnwrap(harness.accounts.savedChanges)
+        XCTAssertEqual(kept.deletingLastPathComponent().lastPathComponent, "saved")
+        XCTAssertEqual(try String(contentsOf: kept.appending(path: "1.txt"), encoding: .utf8), "1")
         XCTAssertEqual(center.entries.map(\.accountKey), [second.key])
         XCTAssertEqual(queue.all().map(\.accountKey), [second.key])
     }
