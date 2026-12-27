@@ -1,1 +1,5 @@
-Small improvements: file sizes round correctly, renaming a folder selects its whole name, the New folder dialog opens without an error, and the folder picker keeps its place when you rotate the screen.
+- Share links are no longer created without protection when the password is empty. Passwords need at least 6 characters.
+- Edits from other apps are kept when an upload fails: see More → Uploads.
+- One failed upload no longer blocks the others.
+- Sharing several files: the app names files it could not read.
+- Downloads are checked for completeness.

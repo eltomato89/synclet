@@ -1,1 +1,5 @@
-Kleine Verbesserungen: Dateigrößen werden korrekt gerundet, beim Umbenennen von Ordnern wird der ganze Name markiert, der Dialog „Neuer Ordner“ startet ohne Fehlermeldung und die Ordnerauswahl bleibt beim Drehen erhalten.
+- Freigabelinks mit leerem Passwort werden nicht mehr ungeschützt erstellt. Passwörter brauchen mindestens 6 Zeichen.
+- Änderungen aus anderen Apps bleiben erhalten, wenn ein Upload scheitert: siehe Mehr → Uploads.
+- Ein fehlgeschlagener Upload hält die anderen nicht mehr auf.
+- Beim Teilen mehrerer Dateien nennt die App nicht lesbare Dateien.
+- Downloads werden auf Vollständigkeit geprüft.
