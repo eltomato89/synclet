@@ -226,6 +226,25 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.path))
     }
 
+    /// A copy keeps the source's modification time; only the time it was staged counts. An old
+    /// source must survive a cleanup that runs meanwhile, one dated in the future must not stay.
+    func testStagedCopyIsJudgedByTheTimeItWasStaged() throws {
+        for modified in [Date(timeIntervalSince1970: 1_500_000_000), Date().addingTimeInterval(10 * 365 * 86400)] {
+            let clock = Clock(Date())
+            let dir = Fixtures.tempDirectory()
+            let q = UploadQueue(directory: dir, now: { clock.now })
+            let src = Fixtures.tempFile("hello")
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: src.path)
+            let staged = try q.stage(src, id: "e1")
+            _ = q.all(); q.prune()
+            XCTAssertEqual(try? String(contentsOf: staged, encoding: .utf8), "hello", "source of \(modified)")
+            clock.advance(25 * 3600) // the process died before the copy was added
+            q.prune()
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.appending(path: "staging").path), [],
+                           "source of \(modified)")
+        }
+    }
+
     func testEnqueueMovesStagedCopyIntoFiles() throws {
         // A source that is a FIFO-less large file is impractical; assert instead that after enqueue
         // nothing remains in staging and the copy ended up in files/.
