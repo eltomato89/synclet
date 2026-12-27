@@ -3,8 +3,10 @@ import type { TFunction } from 'i18next';
 import { Check, CircleAlert, Copy, FolderInput, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { DockPortal } from '@/components/app-shell/PanelDock';
 import { Button } from '@/components/ui/button';
+import { errorKey } from '@/features/files/errors';
 import { cn } from '@/lib/utils';
 import { isActive } from './api';
 import { ConflictDialog } from './ConflictDialog';
@@ -34,6 +36,9 @@ function Row({ entry }: { entry: TrackedOperation }) {
   const failures = op.results.filter((r) => r.outcome === 'failed');
   const progress = op.totalBytes > 0 ? op.doneBytes / op.totalBytes : op.doneItems / Math.max(1, op.totalItems);
   const Icon = ICON[op.kind];
+  const cancel = () => ops.cancel(op.id).catch((err: unknown) => {
+    toast.error(t('operations.cancelFailed', { error: t(errorKey(err)) }), { position: 'bottom-center' });
+  });
   const bad = op.status === 'failed' || failures.length > 0;
 
   return (
@@ -56,7 +61,7 @@ function Row({ entry }: { entry: TrackedOperation }) {
           <Button size="sm" variant="outline" onClick={() => ops.setConflictOpen(op.id, true)}>{t('operations.decide')}</Button>
         )}
         {active ? (
-          <Button variant="ghost" size="icon-sm" className="text-muted-foreground" onClick={() => void ops.cancel(op.id)} aria-label={t('operations.cancel')} title={t('operations.cancel')}>
+          <Button variant="ghost" size="icon-sm" className="text-muted-foreground" onClick={() => void cancel()} aria-label={t('operations.cancel')} title={t('operations.cancel')}>
             <X />
           </Button>
         ) : (

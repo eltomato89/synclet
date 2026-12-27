@@ -22,6 +22,7 @@ export interface OperationsApi {
   /** null: create failed and a toast was shown; with throwOnError the error is thrown instead (dialogs show it inline). */
   start(req: CreateOperationRequest, opts?: { throwOnError?: boolean }): Promise<SyncOperation | null>;
   resolve(id: string, body: ResolveOperationRequest): Promise<void>;
+  /** Rejects when the server could not be told; the operation then goes on. */
   cancel(id: string): Promise<void>;
   dismiss(id: string): void;
   setConflictOpen(id: string, open: boolean): void;
@@ -86,12 +87,27 @@ export function OperationsProvider({ children }: { children: ReactNode }) {
     if (ended) for (const queryKey of REFRESH) void qc.invalidateQueries({ queryKey });
   }, [apply, qc, t]);
 
-  // Once at load: operations still active from before a reload are shown right away.
+  // Once at load: operations still active from before a reload are shown right away. Repeated until
+  // the server answers: polling only starts once an operation is known.
   useEffect(() => {
-    listActiveOperations().then((list) => {
-      const known = new Set(ref.current.map((e) => e.op.id));
-      apply([...ref.current, ...list.filter((o) => !known.has(o.id)).map((op) => ({ op, visible: true, conflictOpen: op.status === 'waiting', startedAt: 0 }))]);
-    }).catch(() => {});
+    let stopped = false;
+    let timer: number | undefined;
+    let delay = POLL_MS;
+    const load = async () => {
+      try {
+        const list = await listActiveOperations();
+        if (stopped) return;
+        const known = new Set(ref.current.map((e) => e.op.id));
+        apply([...ref.current, ...list.filter((o) => !known.has(o.id)).map((op) => ({ op, visible: true, conflictOpen: op.status === 'waiting', startedAt: 0 }))]);
+      } catch (err) {
+        const refused = err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 429;
+        if (stopped || refused) return;
+        timer = window.setTimeout(() => void load(), delay);
+        delay = Math.min(delay * 2, MAX_BACKOFF_MS);
+      }
+    };
+    void load();
+    return () => { stopped = true; window.clearTimeout(timer); };
   }, [apply]);
 
   const anyActive = entries.some((e) => isActive(e.op));
