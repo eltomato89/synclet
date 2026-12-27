@@ -35,6 +35,7 @@ import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.cache.ThumbnailCache
 import tech.jensk.synclet.core.events.FolderChange
+import tech.jensk.synclet.core.upload.EnqueueResult
 import tech.jensk.synclet.core.upload.UploadEntry
 import tech.jensk.synclet.core.upload.UploadEnvironment
 import tech.jensk.synclet.core.upload.UploadFailure
@@ -43,6 +44,7 @@ import tech.jensk.synclet.core.upload.UploadQueue
 import tech.jensk.synclet.core.upload.UploadScheduler
 import tech.jensk.synclet.core.upload.Uploader
 import tech.jensk.synclet.core.upload.WorkingCopies
+import tech.jensk.synclet.core.upload.enqueueEach
 import tech.jensk.synclet.provider.ContentResolverNotifier
 import tech.jensk.synclet.provider.ProviderEnvironment
 import tech.jensk.synclet.share.ShareIntentParser
@@ -132,11 +134,12 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     /** A change the app made itself: listings stale, provider notified, open views refreshed. */
     fun publishLocalChange(change: FolderChange) = foregroundSync.publish(change)
 
-    suspend fun enqueueUploads(accountKey: String, parentId: String, parentName: String, uris: List<Uri>): Int {
-        var count = 0
+    /** Queues every source it can; the result names the ones that could not be read or stored. */
+    suspend fun enqueueUploads(accountKey: String, parentId: String, parentName: String, uris: List<Uri>): EnqueueResult<Uri> {
+        var queued = false
         try {
-            for (uri in uris) {
-                if (!isSafeSource(uri)) continue
+            return enqueueEach(uris) { uri ->
+                if (!isSafeSource(uri)) throw SecurityException("refused source")
                 val (display, mime) = withContext(Dispatchers.IO) { nameAndType(uri) }
                 val name = UploadNames.forShared(display, mime, ZonedDateTime.now(), app.getString(CoreR.string.upload_fallback_name)) {
                     MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
@@ -144,17 +147,16 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
                 uploadQueue.enqueueCreate(accountKey, parentId, parentName, name, {
                     app.contentResolver.openInputStream(uri) ?: throw FileNotFoundException(uri.toString())
                 })
-                count++
+                queued = true
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Files already queued stay queued; only a failure before the first one is an error.
-            if (count == 0) throw e
         } finally {
-            if (count > 0) UploadScheduler.schedule(app, accountKey)
+            if (queued) UploadScheduler.schedule(app, accountKey)       // also when cancelled half-way
         }
-        return count
+    }
+
+    /** Name to show for a source that could not be queued. */
+    suspend fun displayName(uri: Uri): String = withContext(Dispatchers.IO) {
+        runCatching { nameAndType(uri).first }.getOrNull() ?: app.getString(CoreR.string.upload_fallback_name)
     }
 
     /** Foreign `content://` sources only; nothing of this app's own data (defence in depth behind ShareIntentParser). */
@@ -166,12 +168,11 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         return roots.none { canonical == it || canonical.startsWith(it + File.separator) }
     }
 
-    suspend fun enqueueText(accountKey: String, parentId: String, parentName: String, text: String, subject: String?): Int {
+    suspend fun enqueueText(accountKey: String, parentId: String, parentName: String, text: String, subject: String?) {
         val name = UploadNames.forShared(subject?.let { "$it.txt" }, "text/plain", ZonedDateTime.now(),
             app.getString(R.string.shared_text_name)) { "txt" }
         uploadQueue.enqueueCreate(accountKey, parentId, parentName, name, { text.byteInputStream(Charsets.UTF_8) })
         UploadScheduler.schedule(app, accountKey)
-        return 1
     }
 
     suspend fun clearCaches() {

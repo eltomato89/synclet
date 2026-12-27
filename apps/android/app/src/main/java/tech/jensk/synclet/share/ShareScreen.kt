@@ -37,6 +37,7 @@ import kotlinx.coroutines.flow.first
 import tech.jensk.synclet.AppGraph
 import tech.jensk.synclet.R
 import tech.jensk.synclet.core.account.ShareTarget
+import tech.jensk.synclet.core.upload.EnqueueResult
 import tech.jensk.synclet.ui.components.FolderPickerDialog
 import tech.jensk.synclet.ui.components.syncErrorMessage
 
@@ -62,13 +63,22 @@ private fun ShareCard(graph: AppGraph, payload: SharePayload, init: ShareInit, o
     val accounts = remember { graph.accounts.accounts.value.filter { !it.needsSignIn } }
     val personal = stringResource(R.string.space_personal)
     val vm: ShareViewModel = viewModel {
+        // "Try Again" after a partial failure must not upload the rest twice.
+        var remaining = (payload as? SharePayload.Files)?.uris.orEmpty()
         ShareViewModel(
             accounts, init.selected, init.last, graph::session, personal,
             upload = { t ->
                 when (payload) {
-                    is SharePayload.Files -> graph.enqueueUploads(t.accountKey, t.folderId, t.folderName, payload.uris)
-                    is SharePayload.Text -> graph.enqueueText(t.accountKey, t.folderId, t.folderName, payload.text, payload.subject)
-                    SharePayload.Empty -> 0
+                    is SharePayload.Files -> {
+                        val result = graph.enqueueUploads(t.accountKey, t.folderId, t.folderName, remaining)
+                        remaining = result.failed
+                        EnqueueResult(result.queued, result.failed.map { graph.displayName(it) })
+                    }
+                    is SharePayload.Text -> {
+                        graph.enqueueText(t.accountKey, t.folderId, t.folderName, payload.text, payload.subject)
+                        EnqueueResult(1, emptyList())
+                    }
+                    SharePayload.Empty -> EnqueueResult(0, emptyList())
                 }
             },
             remember = { graph.settings.setLastShareTarget(it) },
@@ -122,10 +132,18 @@ private fun ShareCard(graph: AppGraph, payload: SharePayload, init: ShareInit, o
             state.error?.let {
                 Text(context.syncErrorMessage(it), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
+            if (state.failed.isNotEmpty()) {
+                if (state.queued > 0) {
+                    Text(pluralStringResource(R.plurals.share_queued, state.queued, state.queued), style = MaterialTheme.typography.bodySmall)
+                }
+                Text(pluralStringResource(R.plurals.uploads_not_added, state.failed.size, state.failed.size, state.failed.joinToString()),
+                    color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, maxLines = 4,
+                    overflow = TextOverflow.Ellipsis)
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
                 TextButton(onClick = onCancel, enabled = !state.busy) { Text(stringResource(R.string.share_cancel)) }
                 Button(onClick = { vm.upload() }, enabled = state.target != null && !state.checking && !state.busy) {
-                    Text(stringResource(R.string.share_upload))
+                    Text(stringResource(if (state.failed.isEmpty()) R.string.share_upload else R.string.uploads_retry))
                 }
             }
         }
