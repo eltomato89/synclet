@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
@@ -54,6 +54,21 @@ describe('FilesService.copy', () => {
     const before = await live(home.id);
     await ctx.app.get(IndexerService).fullScan(home);
     expect((await live(home.id)).map((r) => [r.id, r.path])).toEqual(before.map((r) => [r.id, r.path]));
+  });
+
+  it('a source edited on the host and not indexed yet: the copy never carries the hash of the old content', async () => {
+    const { docs, sub, a } = await tree();
+    await writeFile(path.join(home.rootPath, 'Docs/a.txt'), 'xyz'); // same size
+    await utimes(path.join(home.rootPath, 'Docs/a.txt'), new Date(), new Date(a.mtime.getTime() + 5000));
+    const target = await files.createFolder(home, null, 'Target');
+    await files.copy(home, home, docs.id, target.id, { onConflict: 'fail' });
+    const rows = await live(home.id);
+    expect(await readFile(path.join(home.rootPath, 'Target/Docs/a.txt'), 'utf8')).toBe('xyz');
+    expect(rows.find((r) => r.path === 'Target/Docs/a.txt')!.contentHash).toBeNull();
+    // Unchanged files keep theirs.
+    const b = (await ctx.prisma.item.findFirstOrThrow({ where: { parentId: sub.id } })).contentHash;
+    expect(b).not.toBeNull();
+    expect(rows.find((r) => r.path === 'Target/Docs/Sub/b.txt')!.contentHash).toBe(b);
   });
 
   it('refuses a source below a folder that was swapped for a symlink, and copies nothing', async () => {
