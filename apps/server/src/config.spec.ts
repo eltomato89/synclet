@@ -122,11 +122,60 @@ describe('loadConfig', () => {
     expect(names.filter((n) => !internal.includes(n) && !new RegExp(`^ +${n}: `, 'm').test(compose))).toEqual([]);
   });
 
+  describe('whole-number settings', () => {
+    const KEYS = {
+      PORT: 'port', SYNCLET_SCAN_INTERVAL: 'scanIntervalSec', SYNCLET_TOMBSTONE_WINDOW: 'tombstoneWindowSec',
+      SYNCLET_JOURNAL_RETENTION_DAYS: 'journalRetentionDays', SYNCLET_MASS_DELETE_THRESHOLD: 'massDeleteThreshold',
+      SYNCLET_TRASH_RETENTION_DAYS: 'trashRetentionDays', SYNCLET_WORKER_CONCURRENCY: 'workerConcurrency', SYNCLET_EVENTS_PING_SECONDS: 'eventsPingSeconds',
+    } as const;
+    const read = (name: keyof typeof KEYS, v: string) => loadConfig({ [name]: v })[KEYS[name]];
+
+    it.each(Object.keys(KEYS) as (keyof typeof KEYS)[])('%s refuses anything that is not a whole number and names the variable', (name) => {
+      for (const bad of ['abc', '1e3', '0x10', '1.5', '1,000', '1_000', '30m', '2 weeks', '"30"', '-', 'off']) {
+        expect(() => read(name, bad)).toThrow(`${name} must be a whole number`);
+      }
+      for (const unset of ['', '  ']) expect(read(name, unset)).toBe(loadConfig({})[KEYS[name]]);
+      for (const good of ['30', ' 30 ', '+30', '030', '30.0', '30 # a comment left in by systemd']) expect(read(name, good)).toBe(30);
+    });
+
+    it('accept their own unit, as before', () => {
+      for (const v of ['30d', '30 days', '30 Day']) expect(read('SYNCLET_TRASH_RETENTION_DAYS', v)).toBe(30);
+      for (const v of ['900s', '900 sec', '900 seconds']) expect(read('SYNCLET_SCAN_INTERVAL', v)).toBe(900);
+      expect(() => read('SYNCLET_TRASH_RETENTION_DAYS', '30s')).toThrow(/whole number of days/);
+      expect(() => read('SYNCLET_SCAN_INTERVAL', '1d')).toThrow(/whole number of seconds/);
+      expect(() => read('SYNCLET_MASS_DELETE_THRESHOLD', '25s')).toThrow(/whole number/);
+    });
+
+    it('negative values: off where 0 means off, the minimum for concurrency and pings, refused where they did harm', () => {
+      for (const name of ['SYNCLET_TRASH_RETENTION_DAYS', 'SYNCLET_MASS_DELETE_THRESHOLD', 'SYNCLET_TOMBSTONE_WINDOW'] as const) expect(read(name, '-1')).toBe(0);
+      expect(read('SYNCLET_WORKER_CONCURRENCY', '-1')).toBe(1);
+      expect(read('SYNCLET_WORKER_CONCURRENCY', '0')).toBe(1);
+      // A scan every 10 s and a journal emptied every day: never what "-1" was meant to do.
+      for (const name of ['SYNCLET_SCAN_INTERVAL', 'SYNCLET_JOURNAL_RETENTION_DAYS', 'PORT'] as const) {
+        expect(() => read(name, '-1')).toThrow(`${name} must be a whole number`);
+        expect(read(name, '0')).toBe(0);
+      }
+      expect(() => read('PORT', '65536')).toThrow(/PORT must be a whole number from 0 to 65535/);
+    });
+
+    it('huge values stay within what timers and dates can hold', () => {
+      for (const name of ['SYNCLET_SCAN_INTERVAL', 'SYNCLET_EVENTS_PING_SECONDS'] as const) expect(read(name, '99999999999') * 1000).toBeLessThan(2 ** 31);
+      for (const name of ['SYNCLET_TRASH_RETENTION_DAYS', 'SYNCLET_JOURNAL_RETENTION_DAYS'] as const) {
+        expect(new Date(Date.now() + read(name, '99999999999') * 24 * 3600_000).getUTCFullYear()).toBeLessThan(9999);
+        expect(new Date(Date.now() - read(name, '99999999999') * 24 * 3600_000).getUTCFullYear()).toBeGreaterThan(0);
+      }
+    });
+
+    it('byte counts that worked before may still have spaces or a comment around them', () => {
+      expect(loadConfig({ SYNCLET_PREVIEW_MAX_BYTES: ' 1024 ', SYNCLET_VERSIONS_MAX_BYTES: '1000 # small' })).toMatchObject({ previewMaxBytes: 1024, versionsMaxBytes: 1000 });
+    });
+  });
+
   it('SYNCLET_EVENTS_PING_SECONDS: default 25 s, at least 1 s', () => {
     expect(loadConfig({}).eventsPingSeconds).toBe(25);
     expect(loadConfig({ SYNCLET_EVENTS_PING_SECONDS: '' }).eventsPingSeconds).toBe(25);
     expect(loadConfig({ SYNCLET_EVENTS_PING_SECONDS: '5' }).eventsPingSeconds).toBe(5);
-    expect(loadConfig({ SYNCLET_EVENTS_PING_SECONDS: 'x' }).eventsPingSeconds).toBe(25);
+    expect(() => loadConfig({ SYNCLET_EVENTS_PING_SECONDS: 'x' })).toThrow(/SYNCLET_EVENTS_PING_SECONDS must be a whole number of seconds/);
     expect(loadConfig({ SYNCLET_EVENTS_PING_SECONDS: '0' }).eventsPingSeconds).toBe(1);
     expect(loadConfig({ SYNCLET_EVENTS_PING_SECONDS: '-3' }).eventsPingSeconds).toBe(1);
   });

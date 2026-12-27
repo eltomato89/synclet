@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -8,6 +9,11 @@ import { DiscoveryService } from '../spaces/discovery.service';
 import { trashStagingName } from '../common/names';
 import { FilesService } from '../files/files.service';
 import { TrashService } from '../trash/trash.service';
+import { DerivativesGc } from '../derivatives/derivatives-gc';
+import { ItemStore } from '../journal/item-store';
+import { JournalService } from '../journal/journal.service';
+import { TusService } from '../uploads/tus';
+import { VersionsService } from '../versions/versions.service';
 import { IndexerService } from './indexer.service';
 import { SchedulerService } from './scheduler.service';
 import { WatcherService } from './watcher.service';
@@ -213,6 +219,31 @@ describe('SchedulerService', () => {
       s.onModuleDestroy();
       ctx.config.background = false;
     }
+  });
+
+  it('one failing maintenance step does not skip the others', async () => {
+    const user = await createTestUser(ctx);
+    const bob = await createTestUser(ctx, 'bob');
+    const fail = (name: string) => () => Promise.reject(new Error(`${name} broken`));
+    const trim = jest.spyOn(ctx.app.get(JournalService), 'trim').mockImplementation(fail('trim'));
+    const steps = [
+      jest.spyOn(ctx.app.get(ItemStore), 'purgeTombstones').mockImplementation(fail('tombstones')),
+      jest.spyOn(ctx.app.get(TrashService), 'expire').mockImplementation(fail('trash')),
+      jest.spyOn(ctx.app.get(VersionsService), 'prune').mockImplementation(fail('versions')),
+      jest.spyOn(ctx.app.get(TusService), 'expire').mockImplementation(fail('uploads')),
+      jest.spyOn(ctx.app.get(DerivativesGc), 'run').mockImplementation(fail('derivatives')),
+    ];
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000);
+    await ctx.prisma.session.create({ data: { userId: user.id, tokenHash: 'old', expiresAt: old } });
+    await ctx.prisma.operation.create({ data: { userId: user.id, kind: 'delete', status: 'done', finishedAt: old } });
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    await ctx.app.get(SchedulerService).maintenance();
+    expect(trim.mock.calls.map(([id]) => id).sort()).toEqual([user.id, bob.id].sort());
+    for (const s of steps) expect(s).toHaveBeenCalledTimes(1);
+    expect(await ctx.prisma.session.count()).toBe(0);
+    expect(await ctx.prisma.operation.count()).toBe(0);
+    const logged = error.mock.calls.map(([m]) => String(m)).join('\n');
+    for (const name of ['trim', 'tombstones', 'trash', 'versions', 'uploads', 'derivatives']) expect(logged).toContain(`${name} broken`);
   });
 
   it('maintenance expires old trash entries', async () => {

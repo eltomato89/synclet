@@ -2,7 +2,7 @@
 
 ## Configuration
 
-All settings go into `.env` next to `compose.yml` (in a checkout: `deploy/.env`, read by `docker compose --env-file deploy/.env`). Leave a value empty to use the default. Changes take effect after `docker compose ... up -d` (which recreates the server and worker containers).
+All settings go into `.env` next to `compose.yml` (in a checkout: `deploy/.env`, read by `docker compose --env-file deploy/.env`). Leave a value empty to use the default. Numbers are plain digits (`900`, not `15m` or `1e3`); with anything else the server does not start and names the variable in its log. Changes take effect after `docker compose ... up -d` (which recreates the server and worker containers).
 
 | Variable | Default | Meaning |
 | --- | --- | --- |

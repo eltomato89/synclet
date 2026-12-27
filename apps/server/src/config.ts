@@ -77,7 +77,32 @@ const bool = (v: string | undefined, dflt: boolean) => {
   const t = v?.trim();
   return t === undefined || t === '' ? dflt : !['0', 'false', 'off', 'no'].includes(t.toLowerCase());
 };
-const int = (v: string | undefined, dflt: number) => (v === undefined || v === '' ? dflt : Number.parseInt(v, 10));
+/** A number as typed: without surrounding spaces or a trailing ` # comment` (systemd and Docker env files keep both). */
+const bare = (v: string | undefined) => v?.replace(/\s#.*$/, '').trim();
+const UNITS = { days: /^(d|days?)$/i, seconds: /^(s|secs?|seconds?)$/i };
+/**
+ * A whole number; anything else stops the start with the name of the variable, instead of a NaN or
+ * a number that was never meant (`1e3` = 1, `1d` = 1 second). The setting's own unit may follow.
+ * Values below `min` are refused, or raised to it with `raise`; values above `max` are lowered to it.
+ */
+const int = (name: string, raw: string | undefined, dflt: number, o: { unit?: keyof typeof UNITS; min?: number; raise?: boolean; max?: number } = {}) => {
+  const v = bare(raw);
+  if (v === undefined || v === '') return dflt;
+  const m = /^([+-]?\d+)(?:\.0*)?\s*([a-z]*)$/i.exec(v);
+  const n = m && (m[2] === '' || (o.unit && UNITS[o.unit].test(m[2]))) ? Number(m[1]) : NaN;
+  const min = o.min ?? 0;
+  if (Number.isNaN(n) || (n < min && !o.raise)) throw new Error(`${name} must be a whole number${o.unit ? ` of ${o.unit}` : ''} (digits only, e.g. ${dflt}), got "${raw}"`);
+  return Math.min(Math.max(n, min), o.max ?? Number.MAX_SAFE_INTEGER);
+};
+const port = (name: string, raw: string | undefined, dflt: number) => {
+  const n = int(name, raw, dflt);
+  if (n > 65535) throw new Error(`${name} must be a whole number from 0 to 65535, got "${raw}"`);
+  return n;
+};
+/** Longest delay of a Node timer (a longer one fires at once). */
+const MAX_TIMER_SEC = Math.floor((2 ** 31 - 1) / 1000);
+/** "For ever": far enough, and still a valid date before and after today. */
+const MAX_DAYS = 365_000;
 /**
  * A plain byte count (digits only). Suffixes such as `50G` are refused instead of being read as
  * 50 bytes; the bundled Caddy, which uses SYNCLET_MAX_UPLOAD_BYTES in its config, cannot parse
@@ -117,9 +142,6 @@ const officeUrl = (raw: string | undefined, secret: string | undefined): string 
   return `${u.origin}${u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '')}`;
 };
 
-/** At least 1 s (0 and negative values mean 1 s); unparsable values fall back to 25 s. */
-const pingSeconds = (v: number) => (Number.isFinite(v) ? Math.max(1, v) : 25);
-
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const publicUrl = env.SYNCLET_PUBLIC_URL || null;
   return {
@@ -127,25 +149,25 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     metaRoot: env.SYNCLET_META_ROOT ?? '/meta',
     teamsRoot: env.SYNCLET_TEAMS_ROOT || '/teams',
     storageRoot: env.SYNCLET_STORAGE_ROOT || '/storage',
-    port: int(env.PORT, 3000),
+    port: port('PORT', env.PORT, 3000),
     background: bool(env.SYNCLET_BACKGROUND, true),
     watch: bool(env.SYNCLET_WATCH, true),
-    scanIntervalSec: int(env.SYNCLET_SCAN_INTERVAL, bool(env.SYNCLET_WATCH, true) ? 900 : 120),
-    tombstoneWindowSec: int(env.SYNCLET_TOMBSTONE_WINDOW, 3600),
-    journalRetentionDays: int(env.SYNCLET_JOURNAL_RETENTION_DAYS, 30),
-    massDeleteThreshold: int(env.SYNCLET_MASS_DELETE_THRESHOLD, 25),
+    scanIntervalSec: int('SYNCLET_SCAN_INTERVAL', env.SYNCLET_SCAN_INTERVAL, bool(env.SYNCLET_WATCH, true) ? 900 : 120, { unit: 'seconds', max: MAX_TIMER_SEC }),
+    tombstoneWindowSec: int('SYNCLET_TOMBSTONE_WINDOW', env.SYNCLET_TOMBSTONE_WINDOW, 3600, { unit: 'seconds', raise: true, max: MAX_DAYS * 24 * 3600 }),
+    journalRetentionDays: int('SYNCLET_JOURNAL_RETENTION_DAYS', env.SYNCLET_JOURNAL_RETENTION_DAYS, 30, { unit: 'days', max: MAX_DAYS }),
+    massDeleteThreshold: int('SYNCLET_MASS_DELETE_THRESHOLD', env.SYNCLET_MASS_DELETE_THRESHOLD, 25, { raise: true }),
     maxUploadBytes: byteCount('SYNCLET_MAX_UPLOAD_BYTES', env.SYNCLET_MAX_UPLOAD_BYTES, 50 * 1024 ** 3),
     publicUrl,
     secretKey: longSecret('SYNCLET_SECRET_KEY', env.SYNCLET_SECRET_KEY),
     setupToken: env.SYNCLET_SETUP_TOKEN?.trim() || null,
     secureCookies: env.SYNCLET_SECURE_COOKIES ? bool(env.SYNCLET_SECURE_COOKIES, false) : publicUrl?.startsWith('https://') ? true : null,
     trustProxy: bool(env.SYNCLET_TRUST_PROXY, false),
-    trashRetentionDays: int(env.SYNCLET_TRASH_RETENTION_DAYS, 30),
+    trashRetentionDays: int('SYNCLET_TRASH_RETENTION_DAYS', env.SYNCLET_TRASH_RETENTION_DAYS, 30, { unit: 'days', raise: true, max: MAX_DAYS }),
     searchLanguage: env.SYNCLET_SEARCH_LANGUAGE || 'simple',
-    workerConcurrency: int(env.SYNCLET_WORKER_CONCURRENCY, 2),
-    previewMaxBytes: byteCount('SYNCLET_PREVIEW_MAX_BYTES', env.SYNCLET_PREVIEW_MAX_BYTES, 2 * 1024 ** 3),
+    workerConcurrency: int('SYNCLET_WORKER_CONCURRENCY', env.SYNCLET_WORKER_CONCURRENCY, 2, { min: 1, raise: true }),
+    previewMaxBytes: byteCount('SYNCLET_PREVIEW_MAX_BYTES', bare(env.SYNCLET_PREVIEW_MAX_BYTES), 2 * 1024 ** 3),
     versions: bool(env.SYNCLET_VERSIONS, false),
-    versionsMaxBytes: byteCount('SYNCLET_VERSIONS_MAX_BYTES', env.SYNCLET_VERSIONS_MAX_BYTES, 0),
+    versionsMaxBytes: byteCount('SYNCLET_VERSIONS_MAX_BYTES', bare(env.SYNCLET_VERSIONS_MAX_BYTES), 0),
     officeUrl: officeUrl(env.OFFICE_URL, env.OFFICE_JWT_SECRET),
     officeJwtSecret: longSecret('OFFICE_JWT_SECRET', env.OFFICE_JWT_SECRET),
     officeApiUrl: env.OFFICE_API_URL || 'http://server:3000/api',
@@ -153,7 +175,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ssoEmergency: bool(env.SYNCLET_SSO_EMERGENCY, false),
     ssoAllowHttpIssuer: env.SYNCLET_SSO_ALLOW_HTTP_ISSUER === '1',
     forwardAuthCustomHeadersStripped: bool(env.SYNCLET_FORWARD_AUTH_CUSTOM_HEADERS_STRIPPED, false),
-    eventsPingSeconds: pingSeconds(int(env.SYNCLET_EVENTS_PING_SECONDS, 25)),
+    eventsPingSeconds: int('SYNCLET_EVENTS_PING_SECONDS', env.SYNCLET_EVENTS_PING_SECONDS, 25, { unit: 'seconds', min: 1, raise: true, max: MAX_TIMER_SEC }),
     buildVersion: env.SYNCLET_BUILD_VERSION?.trim() || 'dev',
     buildRevision: env.SYNCLET_BUILD_REVISION?.trim() || null,
     updateCheck: bool(env.SYNCLET_UPDATE_CHECK, true),

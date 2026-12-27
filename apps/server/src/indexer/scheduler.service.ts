@@ -229,25 +229,36 @@ export class SchedulerService implements OnApplicationBootstrap, OnModuleDestroy
     if (stats && (stats.created || stats.updated || stats.moved || stats.deleted)) this.log.log(`scan ${u.username}: ${JSON.stringify(stats)}`);
   }
 
+  /** Every step runs on its own: one that fails is logged and does not keep the others from running. */
   async maintenance(): Promise<void> {
+    const step = async <T>(what: string, run: () => Promise<T>): Promise<T | null> => {
+      try {
+        return await run();
+      } catch (e) {
+        this.log.error(`maintenance: ${what} failed: ${(e as Error).message}`);
+        return null;
+      }
+    };
     const before = new Date(Date.now() - this.config.journalRetentionDays * DAY);
-    for (const { id } of await this.prisma.space.findMany({ select: { id: true } })) await this.journal.trim(id, before);
-    await this.store.purgeTombstones(new Date(Date.now() - Math.max(this.config.tombstoneWindowSec * 1000, DAY)));
+    const spaces = await step('listing the spaces', () => this.prisma.space.findMany({ select: { id: true } }));
+    for (const { id } of spaces ?? []) await step(`journal cleanup of space ${id}`, () => this.journal.trim(id, before));
+    await step('tombstone cleanup', () => this.store.purgeTombstones(new Date(Date.now() - Math.max(this.config.tombstoneWindowSec * 1000, DAY))));
     // Expired or revoked web sessions are kept for a while (refresh-token reuse detection), then dropped.
     const sessionCutoff = new Date(Date.now() - SESSION_RETENTION_DAYS * DAY);
-    await this.prisma.session.deleteMany({ where: { OR: [{ expiresAt: { lt: sessionCutoff } }, { revokedAt: { lt: sessionCutoff } }] } });
+    await step('session cleanup', () => this.prisma.session.deleteMany({ where: { OR: [{ expiresAt: { lt: sessionCutoff } }, { revokedAt: { lt: sessionCutoff } }] } }));
     // Finished bulk operations (web multi-select) are kept for a week.
-    await this.prisma.operation.deleteMany({ where: { finishedAt: { lt: new Date(Date.now() - OPERATION_RETENTION_DAYS * DAY) } } });
+    await step('operation cleanup', () => this.prisma.operation.deleteMany({ where: { finishedAt: { lt: new Date(Date.now() - OPERATION_RETENTION_DAYS * DAY) } } }));
     // Trash entries past their retention (files in /meta/trash + rows).
-    await this.trash.expire();
+    await step('trash expiry', () => this.trash.expire());
     // File versions: retention buckets, SYNCLET_VERSIONS_MAX_BYTES, versions of items gone for good.
-    const pruned = await this.versions.prune().catch((e) => { this.log.warn(`version prune failed: ${(e as Error).message}`); return null; });
+    const pruned = await step('version cleanup', () => this.versions.prune());
     if (pruned && (pruned.orphaned || pruned.expired || pruned.evicted)) this.log.log(`versions pruned: ${JSON.stringify(pruned)}`);
     // Abandoned resumable uploads (tus parts in /meta/uploads older than 24 h).
-    const expired = await this.uploads.expire().catch((e) => { this.log.warn(`upload expiry failed: ${(e as Error).message}`); return 0; });
+    const expired = await step('upload expiry', () => this.uploads.expire());
     if (expired) this.log.log(`removed ${expired} abandoned upload(s)`);
     // Last: tombstones purged above no longer keep their derivatives alive.
-    const gc = await this.derivativesGc.run();
+    const gc = await step('derivatives cleanup', () => this.derivativesGc.run());
+    if (!gc) return;
     if (gc.dirs || gc.jobs || gc.texts || gc.folders) this.log.log(`derivatives gc: ${gc.dirs} dirs, ${gc.jobs} job rows, ${gc.texts} extracted texts, ${gc.folders} folder thumbnails removed`);
     if (gc.requeued) this.log.log(`derivatives gc: ${gc.requeued} thumbnail job(s) with missing files requeued`);
   }
