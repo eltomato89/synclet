@@ -13,6 +13,8 @@ using Synclet.Sync.Core.Hosting;
 namespace Synclet.Desktop.UI.Tests;
 
 /// <summary>The views load and lay out (headless platform, no rendering backend).</summary>
+// One collection for all classes: Strings.Culture is process-wide, and starting the headless app sets it.
+[Collection("Strings")]
 public class HeadlessTests
 {
     public static AppBuilder BuildAvaloniaApp() => AppBuilder.Configure<App>()
