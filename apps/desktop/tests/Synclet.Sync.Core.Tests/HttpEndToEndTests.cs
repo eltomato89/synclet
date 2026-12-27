@@ -163,6 +163,82 @@ public sealed class HttpEndToEndTests : IAsyncLifetime
         Assert.True(content.AsSpan().SequenceEqual(_server.Content(created.Id)));
     }
 
+    private SyncApiClient Client() => SyncApiClient.Create(_client, new Uri("https://sync.example"), FakeServerHttp.Token, _db);
+
+    private static byte[] LargeContent() => RandomNumberGenerator.GetBytes((int)SyncApiClient.DirectUploadLimit + 5);
+
+    [Fact]
+    public async Task Large_file_above_the_upload_limit_is_reported_and_not_retried()
+    {
+        await StartAsync();
+        _server.MaxUploadBytes = SyncApiClient.DirectUploadLimit;
+        var failed = new TaskCompletionSource<SyncApiException>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runtime.UploadFailed += (_, e) => failed.TrySetResult(e);
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "gross.bin", LocalFile("gross", LargeContent()), null));
+
+        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, (await failed.Task.WaitAsync(Wait, Ct)).Status);
+        await Eventually(() => _runtime.Status.PendingUploads == 0);
+    }
+
+    [Fact]
+    public async Task Large_upload_that_found_the_storage_full_at_the_end_is_not_sent_again()
+    {
+        var content = LargeContent();
+        using var file = new MemoryStream(content);
+        var patches = 0;
+        _http.Intercept = request =>
+        {
+            if (request.StartsWith("PATCH uploads/", StringComparison.Ordinal) && ++patches == 1) _server.FreeBytes = 10; // full meanwhile
+            return null;
+        };
+
+        var full = await Assert.ThrowsAsync<SyncApiException>(() => Client().UploadNewAsync("root", "gross.bin", file, content.Length, null, OnConflict.Fail, null, Ct));
+        Assert.Equal((HttpStatusCode.InsufficientStorage, SyncErrorCodes.InsufficientStorage), (full.Status, full.Code));
+        var sent = patches;
+        _server.FreeBytes = content.Length;
+        file.Position = 0;
+        var item = await Client().UploadNewAsync("root", "gross.bin", file, content.Length, null, OnConflict.Fail, null, Ct);
+
+        Assert.True(content.AsSpan().SequenceEqual(_server.Content(item.Id)));
+        Assert.Equal(sent + 1, patches); // only the empty request that publishes it
+    }
+
+    [Fact]
+    public async Task Upload_resumed_while_the_server_publishes_it_waits_and_finds_the_result()
+    {
+        var content = LargeContent();
+        var publishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var publish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server.BeforeCallAsync = async call =>
+        {
+            if (!call.StartsWith("upload", StringComparison.Ordinal)) return;
+            publishing.TrySetResult();
+            await publish.Task;
+        };
+        using var first = new MemoryStream(content);
+        using var second = new MemoryStream(content);
+        var running = Client().UploadNewAsync("root", "gross.bin", first, content.Length, null, OnConflict.Fail, null, Ct);
+        await publishing.Task.WaitAsync(Wait, Ct);
+        var locked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _http.Intercept = request =>
+        {
+            if (request.StartsWith("PATCH uploads/", StringComparison.Ordinal)) locked.TrySetResult();
+            return null;
+        };
+
+        // The client lost the connection and resumes: 423 until the item is there.
+        var resumed = Client().UploadNewAsync("root", "gross.bin", second, content.Length, null, OnConflict.Fail, null, Ct);
+        await locked.Task.WaitAsync(Wait, Ct);
+        Assert.False(resumed.IsCompleted);
+        publish.SetResult();
+
+        var item = await running;
+        var clash = await Assert.ThrowsAsync<SyncApiException>(() => resumed);
+        Assert.Equal((SyncErrorCodes.NameConflict, item.Id), (clash.Code, clash.Item?.Id)); // the upload queue takes this as its result
+        Assert.Equal(item.Sha256, clash.Item!.Sha256);
+    }
+
     [Fact]
     public async Task Refused_name_is_reported_and_not_retried()
     {

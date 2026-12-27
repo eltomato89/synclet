@@ -151,6 +151,28 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Interrupted_download_fails_the_read_and_the_next_one_gets_the_whole_file()
+    {
+        RequireWindows();
+        var content = RandomNumberGenerator.GetBytes(2 * CloudFilesProvider.TransferChunkSize + 300_000);
+        var file = _server.AddFile(SyncIds.PersonalRoot, "photo.jpg", content);
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "photo.jpg");
+        _server.BreakDownloadsAfter = CloudFilesProvider.TransferChunkSize + 100_000; // one block is on the disk by then
+
+        Assert.NotEqual(0, Reader.TryRun($"[IO.File]::ReadAllBytes('{path}') | Out-Null").Exit);
+        Assert.True(_api.Count($"download {file.Id}") > 0);
+
+        _server.BreakDownloadsAfter = null;
+        Assert.Equal(Sha256(content), Reader.Hash(path));
+        await _host!.Processor.ScanAsync();
+        Assert.True(_host.FileSystem.IsInSync($"{Personal}/photo.jpg"));
+        Assert.Equal(0, _api.Count("put"));
+        Assert.Equal(0, _api.Count("upload"));
+    }
+
+    [Fact]
     public async Task Local_create_appears_on_server()
     {
         RequireWindows();
