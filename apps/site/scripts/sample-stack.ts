@@ -12,7 +12,7 @@ import sharp from 'sharp';
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const SITE = path.resolve(here, '..');
 export const ROOT = path.resolve(SITE, '../..');
-export const ADMIN = { username: 'alex', displayName: 'Alex Morgan', password: 'sample password 2026' };
+export const ADMIN = { setupToken: 'sample', username: 'alex', displayName: 'Alex Morgan', password: 'sample password 2026' };
 const PEOPLE = [
   { username: 'sam', displayName: 'Sam Morgan' },
   { username: 'robin', displayName: 'Robin Morgan' },
@@ -44,6 +44,7 @@ export async function startSampleStack(name: string, port: number): Promise<stri
     `PUID=${process.getuid?.() ?? 1000}`,
     `PGID=${process.getgid?.() ?? 1000}`,
     'POSTGRES_PASSWORD=sampleonly',
+    `SYNCLET_SETUP_TOKEN=${ADMIN.setupToken}`,
     `SYNCLET_PORT=${port}`,
     `SYNCLET_TLS_PORT=${port + 1}`,
     'SYNCLET_SITE_ADDRESS=:80',

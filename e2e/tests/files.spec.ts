@@ -10,6 +10,7 @@ test('setup, upload, rename, move, delete, download', async ({ page }) => {
 
   await page.goto('/');
   await expect(page).toHaveURL(/\/setup/);
+  await page.getByLabel('Einrichtungscode').fill(process.env.SYNCLET_SETUP_TOKEN ?? 'e2e-setup-token');
   await page.getByLabel('Benutzername').fill('e2e');
   await page.getByLabel('Anzeigename').fill('E2E');
   await page.getByLabel('Passwort', { exact: true }).fill('correct horse battery');

@@ -23,16 +23,22 @@ export async function resetDb(prisma: PrismaService) {
   );
 }
 
+export const TEST_SETUP_TOKEN = 'test-setup-token';
+
 export async function createTestApp(overrides: Partial<AppConfig> = {}): Promise<TestContext> {
   const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-data-'));
   const metaRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-meta-'));
   // Never the real /teams and /storage of the test host.
   const teamsRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-teams-'));
   const storageRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-storage-'));
-  const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, background: false, updateCheck: false, ...overrides };
+  const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, setupToken: TEST_SETUP_TOKEN, background: false, updateCheck: false, ...overrides };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();
   const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter({ trustProxy: config.trustProxy }));
   await configureApp(app);
+  // Specs that are not about the setup token leave it out of their POST /api/setup.
+  app.getHttpAdapter().getInstance().addHook('preHandler', async (req) => {
+    if (req.url === '/api/setup' && req.body && typeof req.body === 'object') req.body = { setupToken: TEST_SETUP_TOKEN, ...req.body };
+  });
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
   const prisma = app.get(PrismaService);

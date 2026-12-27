@@ -32,7 +32,7 @@ pnpm --filter @synclet/sync-contract typecheck
 | `SYNCLET_URL` | Server origin, without `/api` (required) |
 | `SYNCLET_TOKEN` | A web access token (JWT, valid 15 min) or a device token (`syd_…`, used as it is; the registration tests are skipped) |
 | `SYNCLET_USER`, `SYNCLET_PASSWORD` | Password login (also enables the password-based app login test) |
-| `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
+| `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_SETUP_TOKEN`: the server's setup token; `SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
 | `SYNCLET_CONTRACT_LENIENT=1` | Allow response properties that `openapi.yaml` does not document (default: strict, they fail) |
 | `SYNCLET_SKIP_THUMBNAILS=1` | Skip the thumbnail test (no derivatives worker running) |
 | `SYNCLET_THUMBNAIL_TIMEOUT_MS` | How long to poll for a thumbnail (default 60000) |
@@ -92,5 +92,5 @@ export DATABASE_URL=postgresql://synclet:synclet@localhost:5434/synclet_contract
 export SYNCLET_DATA_ROOT=$(mktemp -d) SYNCLET_META_ROOT=$(mktemp -d) PORT=3190
 pnpm prisma migrate deploy
 node dist/main.js &  node dist/main.worker.js &
-cd ../.. && SYNCLET_URL=http://localhost:3190 SYNCLET_SETUP=1 SYNCLET_USER=contract SYNCLET_PASSWORD=contract-password pnpm test:contract
+cd ../.. && SYNCLET_URL=http://localhost:3190 SYNCLET_SETUP=1 SYNCLET_SETUP_TOKEN=contract SYNCLET_USER=contract SYNCLET_PASSWORD=contract-password pnpm test:contract
 ```

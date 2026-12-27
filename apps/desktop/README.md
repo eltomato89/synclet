@@ -142,6 +142,7 @@ PUID=$(id -u)
 PGID=$(id -g)
 POSTGRES_PASSWORD=live
 SYNCLET_PORT=18193
+SYNCLET_SETUP_TOKEN=live
 SYNCLET_TLS_PORT=18194
 EOF
 docker compose -p synclet-live -f deploy/compose.yml -f deploy/compose.build.yml \
@@ -150,7 +151,7 @@ docker compose -p synclet-live -f deploy/compose.yml -f deploy/compose.build.yml
 # first administrator and a device token (or: web app -> Settings -> Devices)
 B=http://localhost:18193/api
 AT=$(curl -s -X POST $B/setup -H 'content-type: application/json' \
-  -d '{"username":"live","displayName":"Live","password":"a-long-password"}' | jq -r .accessToken)
+  -d '{"setupToken":"live","username":"live","displayName":"Live","password":"a-long-password"}' | jq -r .accessToken)
 export SYNCLET_LIVE_TOKEN=$(curl -s -X POST $B/sync/v1/devices -H "authorization: Bearer $AT" \
   -H 'content-type: application/json' \
   -d '{"name":"core-live","platform":"linux","appVersion":"0.0.0","installationId":"live-0001"}' | jq -r .token)

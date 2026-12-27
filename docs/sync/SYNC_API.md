@@ -175,8 +175,8 @@ removes its sync root / domain and asks the user to sign in again.
 ### 2.3 First-run setup
 
 `GET /api/setup/status` → `{ needsSetup: boolean }`. On a fresh instance the web wizard calls
-`POST /api/setup` `{ username, displayName, email?, password (10–200) }` → `201 { accessToken, user }`
-(first administrator). Clients do not use these; the conformance suite can (`SYNCLET_SETUP=1`).
+`POST /api/setup` `{ setupToken, username, displayName, email?, password (10–200) }` → `201 { accessToken, user }`
+(first administrator). `setupToken` is `SYNCLET_SETUP_TOKEN` or the code in the server log; a wrong one → `403 forbidden`. Clients do not use these; the conformance suite can (`SYNCLET_SETUP=1` with `SYNCLET_SETUP_TOKEN`).
 
 ---
 
@@ -936,7 +936,7 @@ SYNCLET_URL=http://localhost:8080 SYNCLET_USER=admin SYNCLET_PASSWORD=… pnpm t
 # or with a token (device token or web access token)
 SYNCLET_URL=… SYNCLET_TOKEN=syd_… pnpm test:contract
 # against a fresh instance: creates the first administrator
-SYNCLET_URL=… SYNCLET_SETUP=1 [SYNCLET_USER=… SYNCLET_PASSWORD=…] pnpm test:contract
+SYNCLET_URL=… SYNCLET_SETUP=1 SYNCLET_SETUP_TOKEN=… [SYNCLET_USER=… SYNCLET_PASSWORD=…] pnpm test:contract
 # against a newer server that adds response fields: allow undocumented fields
 SYNCLET_CONTRACT_LENIENT=1 SYNCLET_URL=… SYNCLET_TOKEN=… pnpm test:contract
 # lint the OpenAPI description

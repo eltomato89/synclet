@@ -37,6 +37,9 @@
     "passwordHint": "Mindestens 10 Zeichen.",
     "passwordTooShort": "Das Passwort braucht mindestens 10 Zeichen.",
     "setupDone": "Synclet ist bereits eingerichtet. Melde dich mit deinem Konto an.",
+    "setupToken": "Einrichtungscode",
+    "setupTokenHint": "Steht im Protokoll des Servers: docker compose logs server",
+    "setupTokenInvalid": "Dieser Einrichtungscode ist nicht richtig. Er steht im Protokoll des Servers (docker compose logs server) und ändert sich bei jedem Start.",
     "selfHosted": "Selbst gehostet. Deine Dateien bleiben auf deinem Server."
   },
   "shell": {
