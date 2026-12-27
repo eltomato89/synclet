@@ -804,7 +804,7 @@ a folder id is `400 invalid_request` whether versions are on or off.
 
 - A version is created when the server replaces content: `PUT /content`, Office saves and version
   restores. Edits made directly on the server's disk create no versions. The server thins out old
-  versions (newest kept densely, older ones per hour/day/week) and may cap the bytes per user.
+  versions (newest kept densely, older ones per hour/day/week) and may cap the bytes per space.
 - `GET /sync/v1/items/:id/versions` → `Version[]`, newest first:
   ```ts
   Version = { id: string /* uuid */, version: number /* item version while it was current */,
