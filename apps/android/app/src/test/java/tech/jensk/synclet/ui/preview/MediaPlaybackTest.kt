@@ -33,6 +33,7 @@ import tech.jensk.synclet.core.tls.ServerClients
 import tech.jensk.synclet.core.tls.refusedCertificate
 import tech.jensk.synclet.testing.F1
 import tech.jensk.synclet.testing.MainDispatcherRule
+import tech.jensk.synclet.testing.fileItem
 
 /** What the player loads with: the account's own client, as the player uses it. */
 @RunWith(RobolectricTestRunner::class)
@@ -56,7 +57,9 @@ class MediaPlaybackTest {
     private fun source(): OkHttpDataSource {
         val tokens = AccountTokens("k", "syd_test") { _, _ -> }
         val session = AccountSession("k", SyncApi(url().resolve("/")!!, tokens) { client }, tokens) { null }
-        val vm = PreviewViewModel(session, "k", null, F1, ListingCache(), FileCache(File(tmp.root, "files")))
+        // Known already, so the view model does not ask the server and take the answer meant for the player.
+        val listing = ListingCache().apply { putItem("k", fileItem(F1, "a.mp4")) }
+        val vm = PreviewViewModel(session, "k", null, F1, listing, FileCache(File(tmp.root, "files")))
         return OkHttpDataSource.Factory(vm.mediaCalls).createDataSource()
     }
 
@@ -86,6 +89,7 @@ class MediaPlaybackTest {
             val e = assertThrows(HttpDataSource.InvalidResponseCodeException::class.java) { read(source()) }
             assertEquals(302, e.responseCode)
             assertEquals(0, other.requestCount)
+            assertEquals(1, server.requestCount)
         } finally {
             other.shutdown()
         }
