@@ -372,7 +372,7 @@ final class ServerTrustTests: XCTestCase {
                                      deviceName: "Mac", installationID: { nil })
         try await manager.add(server: server.url(), tokens: AppTokens(
             accessToken: "access", refreshToken: "refresh", user: PublicUser(id: "u1", username: "jens", displayName: "Jens")),
-                              pin: PinnedCertificate(server: server.url(), fingerprint: Self.hex(new)))
+                              pin: PinnedCertificate(server: server.url(), fingerprint: Self.hex(new)), signInAgainKey: key)
         XCTAssertEqual(accounts.account(key: key)?.serverURL, server.url())
         XCTAssertEqual(accounts.account(key: key)?.pinnedCertificate, Self.hex(new))
         XCTAssertEqual(previous.requests.map(\.authorization), ["Bearer syd_previous"])

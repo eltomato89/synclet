@@ -64,11 +64,9 @@ final class ShareModel {
 
     /// API client of an account; the token is read from the shared keychain per request.
     func client(for account: StoredAccount) -> SyncAPIClient {
-        let credentials = credentials
-        let key = account.key
-        return SyncAPIClient(baseURL: account.serverURL, token: {
-            guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
-            return token
+        let (credentials, accounts, key, server) = (credentials, accountStore, account.key, account.serverURL)
+        return SyncAPIClient(baseURL: server, token: {
+            try credentials.requestToken(for: key, origin: server, in: accounts)
         }, session: AccountSessions.session(for: key, in: accountStore))
     }
 
