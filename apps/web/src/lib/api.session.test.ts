@@ -51,16 +51,29 @@ describe('refresh failures', () => {
     expect(listener).not.toHaveBeenCalled();
   });
 
-  it('ends the session only on 401/403 from /auth/refresh', async () => {
+  it.each([401, 403])('ends the session on %i from /auth/refresh', async (status) => {
     mod.setAccessToken('old');
     const listener = vi.fn();
     mod.onAuthChange(listener);
     vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(json(401, { statusCode: 401, code: 'unauthorized', message: 'x' }))
-      .mockResolvedValueOnce(json(401, { statusCode: 401, code: 'unauthorized', message: 'revoked' }));
+      .mockResolvedValueOnce(json(status, { statusCode: status, code: status === 401 ? 'unauthorized' : 'forbidden', message: 'revoked' }));
     await expect(mod.api('/thing')).rejects.toMatchObject({ status: 401, code: 'unauthorized' });
     expect(mod.getAccessToken()).toBeNull();
     expect(listener).toHaveBeenCalledWith(null);
+  });
+
+  it.each([429, 500, 503])('keeps the session on %i from /auth/refresh', async (status) => {
+    mod.setAccessToken('old');
+    const listener = vi.fn();
+    mod.onAuthChange(listener);
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(json(401, { statusCode: 401, code: 'unauthorized', message: 'x' }))
+      .mockResolvedValueOnce(json(status, { statusCode: status, message: 'later' }));
+    const err = await mod.api('/thing').catch((e: unknown) => e);
+    expect(mod.isTransientError(err)).toBe(true);
+    expect(mod.getAccessToken()).toBe('old');
+    expect(listener).not.toHaveBeenCalled();
   });
 
   it('wraps network errors of normal requests in ApiError', async () => {

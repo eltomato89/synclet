@@ -92,6 +92,19 @@ describe('FilesService.copy', () => {
     }
   });
 
+  it('refuses a target folder that was swapped for a symlink, and writes nothing there', async () => {
+    const { a } = await tree();
+    const target = await files.createFolder(team, null, 'Target');
+    await rename(path.join(team.rootPath, 'Target'), path.join(team.rootPath, '.synclet-tmp-aside'));
+    const outside = path.join(ctx.config.dataRoot, 'bob');
+    await mkdir(outside);
+    await symlink(outside, path.join(team.rootPath, 'Target'));
+    await expect(files.copy(home, team, a.id, target.id, { onConflict: 'fail' })).rejects.toMatchObject({ code: 'not_found' });
+    expect(await readdir(outside)).toEqual([]);
+    expect((await readdir(team.rootPath)).sort()).toEqual(['.synclet-tmp-aside', 'Target']); // no temp copy left
+    expect((await live(team.id)).map((r) => r.path)).toEqual(['Target']);
+  });
+
   it('copies into another space (rows in the target space, stats refreshed)', async () => {
     const { docs } = await tree();
     const copy = await files.copy(home, team, docs.id, null, { onConflict: 'fail' });

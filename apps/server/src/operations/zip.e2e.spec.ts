@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir as mkdirFs, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as yauzl from 'yauzl';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
@@ -103,6 +103,24 @@ describe('multi-item ZIP download', () => {
     const other = slots.acquireZip('someone else', reply);
     expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(503);
     other();
+  });
+
+  it('leaves out files behind a folder or file swapped for a symlink to outside the space', async () => {
+    const docs = await mkdir('root', 'Docs');
+    await upload(docs.id, 'a.txt', 'mine');
+    const b = await upload('root', 'b.txt', 'mine too');
+    const ok = await upload('root', 'ok.txt', 'ok');
+    const root = path.join(ctx.config.dataRoot, 'alice');
+    const outside = path.join(ctx.config.dataRoot, 'bob');
+    await mkdirFs(outside);
+    for (const n of ['a.txt', 'b.txt']) await writeFile(path.join(outside, n), 'secret');
+    await rename(path.join(root, 'Docs'), path.join(root, '.synclet-tmp-aside'));
+    await symlink('../bob', path.join(root, 'Docs'));
+    await rename(path.join(root, 'b.txt'), path.join(root, '.synclet-tmp-aside2'));
+    await symlink('../bob/b.txt', path.join(root, 'b.txt'));
+    const res = await fetchZip((await ticket([docs.id, b.id, ok.id])).json().url);
+    expect(res.statusCode).toBe(200);
+    expect(await unzip(res.rawPayload)).toEqual(new Map([['Docs/', ''], ['ok.txt', 'ok']]));
   });
 
   it('an item inside another selected folder is refused, and left out when it was moved there later', async () => {

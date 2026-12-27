@@ -162,6 +162,8 @@ export class OidcService {
     currentUrl.search = params.toString();
     let claims: Record<string, unknown>;
     try {
+      // The id_token comes straight from the token endpoint: openid-client checks its claims and leaves
+      // the origin to TLS (OIDC Core 3.1.3.7), it does not check the signature.
       const tokens = await client.authorizationCodeGrant(config, currentUrl, {
         pkceCodeVerifier: flow.cv, expectedState: flow.st, expectedNonce: flow.nc, idTokenExpected: true,
       });

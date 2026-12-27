@@ -247,9 +247,15 @@ describe('SchedulerService', () => {
   });
 
   it('maintenance expires old trash entries', async () => {
-    const expire = jest.spyOn(ctx.app.get(TrashService), 'expire').mockResolvedValue(0);
+    const user = await createTestUser(ctx);
+    const files = ctx.app.get(FilesService);
+    for (const name of ['old.txt', 'young.txt']) await files.remove(personalSpace(ctx, user), (await files.upload(personalSpace(ctx, user), null, name, Readable.from([Buffer.from('x')]), {})).id);
+    await files.pendingTrash();
+    const old = await ctx.prisma.trashEntry.findFirstOrThrow({ where: { name: 'old.txt' } });
+    await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
     await ctx.app.get(SchedulerService).maintenance();
-    expect(expire).toHaveBeenCalledTimes(1);
+    expect((await ctx.prisma.trashEntry.findMany()).map((e) => e.name)).toEqual(['young.txt']);
+    expect(existsSync(old.storePath)).toBe(false);
   });
 
   it('maintenance purges sessions expired or revoked more than 30 days ago', async () => {
