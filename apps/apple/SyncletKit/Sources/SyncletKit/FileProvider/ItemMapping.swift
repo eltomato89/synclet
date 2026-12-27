@@ -40,9 +40,11 @@ public enum ItemMapping {
                                   metadataVersion: metadataVersion(for: item))
     }
 
-    /// `contentEtag` from a content version handed in by the system (empty ⇒ `nil`).
+    /// `contentEtag` from a content version handed in by the system (empty, or the system's
+    /// placeholder for an item it never synced ⇒ `nil`).
     public static func contentEtag(from version: NSFileProviderItemVersion?) -> String? {
         guard let data = version?.contentVersion, !data.isEmpty,
+              data != NSFileProviderItemVersion.beforeFirstSyncComponent,
               let text = String(data: data, encoding: .utf8), !text.isEmpty else { return nil }
         return text
     }

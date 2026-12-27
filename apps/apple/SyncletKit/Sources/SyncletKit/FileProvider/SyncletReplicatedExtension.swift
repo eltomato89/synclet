@@ -413,6 +413,9 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     ///   state is returned (`shouldFetchContent`). If the server state already has the local
     ///   content (size + sha256: our own attempt whose response was lost), it is returned
     ///   as is – no copy.
+    ///   The same without a known base version, before anything is written.
+    /// - `412` on PATCH (`If-Match`: the base version): nothing is renamed or moved, the
+    ///   server state is returned.
     /// - `404` on PUT (deleted remotely, changed locally): the local content is uploaded as
     ///   a new file into the parent, then `noSuchItem` lets the system drop the old item.
     /// - Unsupported fields (tags, last used, favorites, extended attributes, dates without
@@ -431,6 +434,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
 
         let id = try serverID(item.itemIdentifier, layout: layout)
+        let baseEtag = ItemMapping.contentEtag(from: baseVersion)
         var current: SyncItem?
 
         // 1. Metadata
@@ -443,7 +447,14 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         let hasNewContent = changedFields.contains(.contents) && newContents != nil
         if newName != nil || newParent != nil {
             do {
-                current = try await client.updateItem(id: id, name: newName, parentID: newParent)
+                // `etag` and `contentEtag` of a file are the same (§4.4); a folder's content version is its etag.
+                current = try await client.updateItem(id: id, name: newName, parentID: newParent, ifMatch: baseEtag)
+            } catch SyncAPIError.conflict(let serverItem) {
+                // Changed on the server since `baseVersion`: nothing was renamed, the server's
+                // state wins (it may be our own earlier attempt whose response was lost). New
+                // local content goes on to step 2, where the same stale base keeps it as a copy.
+                current = serverItem
+                Log.fileProvider.info("rename/move of \(id, privacy: .public) rejected: changed on the server")
             } catch SyncAPIError.notFound {
                 // 404 is ambiguous on PATCH (§8.2): the item or the target folder is gone.
                 // Only a 404 of the probe means "item gone"; any other error (network, 5xx)
@@ -469,61 +480,66 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         let type: UTType = item.contentType ?? .data
         let isFolder = current?.isFolder ?? (type.conforms(to: .folder) || type.conforms(to: .directory))
         if changedFields.contains(.contents), let newContents, !isFolder {
-            var ifMatch = ItemMapping.contentEtag(from: baseVersion)
-            if ifMatch == nil {
-                do {
-                    let server = try await client.item(id: id)
-                    current = server
-                    ifMatch = server.contentEtag ?? server.etag
-                } catch SyncAPIError.notFound {
-                    return try await recreateDeleted(item: item, contents: newContents, parentID: newParent,
-                                                     context: context, progress: progress)
-                }
-            }
-            let modifiedAt = item.contentModificationDate ?? nil
-            let transfers = transfers(context)
             do {
-                current = try await transfers.replace(file: newContents, itemId: id, baseEtag: ifMatch ?? "*",
-                                                      modifiedAt: modifiedAt, progress: progress)
-            } catch SyncAPIError.conflict(let serverItem) {
-                let server: SyncItem
-                if let serverItem {
-                    server = serverItem
-                } else {
-                    server = try await client.item(id: id)
+                var server: SyncItem?
+                if let baseEtag {
+                    do {
+                        let updated = try await transfers(context).replace(file: newContents, itemId: id, baseEtag: baseEtag,
+                                                                           modifiedAt: item.contentModificationDate ?? nil,
+                                                                           progress: progress)
+                        return (FileProviderItem(updated, layout: layout), false)
+                    } catch SyncAPIError.conflict(let current) {
+                        server = current
+                    }
                 }
-                // The server already has exactly our content: our own earlier attempt was
-                // published but its response was lost, and the system retried with the old
-                // base version. That is not a conflict – no copy, no problem.
-                if try await Self.hasSameContent(server, as: newContents) {
-                    Log.fileProvider.info("412 on \(id, privacy: .public) with identical content: lost response, no conflict copy")
-                    return (FileProviderItem(server, layout: layout), false)
-                }
-                let copyName = ConflictNaming.name(original: server.name, device: context.deviceName, date: now())
-                let parentID = server.parentId ?? newParent ?? (try? layout.serverParentId(for: item.parentItemIdentifier))
-                    ?? SyncItem.rootID
-                // Keyed by the item, not the name, and `nameMayChange`: the copy's name contains
-                // the minute, so a retry after the minute boundary resumes the same upload and
-                // keeps the name of its first attempt (also when the original was renamed on the
-                // server meanwhile – the copy then keeps the old base name).
-                let copy = try await transfers.upload(file: newContents, newIn: parentID, name: copyName,
-                                               modifiedAt: modifiedAt, progress: nil,
-                                               resumeKey: Self.resumeKey(NSFileProviderItemIdentifier("conflict:" + item.itemIdentifier.rawValue),
-                                                                         contentVersion: baseVersion.contentVersion),
-                                               reuseIdentical: false, nameMayChange: true)
-                Log.fileProvider.info("conflict on \(id, privacy: .public): uploaded copy \(copy.name, privacy: .private)")
-                report(SyncProblem(code: .conflictCopy, fileName: server.name,
-                                   itemIdentifier: layout.providerIdentifier(forServerID: copy.id).rawValue, detail: copy.name))
-                signalWorkingSet()
-                return (FileProviderItem(server, layout: layout), true)
+                // Without a base version nothing shows what the change is based on: never
+                // overwrite, compare with the server's content like after a 412.
+                if server == nil { server = try await client.item(id: id) }
+                return try await resolveConflict(with: server!, item: item, contents: newContents, baseVersion: baseVersion,
+                                                 parentID: newParent, context: context)
             } catch SyncAPIError.notFound {
                 return try await recreateDeleted(item: item, contents: newContents, parentID: newParent,
                                                  context: context, progress: progress)
             }
         }
 
-        if let current { return (FileProviderItem(current, layout: layout), false) }
-        return (FileProviderItem(try await client.item(id: id), layout: layout), false)
+        let server: SyncItem
+        if let current { server = current } else { server = try await client.item(id: id) }
+        // Newer content than the system has (a rejected rename): it must not take its own for this version.
+        let isNewer = !server.isFolder && baseEtag != nil && server.contentEtag != baseEtag
+        return (FileProviderItem(server, layout: layout), isNewer)
+    }
+
+    /// The server has other content than the one a local change is based on: the local content
+    /// becomes a conflict copy next to `server`, unless both are the same.
+    private func resolveConflict(with server: SyncItem, item: NSFileProviderItem, contents: URL,
+                                 baseVersion: NSFileProviderItemVersion, parentID newParent: String?,
+                                 context: Context) async throws -> (item: FileProviderItem, shouldFetchContent: Bool) {
+        let layout = context.layout
+        // The server already has exactly our content: our own earlier attempt was
+        // published but its response was lost, and the system retried with the old
+        // base version. That is not a conflict – no copy, no problem.
+        if try await Self.hasSameContent(server, as: contents) {
+            Log.fileProvider.info("conflict on \(server.id, privacy: .public) with identical content: no conflict copy")
+            return (FileProviderItem(server, layout: layout), false)
+        }
+        let copyName = ConflictNaming.name(original: server.name, device: context.deviceName, date: now())
+        let parentID = server.parentId ?? newParent ?? (try? layout.serverParentId(for: item.parentItemIdentifier))
+            ?? SyncItem.rootID
+        // Keyed by the item, not the name, and `nameMayChange`: the copy's name contains
+        // the minute, so a retry after the minute boundary resumes the same upload and
+        // keeps the name of its first attempt (also when the original was renamed on the
+        // server meanwhile – the copy then keeps the old base name).
+        let copy = try await transfers(context).upload(
+            file: contents, newIn: parentID, name: copyName, modifiedAt: item.contentModificationDate ?? nil, progress: nil,
+            resumeKey: Self.resumeKey(NSFileProviderItemIdentifier("conflict:" + item.itemIdentifier.rawValue),
+                                      contentVersion: baseVersion.contentVersion),
+            reuseIdentical: false, nameMayChange: true)
+        Log.fileProvider.info("conflict on \(server.id, privacy: .public): uploaded copy \(copy.name, privacy: .private)")
+        report(SyncProblem(code: .conflictCopy, fileName: server.name,
+                           itemIdentifier: layout.providerIdentifier(forServerID: copy.id).rawValue, detail: copy.name))
+        signalWorkingSet()
+        return (FileProviderItem(server, layout: layout), true)
     }
 
     /// `server` is a file with the size and sha256 of the local file at `url`.

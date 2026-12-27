@@ -393,6 +393,117 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(request.json?["parentId"] as? String, "d_2")
     }
 
+    // #116: renames and moves are conditional on the version the system knows.
+
+    func testRenameSendsTheBaseVersion() async throws {
+        MockURLProtocol.reset { _ in .json(200, Fixtures.itemJSON(id: "f_1", name: "Neu.pdf")) }
+        let local = TemplateItem(id: "f_1", parent: personal, name: "Neu.pdf", type: .pdf)
+        let result = try await makeExtension().modify(item: local, baseVersion: base("v3"), changedFields: [.filename],
+                                                      contents: nil, context: context, progress: nil)
+        XCTAssertEqual(MockURLProtocol.requests.map { $0.header("If-Match") }, ["\"v3\""])
+        XCTAssertFalse(result.shouldFetchContent)
+    }
+
+    func testRenameAndMoveFromAnOldVersionReturnTheServersState() async throws {
+        for itemInError in [true, false] {
+            let file = Fixtures.itemJSON(id: "f_1", parentId: "d_5", name: "Server.pdf", version: 5, contentEtag: "v5", etag: "v5")
+            let folder = Fixtures.itemJSON(id: "f_1", parentId: "d_5", type: "folder", name: "Server", etag: "tnew")
+            for (current, type) in [(file, UTType.pdf), (folder, .folder)] {
+                MockURLProtocol.reset { request in
+                    if request.method == "GET" { return .json(200, current) }
+                    XCTAssertEqual(request.method, "PATCH")
+                    return request.header("If-Match") == "\"old\"" ? .error(412, "conflict", item: itemInError ? current : nil)
+                        : .json(200, Fixtures.itemJSON(id: "f_1"))
+                }
+                let local = TemplateItem(id: "f_1", parent: NSFileProviderItemIdentifier("d_2"), name: "Neu", type: type)
+                let result = try await makeExtension().modify(item: local, baseVersion: base("old"),
+                                                              changedFields: [.filename, .parentItemIdentifier],
+                                                              contents: nil, context: context, progress: nil)
+                XCTAssertTrue(result.item.filename.hasPrefix("Server"))
+                XCTAssertEqual(result.item.parentItemIdentifier.rawValue, "d_5")
+                XCTAssertEqual(result.shouldFetchContent, type == .pdf, "the local content is not the returned version")
+            }
+        }
+    }
+
+    /// Renamed and edited here, edited elsewhere: the server's file stays, the local content is kept as a copy.
+    func testRejectedRenameWithNewContentKeepsTheContentAsCopy() async throws {
+        for itemInError in [true, false] {
+            let current = Fixtures.itemJSON(id: "f_1", parentId: "d_5", name: "Server.pdf", version: 5, contentEtag: "v5", etag: "v5")
+            MockURLProtocol.reset { request in
+                switch request.method {
+                case "GET": return .json(200, current)
+                case "POST": return .json(201, Fixtures.itemJSON(id: "f_copy", parentId: "d_5", name: request.query["name"] ?? ""))
+                default: return .error(412, "conflict", item: itemInError ? current : nil)
+                }
+            }
+            let local = TemplateItem(id: "f_1", parent: NSFileProviderItemIdentifier("d_5"), name: "Neu.pdf", type: .pdf)
+            let result = try await makeExtension().modify(item: local, baseVersion: base("v3"), changedFields: [.filename, .contents],
+                                                          contents: Fixtures.tempFile("lokal"), context: context, progress: nil)
+            XCTAssertEqual(result.item.filename, "Server.pdf")
+            XCTAssertTrue(result.shouldFetchContent)
+            XCTAssertEqual(MockURLProtocol.requests.filter { $0.method == "POST" }.map(\.bodyString), ["lokal"])
+        }
+    }
+
+    private var unknownBases: [NSFileProviderItemVersion] {
+        [NSFileProviderItemVersion(),
+         NSFileProviderItemVersion(contentVersion: NSFileProviderItemVersion.beforeFirstSyncComponent,
+                                   metadataVersion: NSFileProviderItemVersion.beforeFirstSyncComponent)]
+    }
+
+    /// The base version is unknown: other content on the server is never overwritten.
+    func testNewContentWithoutBaseVersionNeverOverwrites() async throws {
+        for unknown in unknownBases {
+            let ext = ReportRecordingExtension.make(tempDir: tempDir, context: context)
+            MockURLProtocol.reset { request in
+                switch request.method {
+                case "GET": return .json(200, Fixtures.itemJSON(id: "f_1", parentId: "d_5", version: 5, contentEtag: "v5", etag: "v5"))
+                case "POST": return .json(201, Fixtures.itemJSON(id: "f_copy", parentId: "d_5", name: request.query["name"] ?? ""))
+                default:
+                    XCTFail("unexpected: \(request.method) \(request.path)")
+                    return .empty(500)
+                }
+            }
+            let local = TemplateItem(id: "f_1", parent: NSFileProviderItemIdentifier("d_5"), name: "Angebot.pdf", type: .pdf)
+            let result = try await ext.modify(item: local, baseVersion: unknown, changedFields: [.contents],
+                                              contents: Fixtures.tempFile("lokal"), context: context, progress: nil)
+            XCTAssertEqual(result.item.syncItem?.contentEtag, "v5")
+            XCTAssertTrue(result.shouldFetchContent)
+            XCTAssertEqual(MockURLProtocol.requests.last?.body, Data("lokal".utf8))
+            XCTAssertEqual(ext.problems.map(\.code), [.conflictCopy])
+        }
+    }
+
+    func testSameContentWithoutBaseVersionIsAccepted() async throws {
+        let file = Fixtures.tempFile("lokal")
+        let sha = try TransferEngine.sha256(of: file)
+        for unknown in unknownBases {
+            MockURLProtocol.reset { _ in .json(200, Fixtures.itemJSON(id: "f_1", version: 5, contentEtag: "v5", etag: "v5", sha256: sha, size: 5)) }
+            let local = TemplateItem(id: "f_1", parent: personal, name: "Angebot.pdf", type: .pdf)
+            let result = try await makeExtension().modify(item: local, baseVersion: unknown, changedFields: [.contents],
+                                                          contents: file, context: context, progress: nil)
+            XCTAssertEqual(result.item.syncItem?.contentEtag, "v5")
+            XCTAssertFalse(result.shouldFetchContent)
+            XCTAssertEqual(MockURLProtocol.requests.map(\.method), ["GET"])
+        }
+    }
+
+    func testNewContentWithoutBaseVersionOfADeletedFileIsUploadedAgain() async throws {
+        MockURLProtocol.reset { request in
+            request.method == "GET" ? .error(404, "not_found") : .json(201, Fixtures.itemJSON(id: "f_new"))
+        }
+        let local = TemplateItem(id: "f_1", parent: personal, name: "Angebot.pdf", type: .pdf)
+        do {
+            _ = try await makeExtension().modify(item: local, baseVersion: NSFileProviderItemVersion(), changedFields: [.contents],
+                                                 contents: Fixtures.tempFile("lokal"), context: context, progress: nil)
+            XCTFail("noSuchItem expected")
+        } catch {
+            XCTAssertEqual((error as NSError).code, NSFileProviderError.Code.noSuchItem.rawValue)
+        }
+        XCTAssertEqual(MockURLProtocol.requests.last?.body, Data("lokal".utf8))
+    }
+
     func testModifyMoveIntoSpaceFolderMapsToRootID() async throws {
         MockURLProtocol.reset { _ in .json(200, Fixtures.itemJSON(id: "f_1", parentId: "root")) }
         let local = TemplateItem(id: "f_1", parent: personal, name: "Angebot.pdf", type: .pdf)
