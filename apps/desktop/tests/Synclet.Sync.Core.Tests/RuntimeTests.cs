@@ -288,6 +288,24 @@ public sealed class RuntimeTests : IAsyncDisposable
         await WaitUntilAsync(() => CallCount("account") == 2 && _runtime.Status.State == SyncState.Idle);
     }
 
+    /// <summary>
+    /// Over plain http anyone on the network can forge the answer, and SignedOut makes the platform delete local data.
+    /// On this computer (loopback) nobody is in between.
+    /// </summary>
+    [Theory]
+    [InlineData("http://192.168.1.10:3000", SyncState.AuthRequired)]
+    [InlineData("http://localhost:3000", SyncState.SignedOut)]
+    public async Task Device_revoked_over_plain_http_only_asks_for_a_new_sign_in(string origin, SyncState expected)
+    {
+        await using var runtime = new SyncAccountRuntime(_runtime.Account with { Origin = new Uri(origin) }, _api, _events, _db,
+            _host, _time, new CultureInfo("de-DE"), "Annas PC", "Linux");
+        _server.BeforeCall = _ => throw Error(HttpStatusCode.Unauthorized, SyncErrorCodes.DeviceRevoked);
+
+        await Assert.ThrowsAsync<SyncApiException>(() => runtime.CreateFolderAsync("root", "Neu", Ct));
+
+        Assert.Equal(expected, runtime.Status.State);
+    }
+
     [Fact]
     public async Task Device_revoked_signs_out()
     {
