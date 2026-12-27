@@ -67,6 +67,12 @@ final class RangeDownloaderTests: XCTestCase {
         XCTAssertEqual(sleeps.delays.count, 1)
     }
 
+    func testContentRangeWithImpossibleNumbersIsRefused() {
+        XCTAssertEqual(RangeDownloader.parseContentRange("bytes 5-9/10")?.1, 10)
+        XCTAssertNil(RangeDownloader.parseContentRange("bytes 5-9/-10"))
+        XCTAssertNil(RangeDownloader.parseContentRange("bytes 5-9/4"))
+    }
+
     func test200InsteadOf206RestartsTheFile() async throws {
         let old = Data(repeating: 0xAA, count: 200_000)
         let new = Data(repeating: 0x55, count: 150_000)

@@ -89,6 +89,8 @@ final class FakeTusServer: @unchecked Sendable {
         case dropAfter
         /// Answer with this status (plain text), nothing stored.
         case status(Int)
+        /// `204` with the unchanged offset, nothing stored.
+        case swallow
         /// Store the bytes but do not publish; answer with this status in the Sync error
         /// format (a publish failure such as 507: the upload stays resumable, §7.5).
         case storeThenError(Int, code: String)
@@ -294,6 +296,7 @@ final class FakeTusServer: @unchecked Sendable {
                     uploads[id] = nil
                     return text(404, "The file for this url was not found\n")
                 case .status(let status): return text(status, "busy\n")
+                case .swallow: return text(204, "", headers: ["Upload-Offset": String(upload.data.count)])
                 case .proceed, .dropAfter, .storeThenError: break
                 }
                 guard offset == Int64(upload.data.count) else { return text(409, "Upload-Offset mismatch\n") }

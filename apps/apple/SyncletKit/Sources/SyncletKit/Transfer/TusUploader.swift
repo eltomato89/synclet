@@ -126,7 +126,7 @@ public final class TusUploader: Sendable {
         let request = try await request("HEAD", uploadURL)
         let (data, http) = try await send(request)
         guard http.statusCode == 200 || http.statusCode == 204,
-              let offset = http.value(forHTTPHeaderField: "Upload-Offset").flatMap(Int64.init) else {
+              let offset = Self.offset(http.value(forHTTPHeaderField: "Upload-Offset")) else {
             throw SyncAPIClient.error(http, data: data)
         }
         return (offset, http.value(forHTTPHeaderField: "Upload-Length").flatMap(Int64.init))
@@ -144,7 +144,7 @@ public final class TusUploader: Sendable {
             let published = try await publishedItem(http, data: data)
             return .completed(published.item, fromResponse: published.fromResponse)
         case 204:
-            guard let newOffset = http.value(forHTTPHeaderField: "Upload-Offset").flatMap(Int64.init) else {
+            guard let newOffset = Self.offset(http.value(forHTTPHeaderField: "Upload-Offset")) else {
                 throw SyncAPIError.invalidResponse("tus: Upload-Offset missing")
             }
             return .offset(newOffset)
@@ -167,6 +167,11 @@ public final class TusUploader: Sendable {
     /// `url` has the server's scheme, host and port (default ports made explicit).
     public func isSameOrigin(_ url: URL) -> Bool {
         Self.origin(url) == Self.origin(api.baseURL)
+    }
+
+    /// An `Upload-Offset` header; `nil` when it is missing or impossible.
+    static func offset(_ header: String?) -> Int64? {
+        header.flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.flatMap { $0 >= 0 ? $0 : nil }
     }
 
     static func origin(_ url: URL) -> String? {

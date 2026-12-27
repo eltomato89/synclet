@@ -130,7 +130,7 @@ public enum UploadRequestBuilder {
         let header = { (name: String) -> String? in
             headers.first { $0.key.caseInsensitiveCompare(name) == .orderedSame }?.value
         }
-        let offset = { header("Upload-Offset").flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) } }
+        let offset = { TusUploader.offset(header("Upload-Offset")) }
 
         switch (step, status) {
         case (.single, 200...201):
