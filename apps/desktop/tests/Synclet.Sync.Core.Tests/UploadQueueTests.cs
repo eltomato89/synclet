@@ -249,6 +249,44 @@ public sealed class UploadQueueTests : IAsyncDisposable
         Assert.Equal([$"item {item.Id}"], _server.Calls);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Large_file_is_hashed_only_when_its_content_must_be_compared(bool conflict)
+    {
+        var item = _server.AddFile("root", "a.bin", "old");
+        var path = Path.Combine(_dir, "a.bin");
+        await using (var file = File.Create(path)) file.SetLength(SyncApiClient.DirectUploadLimit + 1);
+        var hashed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Queue.Hashing = hashed.Enqueue;
+        Queue.Enqueue(Replace("k1", item, path, conflict ? "v0" : null));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(conflict, result.ConflictCopy is not null);
+        Assert.Equal(SyncApiClient.DirectUploadLimit + 1, (result.ConflictCopy ?? result.Item).Size);
+        Assert.Empty(hashed); // the server's version has another size
+    }
+
+    [Fact]
+    public async Task Large_file_with_the_content_of_the_server_is_not_sent_again()
+    {
+        var path = Path.Combine(_dir, "a.bin");
+        await using (var file = File.Create(path)) file.SetLength(SyncApiClient.DirectUploadLimit + 1);
+        var item = _server.AddFile("root", "a.bin", new string('\0', (int)SyncApiClient.DirectUploadLimit + 1));
+        var hashed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Queue.Hashing = hashed.Enqueue;
+        Queue.Enqueue(Replace("k1", item, path, "v0"));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Null(result.ConflictCopy);
+        Assert.Equal("v1", result.Item.ContentEtag);
+        Assert.Single(hashed);
+    }
+
     [Fact]
     public async Task Replace_of_deleted_file_uploads_as_new()
     {

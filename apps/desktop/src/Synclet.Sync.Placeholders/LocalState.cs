@@ -52,6 +52,10 @@ public sealed class LocalState : IDisposable
     private readonly SqliteConnection _db;
     private readonly object _gate = new();
     private int _txDepth;
+    private long _moves;
+
+    /// <summary>Counts the calls of <see cref="Rebase"/>: has an item been moved since?</summary>
+    internal long Moves => Interlocked.Read(ref _moves);
 
     private LocalState(SqliteConnection db) => _db = db;
 
@@ -194,6 +198,7 @@ public sealed class LocalState : IDisposable
     /// <summary>Moves the entry at <paramref name="from"/> and everything below it to <paramref name="to"/>.</summary>
     public void Rebase(string from, string to) => RunInTransaction(() =>
     {
+        Interlocked.Increment(ref _moves);
         var moved = Subtree(from);
         RemoveSubtree(from);
         foreach (var e in moved) Upsert(e with { Path = RelPath.Rebase(e.Path, from, to) });
