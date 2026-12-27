@@ -68,8 +68,6 @@ targets:
     platform: macOS
     sources:
       - SyncletFileProvider
-      # Written by the extension, read by the app ("Letzte Probleme").
-      - Synclet/Core/ErrorLog.swift
     dependencies:
       - package: SyncletKit
     info:

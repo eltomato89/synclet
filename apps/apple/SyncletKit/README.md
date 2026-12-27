@@ -14,7 +14,7 @@ Sources/SyncletKit/
   Models/        SyncModels: SyncItem, SyncAccount (+ spaces), SyncSpace, changes, devices, tokens
   FileProvider/  SyncletReplicatedExtension (base class of the extension), FileProviderEnumerator,
                  TopLevelEnumerator, FileProviderItem, SpaceLayout (virtual top level),
-                 ItemMapping, ErrorMapping, ConflictNaming
+                 ItemMapping, ErrorMapping, ConflictNaming, ErrorLog (problems for the app's list)
   Transfer/      TransferEngine (≤ 32 MiB single request – POST upload / PUT replace; above tus,
                  replace with itemId + ifMatch),
                  TusUploader (tus 1.0, 16 MiB chunks), UploadStateStore (resume state),

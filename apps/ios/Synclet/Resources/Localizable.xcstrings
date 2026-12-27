@@ -211,6 +211,16 @@
         }
       }
     },
+    "Clear List" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Liste leeren"
+          }
+        }
+      }
+    },
     "Connect Synclet" : {
       "localizations" : {
         "de" : {
@@ -451,6 +461,16 @@
         }
       }
     },
+    "If a change made in the Files app can’t be synced, it appears here." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wenn eine Änderung aus der Dateien-App nicht übertragen werden kann, erscheint sie hier."
+          }
+        }
+      }
+    },
     "Invalid Name" : {
       "localizations" : {
         "de" : {
@@ -677,6 +697,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Keine Verbindung"
+          }
+        }
+      }
+    },
+    "No Problems" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Keine Probleme"
           }
         }
       }
@@ -1167,6 +1197,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Speicher voll"
+          }
+        }
+      }
+    },
+    "Sync Problems" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sync-Probleme"
           }
         }
       }

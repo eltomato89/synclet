@@ -11,7 +11,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         guard !AppEnvironment.isRunningTests else { return true }
         let environment = AppEnvironment.shared
         BackgroundRefresh.register(accounts: environment.accountStore)
-        observeAuthFailures()
+        observeExtensionSignals()
         // Old entries pruned, waiting uploads (also the Share extension's) started.
         UploadCenter.shared.launch(accounts: environment.accounts)
         return true
@@ -27,14 +27,21 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
-    /// The extension wrote an auth-failure marker: update the account list.
-    private func observeAuthFailures() {
+    /// The extension wrote an auth-failure marker or a sync problem: update the lists.
+    private func observeExtensionSignals() {
         CFNotificationCenterAddObserver(
             CFNotificationCenterGetDarwinNotifyCenter(), nil,
             { _, _, _, _, _ in
                 Task { @MainActor in AppEnvironment.shared.accounts.processAuthFailures() }
             },
             AuthFailureSignal.notificationName as CFString, nil, .deliverImmediately
+        )
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), nil,
+            { _, _, _, _, _ in
+                Task { @MainActor in AppEnvironment.shared.problems.reload() }
+            },
+            ErrorLog.notificationName as CFString, nil, .deliverImmediately
         )
     }
 }

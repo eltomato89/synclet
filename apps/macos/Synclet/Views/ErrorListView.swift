@@ -1,4 +1,5 @@
 import SwiftUI
+import SyncletKit
 
 /// "Letzte Probleme": the last 20 entries of the error log, newest first. Each opens Finder
 /// at its file (or the account's folder when the file is gone).

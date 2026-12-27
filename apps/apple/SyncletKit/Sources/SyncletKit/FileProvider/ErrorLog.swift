@@ -1,63 +1,73 @@
 import Foundation
-import SyncletKit
 
-/// One line of the error log ("Letzte Probleme" in the menu).
-struct ErrorLogEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
-    var date: Date
+/// One line of the error log (macOS: "Recent Problems" in the menu; iOS: "Sync Problems").
+public struct ErrorLogEntry: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var date: Date
     /// `StoredAccount.key` (`<serverId>:<userId>`).
-    var accountKey: String
-    var fileName: String
+    public var accountKey: String
+    public var fileName: String
     /// User-facing text, localized (de/en) by the extension when it was written.
-    var message: String
+    public var message: String
     /// `SyncProblem.Code` raw value: `too_large`, `insufficient_storage`, `invalid_name`,
     /// `permission`, `conflict_copy`.
-    var code: String
+    public var code: String
     /// File Provider item to reveal in Finder (optional).
-    var itemIdentifier: String?
+    public var itemIdentifier: String?
     /// Extra text of the message (a conflict copy's name).
-    var detail: String?
+    public var detail: String?
     /// ``StateFormat/version`` (absent in lines of earlier builds).
-    var v: Int? = StateFormat.version
+    public var v: Int? = StateFormat.version
 
-    var id: String { "\(date.timeIntervalSince1970)|\(accountKey)|\(code)|\(fileName)" }
+    public init(date: Date, accountKey: String, fileName: String, message: String, code: String,
+                itemIdentifier: String? = nil, detail: String? = nil) {
+        self.date = date
+        self.accountKey = accountKey
+        self.fileName = fileName
+        self.message = message
+        self.code = code
+        self.itemIdentifier = itemIdentifier
+        self.detail = detail
+    }
+
+    public var id: String { "\(date.timeIntervalSince1970)|\(accountKey)|\(code)|\(fileName)" }
     /// A conflict copy is information, not an error.
-    var isInfo: Bool { code == "conflict_copy" }
+    public var isInfo: Bool { code == "conflict_copy" }
 
     /// The message in the reader's language (the app's), rebuilt from `code`; the stored
     /// `message` (the writer's language) only for codes this build does not know.
-    var localizedMessage: String {
+    public var localizedMessage: String {
         guard let known = SyncProblem.Code(rawValue: code) else { return message }
         return SyncProblem(code: known, fileName: fileName, itemIdentifier: itemIdentifier, detail: detail).message()
     }
 }
 
 /// The last ``capacity`` user-visible problems, shared by the File Provider extension
-/// (writer) and the menu bar app (reader) as JSON lines in the app group:
+/// (writer) and the app (reader) as JSON lines in the app group:
 /// `<container>/error-log.jsonl`.
 ///
-/// Both targets compile this file. Appends take an exclusive `flock` on
+/// Appends take an exclusive `flock` on
 /// `error-log.jsonl.lock` (several extension processes, one per domain, may write at once)
 /// and replace the file atomically, so a reader never sees a partial line. Lines that do not
 /// decode are skipped. An entry for the same account, file and code replaces the older one,
 /// so the system's retries of a failing upload do not flood the list. After a change the
 /// writer posts the Darwin notification ``notificationName``.
-struct ErrorLog: Sendable {
-    static let capacity = 20
-    static let fileName = "error-log.jsonl"
-    static let notificationName = "tech.jensk.synclet.errorLogChanged"
+public struct ErrorLog: Sendable {
+    public static let capacity = 20
+    public static let fileName = "error-log.jsonl"
+    public static let notificationName = "tech.jensk.synclet.errorLogChanged"
 
-    let url: URL
+    public let url: URL
     private var lockURL: URL { url.appendingPathExtension("lock") }
 
     /// `container`: root of the app group container (parent of `accounts/`).
-    init(container: URL) {
+    public init(container: URL) {
         url = container.appending(path: Self.fileName, directoryHint: .notDirectory)
     }
 
     // MARK: - Reading
 
     /// Oldest first.
-    func entries() -> [ErrorLogEntry] {
+    public func entries() -> [ErrorLogEntry] {
         guard let data = try? Data(contentsOf: url) else { return [] }
         return Self.decode(data)
     }
@@ -72,9 +82,21 @@ struct ErrorLog: Sendable {
 
     // MARK: - Writing
 
+    /// Extension: records a problem of the domain `key16` and returns the entry (`nil`: the
+    /// account was signed out meanwhile).
+    @discardableResult
+    public static func record(_ problem: SyncProblem, key16: String, accounts: AccountStore, date: Date = Date(),
+                              post: Bool = true) -> ErrorLogEntry? {
+        guard let account = accounts.account(key16: key16) else { return nil }
+        let entry = ErrorLogEntry(date: date, accountKey: account.key, fileName: problem.fileName, message: problem.message(),
+                                  code: problem.code.rawValue, itemIdentifier: problem.itemIdentifier, detail: problem.detail)
+        ErrorLog(container: accounts.directory).append(entry, post: post)
+        return entry
+    }
+
     /// Appends an entry (replacing one with the same account, file and code) and keeps the
     /// newest ``capacity``.
-    func append(_ entry: ErrorLogEntry, post: Bool = true) {
+    public func append(_ entry: ErrorLogEntry, post: Bool = true) {
         update(post: post) { entries in
             entries.removeAll { $0.accountKey == entry.accountKey && $0.fileName == entry.fileName && $0.code == entry.code }
             entries.append(entry)
@@ -82,11 +104,11 @@ struct ErrorLog: Sendable {
     }
 
     /// Removes the entries of an account (sign-out).
-    func remove(accountKey: String, post: Bool = true) {
+    public func remove(accountKey: String, post: Bool = true) {
         update(post: post) { $0.removeAll { $0.accountKey == accountKey } }
     }
 
-    func clear(post: Bool = true) {
+    public func clear(post: Bool = true) {
         update(post: post) { $0.removeAll() }
     }
 
