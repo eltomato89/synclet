@@ -55,12 +55,12 @@ public final class PendingItems: NSObject, NSFileProviderEnumerationObserver, @u
     }
 
     public func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
-        let (done, items) = lock.withLock { (finished, items) }
+        let (done, found) = lock.withLock { (self.finished, self.items) }
         guard !done else { return }   // timed out: the enumerator is (being) invalidated, stop paging
         if let nextPage {
             enumerator.enumerateItems(for: self, startingAt: nextPage)
         } else {
-            finish(items)
+            finish(found)
         }
     }
 
