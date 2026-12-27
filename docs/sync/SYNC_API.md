@@ -114,7 +114,7 @@ forward-auth), because the web page handles the login.
 5. Continue with the device registration (§2.2) using `accessToken`. The device token is the
    long-lived credential; the access token expires after 15 minutes. An app that does not need the
    refresh token afterwards should end that session with `POST /api/auth/logout` and the header
-   `Cookie: synclet_refresh=<refreshToken>` (`204`), so no unused session stays active for 30 days.
+   `Cookie: synclet_refresh=<refreshToken>` (`204`, also for an unknown token), so no unused session stays active for 30 days.
 
 | `client_id` | `redirect_uri` (exact match) |
 |---|---|
@@ -689,7 +689,8 @@ covered by this contract). Authentication: `Authorization: Bearer`
   space and `upsert` for it in the new one (§5). Between file systems two more answers are possible,
   both without any change: `409 conflict` (not `412`; `item` = current state) when the item or its
   subtree changed while it was being copied – send the request again – and `507
-  insufficient_storage` when the target's file system is full. Copying is not offered by the API.
+  insufficient_storage` when the target's file system is full. `PATCH` never copies; copies are
+  bulk operations (§8.5).
 - `If-Match` is compared with the item's `etag` as served (§4.4); mismatch → `412 conflict` with
   `item`.
 - Name collision at the target (name key equal to a sibling other than the item itself) →
@@ -806,8 +807,8 @@ default). When off, every route below answers `404 { code: "not_found", message:
 for a well-formed file id, and no versions are created. Id validation comes first: a malformed id or
 a folder id is `400 invalid_request` whether versions are on or off.
 
-- A version is created when the server replaces content: `PUT /content`, Office saves and version
-  restores. Edits made directly on the server's disk create no versions. The server thins out old
+- A version is created when the server replaces content: `PUT /content`, a completed tus
+  replace (`itemId` + `ifMatch`, §7), Office saves and version restores. Edits made directly on the server's disk create no versions. The server thins out old
   versions (newest kept densely, older ones per hour/day/week) and may cap the bytes per space.
 - `GET /sync/v1/items/:id/versions` → `Version[]`, newest first:
   ```ts
