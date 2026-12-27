@@ -133,6 +133,17 @@ describe('Thumbnailer', () => {
     await expect(thumbs.generateThumb({ sha: SHA }, { abs, name: 'huge.svg', size: 0n })).rejects.toThrow(/pixel limit/i);
   });
 
+  it('leaves a sharp timeout retryable even when the error has no code', async () => {
+    const timeout = new Error('timeout: 15% complete\nVipsImage: killed for image "temp-96"');
+    const render = jest.spyOn(sharp.prototype, 'toBuffer').mockRejectedValueOnce(timeout);
+    try {
+      await expect(run('sample.png')).rejects.toBe(timeout);
+      await noTempLeft();
+    } finally {
+      render.mockRestore();
+    }
+  });
+
   it('corrupt image → BadInputError', async () => {
     const abs = path.join(data, 'broken.jpg');
     await writeFile(abs, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(100, 7)]));
