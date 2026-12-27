@@ -11,7 +11,8 @@ namespace Synclet.Sync.Core.Engine;
 /// One local change to upload. <see cref="Key"/> is the platform's key of the local file (inode, file id or
 /// path); a newer request with the same key replaces a pending one. Without <see cref="ItemId"/> the file is new
 /// (<see cref="ParentId"/> and <see cref="Name"/> required); with it, its content replaces the item's
-/// (<see cref="BaseEtag"/> = the content etag the local file is based on, required).
+/// (<see cref="BaseEtag"/> = the content etag the local file is based on, required); <see cref="ParentId"/> and
+/// <see cref="Name"/> then say where the file is created again when the server no longer has the item.
 /// </summary>
 public sealed record UploadRequest(string Key, string? ItemId, string? ParentId, string? Name, string LocalPath, string? BaseEtag);
 
@@ -446,7 +447,7 @@ public sealed class UploadQueue
         tracker.Begin(length);
 
         if (row.ItemId is null)
-            return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row.ItemId, ct)
+            return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row, ct)
                 .ConfigureAwait(false), null, null);
 
         SyncItem? server;
@@ -469,7 +470,7 @@ public sealed class UploadQueue
         if (server is null)
         {
             // Deleted on the server: upload as a new file into the previous folder (or the space root).
-            var item = await UploadNewAsync(local, row.ParentId ?? RootOf(row.ItemId, null), name, row.ItemId, ct)
+            var item = await UploadNewAsync(local, row.ParentId ?? RootOf(row, null), name, row, ct)
                 .ConfigureAwait(false);
             return new UploadResult(request, item, null, null);
         }
@@ -478,7 +479,7 @@ public sealed class UploadQueue
         // Changed on both sides: the local content becomes a conflict copy next to the server's version.
         var copyName = _conflictNames.GetOrAdd(row.Id, _ => ConflictNames.Build(server.Name, _deviceName,
             TimeZoneInfo.ConvertTime(_time.GetUtcNow(), _time.LocalTimeZone).DateTime, _fallbackDevice));
-        var copy = await UploadNewAsync(local, server.ParentId ?? row.ParentId ?? RootOf(row.ItemId, null), copyName, row.ItemId, ct)
+        var copy = await UploadNewAsync(local, server.ParentId ?? row.ParentId ?? RootOf(row, null), copyName, row, ct)
             .ConfigureAwait(false);
         return new UploadResult(request, server, copy, row.ItemId);
     }
@@ -490,7 +491,7 @@ public sealed class UploadQueue
     /// before the server reports the clash): the same content → the server's item (fetched, re-checked), other
     /// content → <c>rename</c> at once. A missing parent falls back to the root of its space.
     /// </summary>
-    private async Task<SyncItem> UploadNewAsync(Local local, string parentId, string name, string? itemId, CancellationToken ct)
+    private async Task<SyncItem> UploadNewAsync(Local local, string parentId, string name, UploadRow row, CancellationToken ct)
     {
         while (true)
         {
@@ -520,7 +521,7 @@ public sealed class UploadQueue
                     OnConflict.Rename, local.Progress, ct).ConfigureAwait(false);
             }
             catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound
-                                             && RootOf(itemId, parentId) is { } root && root != parentId)
+                                             && RootOf(row, parentId) is { } root && root != parentId)
             {
                 parentId = root;
             }
@@ -539,11 +540,15 @@ public sealed class UploadQueue
         }
     }
 
-    /// <summary>Root of the space the item (or else the folder) belongs to, as far as the mirror knows; else the personal root.</summary>
-    private string RootOf(string? itemId, string? folderId)
+    /// <summary>
+    /// Root of the space the item (or else the folder) belongs to, as far as the mirror knows, else of the space the
+    /// upload was queued for; the personal root when that is gone.
+    /// </summary>
+    private string RootOf(UploadRow row, string? folderId)
     {
-        var spaceId = (itemId is null ? null : _db.GetItem(itemId)?.SpaceId)
+        var spaceId = (row.ItemId is null ? null : _db.GetItem(row.ItemId)?.SpaceId)
                       ?? (folderId is null ? null : _db.GetItem(folderId)?.SpaceId)
+                      ?? row.SpaceId
                       ?? SyncIds.PersonalSpace;
         return _db.GetSpaces().FirstOrDefault(s => s.Id == spaceId)?.RootId ?? SyncIds.PersonalRoot;
     }

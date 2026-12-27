@@ -274,6 +274,25 @@ public sealed class UploadQueueTests : IAsyncDisposable
             _server.Calls);
     }
 
+    [Fact]
+    public async Task Replace_whose_folder_left_the_mirror_too_stays_in_its_space()
+    {
+        var space = _server.AddSpace("Team");
+        var root = _server.RootOf(space);
+        var folder = _server.AddFolder(root, "sub");
+        var item = _server.AddFile(folder.Id, "a.txt", "old");
+        _db.ReplaceSpaces((await _server.GetAccountAsync(Ct)).Spaces);
+        _db.UpsertItems([_server[root], folder, item]);
+        Queue.Enqueue(Replace("k1", item, LocalFile("a.txt", "new")));
+        _server.Delete(folder.Id);
+        _db.DeleteSubtree(folder.Id);
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(root, result.Item.ParentId);
+    }
+
     [Theory]
     [InlineData(0, false)] // no connection: the account's state shows it
     [InlineData(500, true)]
