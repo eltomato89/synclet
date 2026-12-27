@@ -15,7 +15,8 @@ import tech.jensk.synclet.core.api.SyncItem
 sealed interface UploadOutcome {
     data class Done(val item: SyncItem, val conflictCopyName: String?) : UploadOutcome
     data class Failed(val failure: UploadFailure, val message: String?) : UploadOutcome
-    data class Retry(val message: String?) : UploadOutcome
+    /** [accountWide]: the server or the network is the problem, so the account's other uploads would fail as well. */
+    data class Retry(val message: String?, val accountWide: Boolean = false) : UploadOutcome
     data object Removed : UploadOutcome
 }
 
@@ -29,6 +30,10 @@ class Uploader(
     private val threshold: Long = 32L shl 20,
     private val now: () -> ZonedDateTime = ZonedDateTime::now,
 ) {
+    private companion object {
+        /** Rate limit, restart, or a proxy without its server. */
+        val SERVER_BUSY = setOf(429, 502, 503, 504)
+    }
     private val tus = TusClient(api)
     private class RemovedSignal : Exception()
 
@@ -172,7 +177,7 @@ class Uploader(
 
     private fun map(e: SyncError): UploadOutcome = when (e) {
         is SyncError.SignInRequired -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, null)
-        is SyncError.Transport -> UploadOutcome.Retry(e.message)
+        is SyncError.Transport -> UploadOutcome.Retry(e.message, accountWide = true)
         is SyncError.InvalidResponse -> UploadOutcome.Failed(UploadFailure.OTHER, e.message)
         is SyncError.Http -> when {
             e.status == 401 -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, e.serverMessage)
@@ -182,7 +187,8 @@ class Uploader(
             e.status == 507 -> UploadOutcome.Failed(UploadFailure.INSUFFICIENT_STORAGE, e.serverMessage)
             e.status == 503 && e.code == ErrorCodes.SPACE_UNAVAILABLE -> UploadOutcome.Failed(UploadFailure.SPACE_UNAVAILABLE, e.serverMessage)
             e.status == 400 && e.code == ErrorCodes.INVALID_NAME -> UploadOutcome.Failed(UploadFailure.INVALID_NAME, e.serverMessage)
-            e.status == 423 || e.status == 429 || e.status >= 500 -> UploadOutcome.Retry(e.serverMessage)
+            e.status in SERVER_BUSY -> UploadOutcome.Retry(e.serverMessage, accountWide = true)
+            e.status == 423 || e.status >= 500 -> UploadOutcome.Retry(e.serverMessage)
             else -> UploadOutcome.Failed(UploadFailure.OTHER, e.serverMessage ?: "HTTP ${e.status}")
         }
     }

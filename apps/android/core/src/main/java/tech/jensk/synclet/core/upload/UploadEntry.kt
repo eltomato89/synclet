@@ -34,6 +34,7 @@ data class UploadEntry(
     val tusOffset: Long = 0,
     val sent: Long = 0,
     val attempts: Int = 0,
+    val nextAttemptAt: Long? = null,     // waiting after an error of this entry alone; others go first
     val resultItemId: String? = null,
     val resultEtag: String? = null,
     val conflictCopyName: String? = null,
