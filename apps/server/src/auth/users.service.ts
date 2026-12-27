@@ -200,8 +200,8 @@ export class UsersService {
   }
 
   /** See the function `endSessions`. */
-  endSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-    return endSessions(tx, userId);
+  endSessions(tx: Prisma.TransactionClient, userId: string, reason?: 'admin' | 'reuse'): Promise<void> {
+    return endSessions(tx, userId, reason);
   }
 
   toPublic(u: User): PublicUser {
@@ -218,12 +218,12 @@ export async function setLocalPassword(tx: Prisma.TransactionClient, user: Pick<
 }
 
 /**
- * Signs the user out everywhere (password reset, disabling, "revoke all sessions"): refresh sessions,
- * access and download tokens already handed out, and pending app sign-in codes. Sync devices keep
- * their own tokens; they are revoked explicitly.
+ * Signs the user out everywhere (password reset, disabling, "revoke all sessions", a reused refresh
+ * token): refresh sessions, access and download tokens already handed out, and pending app sign-in
+ * codes. Sync devices keep their own tokens; they are revoked explicitly.
  */
-export async function endSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
-  await tx.user.update({ where: { id: userId }, data: { tokenEpoch: { increment: 1 } } }); // first: locks the row (see AuthService.issue)
-  await tx.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
+export async function endSessions(tx: Prisma.TransactionClient, userId: string, reason: 'admin' | 'reuse' = 'admin'): Promise<void> {
+  await tx.user.update({ where: { id: userId }, data: { tokenEpoch: { increment: 1 } } }); // first: locks the row (see AuthService.lockUnchanged)
+  await tx.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: reason } });
   await tx.appAuthCode.deleteMany({ where: { userId } });
 }

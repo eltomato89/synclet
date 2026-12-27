@@ -1,9 +1,10 @@
 import { JwtService } from '@nestjs/jwt';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TEST_SETUP_TOKEN, TestContext } from '../../test/context';
 import type { AppConfig } from '../config';
-import { AuthService } from './auth.service';
+import { AuthService, PREVIEW_TOKEN_TTL_S } from './auth.service';
 import { RateLimits } from './rate-limit';
 import { ServerConfigService } from './server-config.service';
 import { SetupToken } from './setup-token';
@@ -165,6 +166,52 @@ describe('auth', () => {
     await agePastGrace();
     expect((await refresh(rt)).statusCode).toBe(401);
     expect((await refresh(next)).statusCode).toBe(401); // no grace for these
+  });
+
+  it('reuse detection also ends the access and preview tokens already handed out and pending app sign-ins', async () => {
+    const created = await setup();
+    const { accessToken, user } = created.json();
+    const rt = created.cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const me = () => ctx.app.inject({ method: 'GET', url: '/api/auth/me', headers: { authorization: `Bearer ${accessToken}` } });
+    const item = `f_${randomUUID()}`;
+    const dt = await ctx.app.get(AuthService).signDownloadToken(user.id, item, PREVIEW_TOKEN_TTL_S, user.id, { purpose: 'preview' });
+    const preview = () => ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/${item}/content?dt=${dt}` });
+    await ctx.prisma.appAuthCode.create({ data: { userId: user.id, codeHash: 'h', clientId: 'c', redirectUri: 'r', codeChallenge: 'x', expiresAt: new Date(Date.now() + 60_000) } });
+    const refresh = () => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt } });
+
+    expect((await refresh()).statusCode).toBe(200);
+    expect((await refresh()).statusCode).toBe(200); // a retry within the grace period ends nothing
+    expect((await me()).statusCode).toBe(200);
+    expect((await preview()).statusCode).toBe(404); // accepted, but there is no such item
+
+    await agePastGrace();
+    expect((await refresh()).statusCode).toBe(401);
+    expect((await me()).statusCode).toBe(401);
+    expect((await preview()).statusCode).toBe(401);
+    expect(await ctx.prisma.appAuthCode.count()).toBe(0);
+    expect(await ctx.prisma.session.count({ where: { revokedReason: 'reuse' } })).toBe(2);
+  });
+
+  it('a logout during a refresh also ends the session the refresh creates', async () => {
+    const created = await setup();
+    const userId = created.json().user.id;
+    const cookies = { synclet_refresh: created.cookies.find((c) => c.name === 'synclet_refresh')!.value };
+    const waiting = async () => Number((await ctx.prisma.$queryRaw<{ n: bigint }[]>`
+      SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)[0].n);
+    const until = async (cond: () => Promise<boolean>) => { while (!(await cond())) await new Promise((r) => setTimeout(r, 10)); };
+    let refreshing!: Promise<unknown>;
+    let loggingOut!: Promise<unknown>;
+    await ctx.prisma.$transaction(async (tx) => {
+      // Holds the refresh up in the middle, until the logout has finished or is waiting as well.
+      await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId}::uuid FOR UPDATE`;
+      refreshing = ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies }).then((r) => r);
+      await until(async () => (await waiting()) >= 1);
+      let done = false;
+      loggingOut = ctx.app.inject({ method: 'POST', url: '/api/auth/logout', cookies }).then(() => { done = true; });
+      await until(async () => done || (await waiting()) >= 2);
+    }, { timeout: 20_000 });
+    await Promise.all([refreshing, loggingOut]);
+    expect(await ctx.prisma.session.count({ where: { userId, revokedAt: null } })).toBe(0);
   });
 
   it('a new login ends the session of the refresh cookie the browser still sent', async () => {
