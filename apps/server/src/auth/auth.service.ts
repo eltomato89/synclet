@@ -19,9 +19,10 @@ export const DOWNLOAD_TOKEN_TTL_S = 60;
 /** Lifetime of a preview token: `<img>`/`<video>`/`<iframe>` URLs that stay on screen for a while. */
 export const PREVIEW_TOKEN_TTL_S = 6 * 3600;
 
-export interface AccessClaims { sub: string; username: string; role: 'admin' | 'user'; typ: 'access' }
+/** `ep`: `User.tokenEpoch` when the token was minted (absent in tokens of older servers = 0). */
+export interface AccessClaims { sub: string; username: string; role: 'admin' | 'user'; typ: 'access'; ep?: number }
 /** `s`: space of the item when the token was minted (absent in tokens of older servers = personal). */
-export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl' }
+export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl'; ep?: number }
 
 let dummyHashPromise: Promise<string> | undefined;
 function dummyHash(): Promise<string> {
@@ -43,7 +44,7 @@ export class AuthService {
   private async secret() { return (await this.serverConfig.get()).jwtSecret; }
 
   async signAccess(u: User): Promise<string> {
-    const claims: AccessClaims = { sub: u.id, username: u.username, role: u.role, typ: 'access' };
+    const claims: AccessClaims = { sub: u.id, username: u.username, role: u.role, typ: 'access', ep: u.tokenEpoch };
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ACCESS_TTL });
   }
 
@@ -61,14 +62,21 @@ export class AuthService {
    * `spaceId` binds it to the item's space; access to that space is checked again on every use.
    */
   async signDownloadToken(userId: string, itemId: string, ttlSeconds: number = DOWNLOAD_TOKEN_TTL_S, spaceId?: string): Promise<string> {
-    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ...(spaceId ? { s: spaceId } : {}) };
+    const { tokenEpoch } = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { tokenEpoch: true } });
+    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ep: tokenEpoch, ...(spaceId ? { s: spaceId } : {}) };
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ttlSeconds });
   }
 
   async issue(u: User, userAgent?: string): Promise<{ access: AuthResponse; refreshToken: string }> {
     const refreshToken = randomToken('syr_');
-    await this.prisma.session.create({
-      data: { userId: u.id, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+    await this.prisma.$transaction(async (tx) => {
+      // The credentials were checked against `u` earlier: a password reset in between (it locks the
+      // user row and increments the epoch) must not be followed by a session based on the old state.
+      const [row] = await tx.$queryRaw<{ tokenEpoch: number }[]>`SELECT "tokenEpoch" FROM "User" WHERE id = ${u.id}::uuid FOR SHARE`;
+      if (row?.tokenEpoch !== u.tokenEpoch) throw new SyncError('unauthorized');
+      await tx.session.create({
+        data: { userId: u.id, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+      });
     });
     return { access: { accessToken: await this.signAccess(u), user: this.users.toPublic(u) }, refreshToken };
   }
