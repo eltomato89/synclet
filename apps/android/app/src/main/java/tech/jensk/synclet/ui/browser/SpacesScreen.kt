@@ -1,6 +1,5 @@
 package tech.jensk.synclet.ui.browser
 
-import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -36,10 +35,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import tech.jensk.synclet.AppGraph
 import tech.jensk.synclet.R
-import tech.jensk.synclet.login.LoginActivity
 import tech.jensk.synclet.ui.FolderRoute
 import tech.jensk.synclet.ui.TestTags
 import tech.jensk.synclet.ui.accounts.AccountSwitcher
+import tech.jensk.synclet.ui.accounts.signInAgain
 import tech.jensk.synclet.ui.components.spaceIcon
 import tech.jensk.synclet.ui.components.syncErrorMessage
 
@@ -75,11 +74,7 @@ fun SpacesScreen(graph: AppGraph, accountKey: String, onOpenFolder: (FolderRoute
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                         Column(Modifier.padding(16.dp)) {
                             Text(stringResource(R.string.browser_sign_in_again_text), style = MaterialTheme.typography.bodyMedium)
-                            Button(onClick = {
-                                context.startActivity(Intent(context, LoginActivity::class.java)
-                                    .putExtra(LoginActivity.EXTRA_SERVER, account.serverUrl)
-                                    .putExtra(LoginActivity.EXTRA_LOGIN_HINT, account.username))
-                            }, modifier = Modifier.padding(top = 8.dp)) { Text(stringResource(R.string.browser_sign_in_again)) }
+                            Button(onClick = { signInAgain(context, account) }, modifier = Modifier.padding(top = 8.dp)) { Text(stringResource(R.string.browser_sign_in_again)) }
                         }
                     }
                 }

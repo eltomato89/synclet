@@ -21,6 +21,8 @@ import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.isAuthFailure
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
+import tech.jensk.synclet.core.auth.LoginError
+import tech.jensk.synclet.core.auth.ServerUrl
 import tech.jensk.synclet.core.tls.AccountTrust
 import tech.jensk.synclet.core.tls.ServerCertificate
 import tech.jensk.synclet.core.tls.ServerClients
@@ -68,15 +70,25 @@ class AccountRepository(
      * Once the device is registered the rest runs to completion even if the caller is cancelled (screen left):
      * the new device token is not lost, and the login session is always ended.
      * [pin]: the certificate the user accepted for [origin] during this sign-in; it is stored with the account.
+     * [signInAgain]: key of the account the user chose to sign in to again. Only that one may move to another address:
+     * the key comes from the server, so any server could name an account of another one.
      */
-    suspend fun completeBrowserLogin(origin: HttpUrl, tokens: AppTokens, pin: String? = null): Account {
+    suspend fun completeBrowserLogin(origin: HttpUrl, tokens: AppTokens, pin: String? = null, signInAgain: String? = null): Account {
         try {
+            // Before the registration, which ends this installation's earlier device on the same server.
+            store.accounts.value.firstOrNull { it.userId == tokens.user.id && it.isElsewhere(origin, signInAgain) }
+                ?.let { throw LoginError.AccountAtOtherAddress(ServerUrl.display(origin), it.title) }
             val registration = registrar.register(origin, tokens.accessToken, deviceName, installationId, appVersion, pin)
             return withContext(NonCancellable) {
                 val account = try {
                     SyncApi(origin, clients.client(origin, pin), FixedTokenSource(registration.token)).account()
                 } catch (e: CancellationException) { throw e } catch (e: Exception) { registration.account }
-                activate(origin, registration.token, account, pin)
+                try {
+                    activate(origin, registration.token, account, pin, signInAgain)
+                } catch (e: LoginError.AccountAtOtherAddress) {
+                    withTimeoutOrNull(5_000) { revoked(PendingRevoke(origin.toString(), registration.token, clock(), pin)) }
+                    throw e
+                }
             }
         } finally {
             withContext(NonCancellable) { browserLogin.endSession(origin, tokens.refreshToken, pin) }
@@ -84,8 +96,10 @@ class AccountRepository(
     }
 
     /** Debug sign-in and instrumented tests: an already registered device token. */
-    suspend fun addWithDeviceToken(origin: HttpUrl, deviceToken: String): Account =
-        activate(origin, deviceToken, SyncApi(origin, clients.client(origin, null), FixedTokenSource(deviceToken)).account(), pin = null)
+    suspend fun addWithDeviceToken(origin: HttpUrl, deviceToken: String): Account {
+        val account = SyncApi(origin, clients.client(origin, null), FixedTokenSource(deviceToken)).account()
+        return activate(origin, deviceToken, account, pin = null, signInAgain = account.organizationId)
+    }
 
     suspend fun refreshAccount(key: String): Account? {
         val session = sessions[key] ?: return null
@@ -163,10 +177,14 @@ class AccountRepository(
         e.isAuthFailure
     }
 
-    private suspend fun activate(origin: HttpUrl, token: String, remote: SyncAccount, pin: String?): Account {
+    private fun Account.isElsewhere(origin: HttpUrl, signInAgain: String?) = key != signInAgain && !SyncApi.sameOrigin(this.origin, origin)
+
+    private suspend fun activate(origin: HttpUrl, token: String, remote: SyncAccount, pin: String?, signInAgain: String?): Account {
         val key = remote.organizationId
         var hadProblem = false
         val account = signInMutex.withLock {
+            store.get(key)?.takeIf { it.isElsewhere(origin, signInAgain) }
+                ?.let { throw LoginError.AccountAtOtherAddress(ServerUrl.display(origin), it.title) }
             vault.save(key, token)
             // Session first: whoever sees the account in the store must find its session.
             val existing = sessions[key]
@@ -197,7 +215,8 @@ class AccountRepository(
             scope.launch {
                 try {
                     signInMutex.withLock {
-                        if (tokens.signInRequired) store.update(accountKey) { it.copy(needsSignIn = true) }
+                        // Not for a session that was replaced: the account has moved to another address meanwhile.
+                        if (tokens.signInRequired && sessions[accountKey]?.tokens === tokens) store.update(accountKey) { it.copy(needsSignIn = true) }
                     }
                 } catch (e: IOException) {
                     // Not stored (disk full): the token stays unusable, the next start finds out again.

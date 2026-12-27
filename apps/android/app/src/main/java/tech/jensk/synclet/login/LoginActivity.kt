@@ -27,6 +27,7 @@ import tech.jensk.synclet.ui.theme.SyncletTheme
 class LoginActivity : ComponentActivity() {
     private var prefill by mutableStateOf<String?>(null)
     private var hint by mutableStateOf<String?>(null)
+    private var accountKey by mutableStateOf<String?>(null)
     private val graph get() = (application as SyncletApp).graph
     private val vm: LoginViewModel by viewModels {
         viewModelFactory {
@@ -46,8 +47,11 @@ class LoginActivity : ComponentActivity() {
         takeExtras(intent)
         setContent {
             SyncletTheme {
-                LoginScreen(vm, prefillServer = prefill, loginHint = hint, onOpenBrowser = ::openBrowser, onDone = {
-                    startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                LoginScreen(vm, prefillServer = prefill, loginHint = hint, accountKey = accountKey, onOpenBrowser = ::openBrowser, onDone = { moved ->
+                    startActivity(Intent(this, MainActivity::class.java).addFlags(
+                        // Screens that are still open talk to the old address.
+                        if (moved) Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
+                        else Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
                     finish()
                 })
             }
@@ -73,6 +77,7 @@ class LoginActivity : ComponentActivity() {
         if (intent.data != null) return          // the redirect carries no extras; keep what the screen shows
         prefill = intent.getStringExtra(EXTRA_SERVER)
         hint = intent.getStringExtra(EXTRA_LOGIN_HINT)
+        accountKey = intent.getStringExtra(EXTRA_ACCOUNT)
     }
 
     private fun openBrowser(url: HttpUrl) {
@@ -87,6 +92,8 @@ class LoginActivity : ComponentActivity() {
     companion object {
         const val EXTRA_SERVER = "server"
         const val EXTRA_LOGIN_HINT = "loginHint"
+        /** Key of the account to sign in to again. */
+        const val EXTRA_ACCOUNT = "account"
 
         /**
          * Only Synclet itself can start this (not exported) component; other apps and the browser get in
