@@ -77,6 +77,8 @@ final class FakeServerProtocol: URLProtocol, @unchecked Sendable {
 }
 
 /// In-memory tus 1.0 server (SYNC_API.md §7) plus the few Sync API routes the transfers use.
+/// Checks what the real server checks: the device token, the tus headers, `If-Match`, and name
+/// collisions (`onConflict`, §6.4) with the published, seeded and added files.
 final class FakeTusServer: @unchecked Sendable {
     enum PatchAction {
         /// Handle normally.
@@ -116,7 +118,8 @@ final class FakeTusServer: @unchecked Sendable {
     var networkDown = false
     /// Called for every PATCH with its 1-based number and offset.
     var onPatch: ((_ number: Int, _ offset: Int64) -> PatchAction)?
-    /// Routes not handled by the fake (single-request upload, PUT …).
+    /// Answers everything but tus requests, `GET` of an added file and listings; without it the
+    /// single-request upload and `PUT` content are handled like on the server.
     var fallback: ((RecordedRequest) -> FakeReply)?
 
     init() {
@@ -224,9 +227,19 @@ final class FakeTusServer: @unchecked Sendable {
         }
         let path = request.path
         let tusPrefix = "/api/sync/v1/uploads"
+        guard request.header("Authorization") == "Bearer syd_test" else {
+            lock.unlock()
+            return .response(.error(401, "unauthorized"))
+        }
+        if path.hasPrefix(tusPrefix), request.header("Tus-Resumable") != "1.0.0" {
+            lock.unlock()
+            return text(412, "Tus-Resumable missing\n")
+        }
         if path == tusPrefix, request.method == "POST" {
             defer { lock.unlock() }
-            let length = Int64(request.header("Upload-Length") ?? "") ?? -1
+            guard let length = Int64(request.header("Upload-Length") ?? ""), length >= 0 else {
+                return text(400, "invalid Upload-Length\n")
+            }
             let metadata = Self.decodeMetadata(request.header("Upload-Metadata") ?? "")
             if let itemId = metadata["itemId"] {
                 // Replace (§7): no name/parentId/onConflict; ifMatch must name the current version.
@@ -238,6 +251,8 @@ final class FakeTusServer: @unchecked Sendable {
                 if !skipPostIfMatchCheck, ifMatch != "v\(files[itemId]!.version)" {
                     return .response(.error(412, "conflict", item: fileJSON(itemId)))
                 }
+            } else if metadata["name"]?.isEmpty != false || !["rename", "fail", nil].contains(metadata["onConflict"]) {
+                return .response(.error(400, "invalid_request"))
             }
             nextID += 1
             let id = "u\(nextID)"
@@ -312,10 +327,48 @@ final class FakeTusServer: @unchecked Sendable {
             defer { lock.unlock() }
             return .response(.json(200, #"{"items":[\#(publishedItems.joined(separator: ","))],"nextPageToken":null,"cursor":"1"}"#))
         }
-        let fallback = self.fallback
-        lock.unlock()
-        if let fallback { return fallback(request) }
+        if let fallback {
+            lock.unlock()
+            return fallback(request)
+        }
+        defer { lock.unlock() }
+        return handleSingleRequest(request)
+    }
+
+    /// `POST /items/upload` (§6.4) and `PUT /items/:id/content` (§6.3). Caller holds the lock.
+    private func handleSingleRequest(_ request: RecordedRequest) -> FakeReply {
+        let parts = request.path.split(separator: "/").map(String.init) // api sync v1 items <id> content
+        if request.method == "POST", request.path == "/api/sync/v1/items/upload" {
+            let policy = request.query["onConflict"] ?? "fail"
+            guard let name = request.query["name"], ["fail", "rename"].contains(policy) else {
+                return .response(.error(400, "invalid_request"))
+            }
+            var metadata = ["name": name, "parentId": request.query["parentId"] ?? "root", "onConflict": policy]
+            metadata["modifiedAt"] = request.header("X-Synclet-Modified-At")
+            nextID += 1
+            return complete(Upload(length: Int64(request.body.count), data: request.body, metadata: metadata),
+                            id: "s\(nextID)", status: 201, headers: [:])
+        }
+        if request.method == "PUT", parts.count == 6, parts[5] == "content" {
+            guard let file = files[parts[4]] else { return .response(.error(404, "not_found")) }
+            guard let ifMatch = request.header("If-Match") else { return .response(.error(428, "precondition_required")) }
+            var metadata = ["itemId": parts[4], "modifiedAt": request.header("X-Synclet-Modified-At") ?? ""]
+            metadata["ifMatch"] = ifMatch == "*" ? "v\(file.version)" : ifMatch.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            return complete(Upload(length: Int64(request.body.count), data: request.body, metadata: metadata),
+                            id: "", status: 200, headers: [:])
+        }
         return .response(.empty(500))
+    }
+
+    /// The children of `parentId` by name key (added files live in the root). Caller holds the lock.
+    private func siblings(in parentId: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for json in publishedItems {
+            guard let item = try? JSONDecoder().decode(SyncItem.self, from: Data(json.utf8)), item.parentId == parentId else { continue }
+            result[TransferEngine.nameKey(item.name)] = json
+        }
+        if parentId == "root" { for (id, file) in files { result[TransferEngine.nameKey(file.name)] = fileJSON(id) } }
+        return result
     }
 
     /// Publishes a completed upload (create or replace) and builds the reply. Caller holds the lock.
@@ -337,6 +390,18 @@ final class FakeTusServer: @unchecked Sendable {
             itemID = target
             json = fileJSON(target)
         } else {
+            let siblings = siblings(in: upload.metadata["parentId"] ?? "root")
+            var upload = upload
+            let wanted = upload.metadata["name"] ?? ""
+            if let existing = siblings[TransferEngine.nameKey(wanted)] {
+                // Like a changed `ifMatch`, this drops the upload.
+                if upload.metadata["onConflict"] == "fail" { return .response(.error(409, "name_conflict", item: existing)) }
+                let (base, ext) = ConflictNaming.split(wanted)
+                var number = 2
+                var free: String { "\(base) (\(number))" + (ext.map { ".\($0)" } ?? "") }
+                while siblings[TransferEngine.nameKey(free)] != nil { number += 1 }
+                upload.metadata["name"] = free
+            }
             itemID = "f_\(id)"
             json = publish(upload, id: id)
         }

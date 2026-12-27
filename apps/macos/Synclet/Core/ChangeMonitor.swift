@@ -53,6 +53,9 @@ final class ChangeMonitor {
         /// Fires when the network path becomes satisfied or the Mac wakes.
         var wakeUps: @Sendable () -> AsyncStream<Void>
         var now: @Sendable () -> Date = { Date() }
+        /// Monotonic time and waiting on it (timers, coalescing, backoff).
+        var uptime: @Sendable () -> Duration = { ChangeMonitor.launch.duration(to: .now) }
+        var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
         /// Lifts the system's throttling of `.serverUnreachable` / `.insufficientQuota` items.
         var resolveErrors: @Sendable () async -> Void = {}
         /// The stored spaces changed (the app reloads its account list: pinning settings).
@@ -90,12 +93,16 @@ final class ChangeMonitor {
     /// Reopens a stream that ended by itself.
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectAttempt = 0
-    @ObservationIgnored private var lastWorkingSetSignal: ContinuousClock.Instant?
+    /// ``Dependencies/uptime`` of the last working-set signal.
+    @ObservationIgnored private var lastWorkingSetSignal: Duration?
+    /// Signals and account requests that were started and are not handled yet (tests).
+    @ObservationIgnored private(set) var callsInFlight = 0
     /// Identifies the current stream task (an old task's late signals are ignored).
     @ObservationIgnored private var generation = 0
     /// Errors were signalled as resolved for the current connection (reset when it drops).
     @ObservationIgnored private var resolvedThisConnection = false
 
+    nonisolated private static let launch = ContinuousClock.now
     private static let log = Logger(subsystem: "tech.jensk.synclet", category: "changes")
 
     init(accountKey: String, dependencies: Dependencies, timing: Timing = Timing()) {
@@ -117,9 +124,10 @@ final class ChangeMonitor {
                 self.wake()
             }
         }
+        let sleep = dependencies.sleep
         refreshTask = Task { [weak self, timing] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: timing.accountRefresh)
+                try? await sleep(timing.accountRefresh)
                 guard !Task.isCancelled, let self else { return }
                 if self.state != .authFailed { await self.refreshAccount(periodic: true) }
             }
@@ -241,8 +249,9 @@ final class ChangeMonitor {
         reconnectAttempt += 1
         let delay = min(timing.reconnectMax, timing.reconnectBase * (1 << exponent))
         reconnectTask?.cancel()
+        let sleep = dependencies.sleep
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(for: delay)
+            try? await sleep(delay)
             guard !Task.isCancelled, let self, self.isRunning, self.state == .offline else { return }
             self.reconnectTask = nil
             self.connect()
@@ -261,10 +270,10 @@ final class ChangeMonitor {
         // Fallback polling runs exactly while the stream is not connected (and sign-in is fine).
         let wantsFallback = isRunning && (newState == .connecting || newState == .offline)
         if wantsFallback, fallbackTask == nil {
-            let interval = timing.fallback
+            let interval = timing.fallback, sleep = dependencies.sleep
             fallbackTask = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: interval)
+                    try? await sleep(interval)
                     guard !Task.isCancelled, let self else { return }
                     self.signalWorkingSet()
                 }
@@ -279,12 +288,12 @@ final class ChangeMonitor {
 
     /// Signals `.workingSet`, at most once per `coalesce` (leading edge plus one trailing signal).
     private func signalWorkingSet() {
-        let now = ContinuousClock.now
+        let now = dependencies.uptime()
         if let last = lastWorkingSetSignal, now < last + timing.coalesce {
             guard trailingSignal == nil else { return }
-            let due = last + timing.coalesce
+            let wait = last + timing.coalesce - now, sleep = dependencies.sleep
             trailingSignal = Task { [weak self] in
-                try? await Task.sleep(until: due, clock: .continuous)
+                try? await sleep(wait)
                 guard !Task.isCancelled, let self else { return }
                 self.trailingSignal = nil
                 self.fireWorkingSet()
@@ -295,15 +304,22 @@ final class ChangeMonitor {
     }
 
     private func fireWorkingSet() {
-        lastWorkingSetSignal = ContinuousClock.now
+        lastWorkingSetSignal = dependencies.uptime()
         if state == .connected { lastSync = dependencies.now() }
         let signal = dependencies.signal
-        Task { await signal(.workingSet) }
+        call { await signal(.workingSet) }
     }
 
     private func resolveErrors() {
-        let resolve = dependencies.resolveErrors
-        Task { await resolve() }
+        call(dependencies.resolveErrors)
+    }
+
+    private func call(_ operation: @escaping @Sendable () async -> Void) {
+        callsInFlight += 1
+        Task {
+            await operation()
+            callsInFlight -= 1
+        }
     }
 
     /// `GET /account`; changed spaces are stored, the account list is reloaded, and the root
@@ -311,6 +327,8 @@ final class ChangeMonitor {
     /// anyway). A successful periodic refresh also lifts throttled transient errors (the one
     /// right after `hello` does not: `hello` already did).
     private func refreshAccount(periodic: Bool, event: Bool = false) async {
+        callsInFlight += 1
+        defer { callsInFlight -= 1 }
         do {
             let account = try await dependencies.fetchAccount()
             // Stopped (signed out) or rejected meanwhile: do not touch the account any more.

@@ -74,6 +74,9 @@ public final class BackgroundUploader: NSObject, Sendable {
         var inFlight: Set<String> = []
         /// Current task per entry (for cancel and for dropping stale completions).
         var tasks: [String: URLSessionTask] = [:]
+        /// Started tasks whose completion was not handled yet, and scheduled pumps (``isIdle``).
+        var running: Set<URLSessionTask> = []
+        var pendingPumps = 0
         /// Response bodies per task identifier.
         var bodies: [Int: Data] = [:]
         /// Entries cancelled while in flight; their completions are dropped.
@@ -153,6 +156,12 @@ public final class BackgroundUploader: NSObject, Sendable {
     func invalidate() {
         session.invalidateAndCancel()
     }
+
+    /// Every started request was handled to its end and no pump is scheduled (tests).
+    var isIdle: Bool { state.withLock { $0.running.isEmpty && $0.pendingPumps == 0 } }
+
+    /// Started requests whose completion was not handled yet (tests).
+    var runningTaskCount: Int { state.withLock { $0.running.count } }
 
     /// `timeoutIntervalForResource` of the session (tests).
     var sessionResourceTimeout: TimeInterval {
@@ -427,6 +436,7 @@ public final class BackgroundUploader: NSObject, Sendable {
         if Self.publishes(step, entry), entry.maybePublished != true {
             queue.update(id: entry.id) { $0.maybePublished = true }
         }
+        state.withLock { _ = $0.running.insert(task) }
         task.resume()
     }
 
@@ -713,7 +723,11 @@ public final class BackgroundUploader: NSObject, Sendable {
     }
 
     private func pumpLater() {
-        Task { await self.pump() }
+        state.withLock { $0.pendingPumps += 1 }
+        Task {
+            await self.pump()
+            self.state.withLock { $0.pendingPumps -= 1 }
+        }
     }
 
     // MARK: - Chunk files
@@ -782,6 +796,7 @@ extension BackgroundUploader: URLSessionDataDelegate, URLSessionDownloadDelegate
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         complete(task, error: error)
+        state.withLock { _ = $0.running.remove(task) }
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

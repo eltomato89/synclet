@@ -279,7 +279,7 @@ final class BackgroundUploaderTests: XCTestCase {
         early.resume()
         await waitUntil("done") { status(entry.id) == .done }
         XCTAssertEqual(queue.entry(id: entry.id)?.itemId, "f_early")
-        try await Task.sleep(for: .milliseconds(200))
+        await waitUntil("idle") { uploader.isIdle }
         XCTAssertEqual(status(entry.id), .done)
     }
 
@@ -463,7 +463,7 @@ final class BackgroundUploaderTests: XCTestCase {
         XCTAssertNil(queue.entry(id: entry.id))
         XCTAssertFalse(FileManager.default.fileExists(atPath: queue.fileURL(for: entry.id).path))
         HoldingURLProtocol.releaseAll()
-        try await Task.sleep(for: .milliseconds(200))
+        await waitUntil("idle") { uploader.isIdle }
         XCTAssertNil(queue.entry(id: entry.id), "a late completion must not resurrect the entry")
         XCTAssertFalse(changes.all.contains { $0.id == entry.id && $0.status != .uploading })
     }
@@ -473,8 +473,8 @@ final class BackgroundUploaderTests: XCTestCase {
         let entries = try (1...3).map { try enqueueSmall(name: "f\($0).txt") }
         await uploader.pump()
         await uploader.pump()
+        XCTAssertEqual(uploader.runningTaskCount, 2)
         await waitUntil("two in flight") { HoldingURLProtocol.count == 2 }
-        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(HoldingURLProtocol.count, 2)
         XCTAssertEqual(entries.compactMap { status($0.id) }.filter { $0 == .uploading }.count, 2)
         await waitUntil("all done") {
@@ -489,7 +489,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let entry = try enqueueSmall()
         uploader.pause()
         await uploader.pump()
-        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(uploader.isIdle, "nothing started")
         XCTAssertEqual(status(entry.id), .waiting)
         XCTAssertTrue(MockURLProtocol.requests.isEmpty)
 
@@ -525,7 +525,7 @@ final class BackgroundUploaderTests: XCTestCase {
         XCTAssertNil(yielded.leaseUntil)
         XCTAssertEqual(yielded.attempts, 0, "no attempt counted")
         await uploader.pump()
-        try await Task.sleep(for: .milliseconds(100))
+        await waitUntil("idle") { uploader.isIdle }
         XCTAssertEqual(status(entry.id), .waiting, "paused after yielding")
 
         MockURLProtocol.reset(RenamingServer().handle)
@@ -534,7 +534,7 @@ final class BackgroundUploaderTests: XCTestCase {
         await other.pump()
         await waitUntil("done by the other uploader") { status(entry.id) == .done }
         HoldingURLProtocol.releaseAll()
-        try await Task.sleep(for: .milliseconds(200))
+        await waitUntil("both idle") { uploader.isIdle && other.isIdle }
         XCTAssertEqual(status(entry.id), .done)
     }
 
@@ -565,7 +565,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let entry = try enqueueSmall()
         markUploading(entry.id, owner: "tech.jensk.synclet.upload.share", leaseUntil: clock.now.addingTimeInterval(300))
         await uploader.pump()
-        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(uploader.isIdle, "nothing started")
         let e = try XCTUnwrap(queue.entry(id: entry.id))
         XCTAssertEqual(e.status, .uploading)
         XCTAssertEqual(e.owner, "tech.jensk.synclet.upload.share")
@@ -621,7 +621,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let otherLease = clock.now.addingTimeInterval(600)
         queue.update(id: entry.id) { e in e.owner = other; e.leaseUntil = otherLease; e.tusOffset = 1234 }
         HoldingURLProtocol.releaseAll()
-        try await Task.sleep(for: .milliseconds(300))
+        await waitUntil("idle") { uploader.isIdle }
 
         let e = try XCTUnwrap(queue.entry(id: entry.id))
         XCTAssertEqual(e.status, .uploading)
@@ -689,7 +689,7 @@ final class BackgroundUploaderTests: XCTestCase {
 
         clock.advance(11 * 60)
         await uploader.pump()
-        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(uploader.isIdle, "nothing started")
         XCTAssertEqual(queue.entry(id: entry.id)?.owner, Self.shareIdentifier, "taken over after 11 min")
         XCTAssertTrue(MockURLProtocol.requests.isEmpty)
 
@@ -697,7 +697,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let later = makeUploader(MockURLProtocol.self, identifier: "tech.jensk.synclet.upload.app")
         defer { later.invalidate() }
         await later.pump()
-        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(later.isIdle, "nothing started")
         XCTAssertEqual(queue.entry(id: entry.id)?.owner, Self.shareIdentifier, "taken over within the resource timeout")
         XCTAssertTrue(MockURLProtocol.requests.isEmpty)
 
@@ -729,7 +729,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let uploads = dir.appending(path: "uploads")
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: uploads.path)
         HoldingURLProtocol.releaseAll()
-        try await Task.sleep(for: .milliseconds(300))
+        await waitUntil("idle") { uploader.isIdle }
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: uploads.path)
         XCTAssertEqual(status(entry.id), .uploading, "the write failed")
         XCTAssertTrue(FileManager.default.fileExists(atPath: queue.fileURL(for: entry.id).path), "copy kept")
@@ -750,7 +750,8 @@ final class BackgroundUploaderTests: XCTestCase {
         uploader.urlSession(URLSession.shared, task: task, didCompleteWithError: nil)
         let calls = Count()
         uploader.handleBackgroundEvents { calls.bump() }
-        try await Task.sleep(for: .milliseconds(300))
+        // The handler is called through the main queue: whatever was queued before this block has run.
+        await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
         XCTAssertEqual(calls.value, 0, "called for a delivery that had not finished")
         uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
         await waitUntil("called") { calls.value == 1 }
@@ -767,7 +768,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let claimed = try enqueueSmall(name: "c.txt")
         markUploading(claimed.id, owner: Self.shareIdentifier, leaseUntil: clock.now.addingTimeInterval(60))
         await uploader.pump()
-        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertTrue(uploader.isIdle, "nothing started")
         XCTAssertTrue(MockURLProtocol.requests.isEmpty)
         XCTAssertEqual(status(waiting.id), .waiting)
         XCTAssertEqual(queue.entry(id: claimed.id)?.owner, Self.shareIdentifier)
@@ -786,7 +787,7 @@ final class BackgroundUploaderTests: XCTestCase {
         uploader.enterDrainOnly()
         HoldingURLProtocol.releaseAll()
         await waitUntil("handed back") { status(entry.id) == .waiting }
-        try await Task.sleep(for: .milliseconds(200))
+        await waitUntil("idle") { uploader.isIdle }
         let e = try XCTUnwrap(queue.entry(id: entry.id))
         XCTAssertNil(e.owner)
         XCTAssertNil(e.leaseUntil)
