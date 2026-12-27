@@ -125,6 +125,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     /// <summary>Ids of pinned files whose content the platform must fetch (it skips the ones it already holds).</summary>
     public event Action<IReadOnlyList<string>>? ContentNeeded;
 
+    /// <summary>The event stream is connected (again): what failed because the server was away can be tried now.</summary>
+    public event Action? Connected;
+
     /// <summary>An upload finished; the mirror already holds <see cref="UploadResult.Item"/>.</summary>
     public event Action<UploadResult>? UploadCompleted;
 
@@ -510,6 +513,14 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
                 SetConnected(true);
                 Request(account: true, allSpaces: true);
                 _uploads.RetryNow();
+                try
+                {
+                    Connected?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    AddProblem(null, "host_callback", ex.Message);
+                }
                 break;
             case SyncEvent.Changes c:
                 if (_db.GetCursor(c.Space) != c.Cursor) Request(space: c.Space);
