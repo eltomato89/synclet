@@ -753,6 +753,8 @@
       "userTaken": "That username or email address is already in use.",
       "folderTaken": "This folder already belongs to a user.",
       "folderMissing": "This folder doesn't exist in the data directory anymore. Reload the list and pick another one.",
+      "folderExists": "A folder with this name already exists in the data directory. Turn on “Use an existing folder” to take it over.",
+      "folderNotReal": "The entry with this name in the data directory is not a real folder (a file or a symlink).",
       "usernameInvalid": "This name can't be used as a folder name. It can't start with a dot or contain characters like / \\ : * ? @.",
       "dataNotWritable": "The server can't write to the data directory. Check the permissions of the /data volume.",
       "invalid": "The server didn't accept these values. Check the fields and try again.",

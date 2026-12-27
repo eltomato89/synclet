@@ -2,7 +2,7 @@
 
 Admins get an "Admin" entry in the web app with:
 
-- **Users:** create users, change role (admin/user), disable or delete users, reset passwords, adopt an existing, unassigned folder of `SYNCLET_DATA` as a user's folder. The last enabled admin cannot be demoted, disabled or deleted.
+- **Users:** create users, change role (admin/user), disable or delete users, reset passwords, adopt an existing, unassigned folder of `SYNCLET_DATA` as a user's folder (without that option, creating a user whose folder already exists is refused; a symlink is never accepted). The last enabled admin cannot be demoted, disabled or deleted.
 - **Sessions and devices:** per user, list and revoke web sessions and sync devices.
 - **Shares:** all share links of all users; revoke any of them.
 - **Single sign-on:** the OIDC and forward-auth settings described above, including discovery test and the password-login switch.
