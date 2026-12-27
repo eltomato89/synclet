@@ -31,11 +31,9 @@ docker run --rm ${NET[@]+"${NET[@]}"} -e TEST_DATABASE_URL="$URL" -e CI=true -v 
     cd /src && pnpm install --frozen-lockfile >/dev/null
     cd apps/server && pnpm prisma generate >/dev/null && pnpm test"
 ' 2>&1 | tee "$LOG"
-if grep -q 'skipped on case-insensitive FS' "$LOG"; then
-  echo "FAIL: case-sensitive tests were skipped" >&2; exit 1
-fi
-if grep -q 'skipped (missing' "$LOG"; then
-  echo "FAIL: tool-dependent tests were skipped:" >&2; grep 'skipped (missing' "$LOG" >&2; exit 1
+# With CI=true such a test fails by itself (apps/server/test/skip.ts); this catches one that got around it.
+if grep -q 'SKIPPED-ENV:' "$LOG"; then
+  echo "FAIL: tests were skipped because of the environment:" >&2; grep 'SKIPPED-ENV:' "$LOG" >&2; exit 1
 fi
 if grep -Eq '^(Tests|Test Suites):.* skipped' "$LOG"; then
   echo "FAIL: tests were skipped:" >&2; grep -E '^(Tests|Test Suites):' "$LOG" >&2; exit 1

@@ -3,6 +3,7 @@ import fsp, { chmod, link, mkdir, readdir, readFile, rename, rm, stat, symlink, 
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 import { AuthService } from '../auth/auth.service';
 import type { AppConfig } from '../config';
 import type { IndexSpace, IndexUser } from '../common/types';
@@ -14,7 +15,6 @@ import { TrashService } from '../trash/trash.service';
 import { VersionsService } from './versions.service';
 
 const body = (s: string | Buffer) => Readable.from([Buffer.from(s)]);
-const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
 
 /** Every entry below `dir` (relative paths), recursively. */
 async function walk(dir: string, rel = ''): Promise<string[]> {
@@ -250,7 +250,8 @@ describe('Versions', () => {
       expect(await rows()).toEqual([]);
     });
 
-    (isRoot ? it.skip : it)('capture failure with a read-only versions dir aborts the replace (no temp left)', async () => {
+    it('capture failure with a read-only versions dir aborts the replace (no temp left)', async () => {
+      if (isRoot()) return skipForEnvironment('running as root: read-only versions dir');
       const f = await files.upload(space, null, 'safe.txt', body('precious'), {});
       await mkdir(versionsDir(), { recursive: true });
       await chmod(versionsDir(), 0o555);

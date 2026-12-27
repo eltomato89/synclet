@@ -1,6 +1,7 @@
 import { chmod, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 import { AuthService } from './auth.service';
 import { RateLimiter, RateLimits } from './rate-limit';
 
@@ -151,12 +152,12 @@ describe('auth hardening', () => {
     expect((await setup()).statusCode).toBe(201);
   });
 
-  const isRoot = () => process.getuid?.() === 0;
-
   it('unwritable data root: 500 data folder not writable, no user, retry works', async () => {
     await chmod(ctx.config.dataRoot, 0o500);
     try {
-      if (!isRoot()) {
+      if (isRoot()) {
+        skipForEnvironment('running as root: unwritable data folder');
+      } else {
         const res = await setup();
         expect(res.statusCode).toBe(500);
         expect(res.json()).toMatchObject({ code: 'invalid_request' });
@@ -175,7 +176,9 @@ describe('auth hardening', () => {
     await mkdir(dir);
     await chmod(dir, 0o500);
     try {
-      if (!isRoot()) {
+      if (isRoot()) {
+        skipForEnvironment('running as root: unwritable data folder');
+      } else {
         expect((await setup()).statusCode).toBe(500);
         expect(await ctx.prisma.user.count()).toBe(0);
       }
