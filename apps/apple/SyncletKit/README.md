@@ -1,7 +1,7 @@
 # SyncletKit
 
 Portable core of the native Synclet clients: the macOS menu bar app and File Provider
-extension (`apps/macos`, Phase 2) and later iOS (Phase 3).
+extension (`apps/macos`) and the iOS app with its extensions (`apps/ios`).
 
 Implements the Synclet Sync API (`docs/sync/SYNC_API.md`).
 

@@ -5,7 +5,7 @@ options:
   deploymentTarget:
     macOS: "26.0"
 packages:
-  # Shared core with the later iOS app (Sync API client, credentials, accounts,
+  # Shared core with the iOS app (Sync API client, credentials, accounts,
   # File Provider base class). Not changed from this project.
   SyncletKit:
     path: ../apple/SyncletKit
