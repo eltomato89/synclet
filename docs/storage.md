@@ -23,7 +23,7 @@ The `worker` service runs the same image in the worker role (`SYNCLET_ROLE=worke
 Besides the files you upload, rename, move or delete through Synclet, only two kinds of short-lived entries ever appear in a user folder:
 
 - `.synclet-tmp-<id>`: an upload or replacement in progress. It is renamed onto the final name when complete. Leftovers from a crash are removed at the next start.
-- `.synclet-trash-<id>`: an item you just deleted, while it is being moved into the trash in `SYNCLET_META`. It disappears when the move finishes. After a crash, the next start completes the move (or puts the item back if the delete never committed).
+- `.synclet-trash-<id>`: an item you just deleted, while it is being moved into the trash in `SYNCLET_META`. It disappears when the move finishes. If the move fails (for example because `SYNCLET_META` is full), the server repeats it with growing pauses (10 minutes up to a day); until then the item can still be restored or deleted for good. After a crash, the next start completes the move (or puts the item back if the delete never committed).
 
 Both are ignored by the indexer and never synced. These names are reserved: you cannot create files or folders with these prefixes through the app or the sync API. A file you create yourself on the host named `.synclet-tmp-<letters/digits>` directly in a user folder is treated as a crash leftover and removed at startup.
 
