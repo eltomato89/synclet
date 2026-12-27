@@ -1,5 +1,5 @@
 import type { SearchHit, SearchResponse } from '@synclet/shared';
-import { keepPreviousData, useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useInfiniteQuery } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { PERSONAL, spaceIdOfRoot } from '@/features/spaces/useSpaces';
 import { api } from '@/lib/api';
@@ -8,6 +8,8 @@ export const SEARCH_DEBOUNCE_MS = 200;
 /** Server limit for `q` (MAX_QUERY_CHARS). */
 export const MAX_QUERY_LENGTH = 200;
 const PAGE = 30;
+/** The server clamps larger offsets to this value, which would repeat the same page. */
+const MAX_OFFSET = 10_000;
 
 /** `value`, updated only after it stopped changing for `ms`. */
 export function useDebounced<T>(value: T, ms: number): T {
@@ -20,20 +22,39 @@ export function useDebounced<T>(value: T, ms: number): T {
 }
 
 /** `folderId` limits the search to that subtree; a space root (`r_<uuid>`) to that whole space. */
-export function searchUrl(q: string, folderId: string | null): string {
+export function searchUrl(q: string, folderId: string | null, offset = 0): string {
   const qs = new URLSearchParams({ q, limit: String(PAGE) });
+  if (offset > 0) qs.set('offset', String(offset));
   const space = folderId ? spaceIdOfRoot(folderId) : null;
   if (space && space !== PERSONAL) qs.set('space', space);
   else if (folderId) qs.set('folder', folderId);
   return `/sync/v1/search?${qs.toString()}`;
 }
 
-/** Debounced search; disabled for an empty query. `folderId` limits it to that subtree. */
+/** Offset of the page after `pages`; undefined when every match is loaded (or the server pages no further). */
+export function nextOffset(pages: SearchResponse[]): number | undefined {
+  const last = pages.at(-1);
+  // Count whole pages, not hits: the server drops a match deleted while it answered, but still counts it in the offset.
+  const offset = pages.length * PAGE;
+  return last && last.hits.length > 0 && offset < last.total && offset <= MAX_OFFSET ? offset : undefined;
+}
+
+/** All pages as one response. A match that moved to a later page between two requests is listed once. */
+export function mergePages(pages: SearchResponse[]): SearchResponse {
+  const byId = new Map<string, SearchHit>();
+  for (const h of pages.flatMap((p) => p.hits)) if (!byId.has(h.item.id)) byId.set(h.item.id, h);
+  return { hits: [...byId.values()], total: pages.at(-1)?.total ?? 0 };
+}
+
+/** Debounced, paged search; disabled for an empty query. `folderId` limits it to that subtree. */
 export function useSearch(query: string, folderId: string | null) {
   const q = useDebounced(query.trim().slice(0, MAX_QUERY_LENGTH), SEARCH_DEBOUNCE_MS);
-  const result = useQuery({
+  const result = useInfiniteQuery({
     queryKey: ['search', q, folderId],
-    queryFn: ({ signal }) => api<SearchResponse>(searchUrl(q, folderId), { signal }),
+    queryFn: ({ pageParam, signal }) => api<SearchResponse>(searchUrl(q, folderId, pageParam), { signal }),
+    initialPageParam: 0,
+    getNextPageParam: (_last, pages) => nextOffset(pages),
+    select: (d) => mergePages(d.pages),
     enabled: q.length > 0,
     // Keep showing the previous hits while the next query runs (no flicker while typing).
     placeholderData: keepPreviousData,

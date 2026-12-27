@@ -143,6 +143,62 @@ describe('CommandPalette', () => {
     expect(await screen.findByText('Search didn’t work')).toBeInTheDocument();
   });
 
+  describe('with more matches than one page', () => {
+    const first = [
+      ...Array.from({ length: 28 }, (_, i) => hit(item(`f_n${i}`, `Rechnung ${i}.pdf`), 'name')),
+      hit(item('f_c0', 'c0.txt'), 'content'), hit(item('f_c1', 'c1.txt'), 'content'),
+    ];
+    const second = [hit(item('f_late', 'Rechnung spät.pdf'), 'name'), hit(item('f_c2', 'c2.txt'), 'content')];
+
+    function setupPaged(more: () => Promise<SearchResponse> = async () => ({ hits: second, total: 32 })) {
+      const r = setup(async () => ({ hits: first, total: 32 }));
+      r.api.mockImplementation(async (path) => (path.includes('offset=30') ? more() : { hits: first, total: 32 }));
+      fireEvent.change(r.input, { target: { value: 'rechnung' } });
+      return r;
+    }
+
+    it('loads the next page and continues on its first match', async () => {
+      const { api, input } = setupPaged();
+      const button = await screen.findByRole('button', { name: 'Load more' });
+      expect(button.closest('[role="listbox"]')).toBeNull(); // a listbox may only contain options
+      expect(screen.getByText('30 of 32 matches')).toBeInTheDocument();
+      button.focus();
+      fireEvent.click(button);
+      await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(32));
+      expect(api).toHaveBeenCalledWith('/sync/v1/search?q=rechnung&limit=30&offset=30', expect.anything());
+      expect(screen.getByText('32 matches')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+      // The button is gone: the keyboard goes on in the list, at the first new match.
+      expect(input).toHaveFocus();
+      expect(activeOption(input)).toHaveTextContent('Rechnung spät.pdf');
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(activeOption(input)).toHaveTextContent('c0.txt');
+    });
+
+    it('keeps the loaded matches when the next page fails and retries it', async () => {
+      let fail = true;
+      setupPaged(async () => {
+        if (fail) throw new apiMod.ApiError(0, 'network', 'offline');
+        return { hits: second, total: 32 };
+      });
+      fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+      const retry = await screen.findByRole('button', { name: 'Try again' });
+      expect(screen.getAllByRole('option')).toHaveLength(30);
+      fail = false;
+      fireEvent.click(retry);
+      await waitFor(() => expect(screen.getAllByRole('option')).toHaveLength(32));
+    });
+
+    it('starts a new query on its first match, not on the one selected before', async () => {
+      const { input } = setupPaged();
+      await screen.findByRole('button', { name: 'Load more' });
+      fireEvent.keyDown(input, { key: 'ArrowDown' });
+      expect(activeOption(input)).toHaveTextContent('Rechnung 1.pdf');
+      fireEvent.change(input, { target: { value: 'rechnung x' } });
+      await waitFor(() => expect(activeOption(input)).toHaveTextContent('Rechnung 0.pdf'));
+    });
+  });
+
   it('limits the search to the current folder when asked', async () => {
     const { input, api } = setup(undefined, { id: 'd_cur', name: 'Fotos' });
     fireEvent.click(screen.getByRole('button', { name: '“Fotos”' }));
