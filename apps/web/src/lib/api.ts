@@ -7,6 +7,8 @@ const listeners = new Set<(r: AuthResponse | null) => void>();
 
 export function setAccessToken(t: string | null) { accessToken = t; if (!t) session = null; }
 export function getAccessToken() { return accessToken; }
+/** Stores a session obtained by signing in (login, setup), or `null` at its end. */
+export function setSession(r: AuthResponse | null) { session = r; accessToken = r?.accessToken ?? null; }
 /** The last session seen by this tab (from login, setup or refresh), if any. */
 export function getSession() { return session; }
 export function onAuthChange(fn: (r: AuthResponse | null) => void) { listeners.add(fn); return () => listeners.delete(fn); }
@@ -21,8 +23,7 @@ export function isTransientError(e: unknown): e is ApiError {
 }
 
 function emit(r: AuthResponse | null) {
-  session = r;
-  accessToken = r?.accessToken ?? null;
+  setSession(r);
   listeners.forEach((l) => l(r));
 }
 
@@ -47,6 +48,8 @@ channel?.addEventListener('message', (e: MessageEvent<AuthMessage>) => {
   const msg = e.data;
   if (msg?.type === 'login') {
     otherTabLoginAt = Date.now();
+    // No AuthProvider, e.g. on a public share page: this tab must leave the session alone.
+    if (listeners.size === 0) return;
     // A refresh already running may have sent the cookie this login has just replaced: run after it.
     const running: Promise<unknown> = refreshing ?? Promise.resolve();
     void running.catch(() => {}).then(refresh).catch(() => { /* transient: the next request retries */ });

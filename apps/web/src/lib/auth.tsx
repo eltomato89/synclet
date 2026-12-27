@@ -2,7 +2,7 @@ import type { AuthResponse, LoginMethods, PublicUser, SetupStatus } from '@syncl
 import { useQueryClient } from '@tanstack/react-query';
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
-  api, broadcastLogin, broadcastLogout, endSession, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setAccessToken,
+  api, broadcastLogin, broadcastLogout, endSession, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setSession,
 } from './api';
 import { forgetUserData } from './session-teardown';
 
@@ -64,7 +64,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // Before the token is dropped: cancelled uploads still tell the server to discard their data.
     if (userId.current !== null && userId.current !== next) forgetUserData(qc);
     userId.current = next;
-    setAccessToken(r?.accessToken ?? null);
+    setSession(r);
+    // Leaving the app routes and coming back mounts a new provider: it must not see the state before the sign-in.
+    if (r) bootstrap = Promise.resolve('authenticated');
     setUser(r?.user ?? null);
     setStatus(r ? 'authenticated' : 'anonymous');
   }, [qc]);

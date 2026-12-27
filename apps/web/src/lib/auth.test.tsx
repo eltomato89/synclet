@@ -234,6 +234,46 @@ describe('end of a session', () => {
   });
 });
 
+// The 404 page and share pages are outside the provider: going there and back mounts a new one.
+describe('leaving the app routes and coming back', () => {
+  const user = { ...AUTH.user, displayName: 'Kim' };
+  let auth: ReturnType<typeof authMod.useAuth>;
+  function Grab() { auth = authMod.useAuth(); return null; }
+  function mount() {
+    const { wrapper: Wrapper } = testQueryClient();
+    return render(<Wrapper><authMod.AuthProvider><Status /><Grab /></authMod.AuthProvider></Wrapper>);
+  }
+  async function remountedAs(status: string) {
+    cleanup();
+    mount();
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(screen.getByRole('button')).toHaveTextContent(status);
+  }
+
+  it('keeps a user signed in who entered the password', async () => {
+    routeFetch({
+      'GET /api/setup/status': json(200, { needsSetup: false }), 'POST /api/auth/refresh': unauthorized(), 'GET /api/auth/methods': methods(),
+      'POST /api/auth/login': json(200, { ...AUTH, user }), 'POST /api/auth/logout': new Response(null, { status: 204 }),
+    });
+    mount();
+    await screen.findByText('anonymous');
+    await act(() => auth.login('kim', 'pw'));
+    await remountedAs('authenticated');
+    expect(auth.user?.displayName).toBe('Kim');
+    await act(() => auth.logout());
+    await remountedAs('anonymous');
+  });
+
+  it('does not lead back to the setup after it was completed', async () => {
+    routeFetch({ 'GET /api/setup/status': json(200, { needsSetup: true }), 'POST /api/setup': json(200, { ...AUTH, user }) });
+    mount();
+    await screen.findByText('needs-setup');
+    await act(() => auth.completeSetup({ setupToken: 't', username: 'kim', displayName: 'Kim', password: 'pw' }));
+    await remountedAs('authenticated');
+    expect(auth.user?.displayName).toBe('Kim');
+  });
+});
+
 describe('LoginPage', () => {
   it('redirects to /setup while setup is pending', async () => {
     routeFetch({ 'GET /api/setup/status': json(200, { needsSetup: true }), 'GET /api/auth/methods': methods() });
