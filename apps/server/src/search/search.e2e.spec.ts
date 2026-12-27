@@ -151,7 +151,7 @@ describe('search, recent and text preview', () => {
       expect(await search('quarterly -prepare')).toEqual({ hits: [], total: 0 });
     });
 
-    itIfTool('unzip', 'finds a word inside a docx', async () => {
+    it('finds a word inside a docx', async () => {
       const tmp = path.join(ctx.config.metaRoot, 'Angebot.docx');
       await writeOffice(tmp, 'docx', ['Angebot für Gartenarbeiten', 'Gesamtsumme 1200 Euro']);
       await upload('Angebot.docx', await readFile(tmp));
@@ -184,7 +184,7 @@ describe('search, recent and text preview', () => {
       expect(await ctx.prisma.itemText.count({ where: { sha: binItem.sha256! } })).toBe(0);
     });
 
-    itIfTool('unzip', 'an unreadable office file fails its text job without retries', async () => {
+    it('an unreadable office file fails its text job without retries', async () => {
       const f = await upload('broken.docx', 'not a zip at all');
       await drain();
       expect(await ctx.prisma.derivativeJob.findUnique({ where: { sha_kind: { sha: f.sha256!, kind: 'text' } } })).toMatchObject({ status: 'failed', attempts: 1 });

@@ -16,7 +16,7 @@ FROM node:24-bookworm-slim
 # Links the GHCR package to the repository (title, description, version etc. come from the workflow).
 LABEL org.opencontainers.image.source="https://github.com/eltomato89/synclet"
 RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates tini \
-    ffmpeg poppler-utils libheif-examples unzip \
+    ffmpeg poppler-utils libheif-examples \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out /app
