@@ -27,7 +27,7 @@ Synclet turns a folder on your server into a cloud drive you can use from the br
 ## What you get
 
 - **Web app:** upload, browse and search, including the text inside your documents. Previews for photos (HEIC too), videos, PDFs and text. Select many files at once to move, copy or download them as a ZIP.
-- **Apps** for Mac, [iPhone & iPad](https://apps.apple.com/us/app/synclet/id6823623120) and [Android](https://play.google.com/store/apps/details?id=tech.jensk.synclet).
+- **Apps** for Mac, [iPhone & iPad](https://apps.apple.com/us/app/synclet/id6823623120) and [Android](https://play.google.com/store/apps/details?id=tech.jensk.synclet), plus a [Windows app](docs/apps.md#windows-client-preview) as a preview.
 - **Share links** with an optional password and expiry date.
 - **Trash** for 30 days, and optional file versions.
 - **Optional:** edit Office documents in the browser (Euro-Office) and sign in with your identity provider (OIDC or forward-auth).
