@@ -1,6 +1,7 @@
-# The workflows pin their actions to commits; this proposes the updates, all in one pull request a month.
+# Each entry proposes its updates in one pull request a month.
 version: 2
 updates:
+  # The workflows pin their actions to commits.
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -8,3 +9,17 @@ updates:
     groups:
       actions:
         patterns: ['*']
+  # Server, web app and website. Major versions (Prisma, NestJS, TypeScript …) are planned by hand.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 1
+    groups:
+      npm:
+        patterns: ['*']
+    ignore:
+      - dependency-name: '*'
+        update-types: ['version-update:semver-major']

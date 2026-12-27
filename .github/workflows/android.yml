@@ -48,6 +48,7 @@ jobs:
     needs: test # nothing is published unless the checks pass on the tag
     if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || inputs.tag != ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: write # gh release upload
     env:
