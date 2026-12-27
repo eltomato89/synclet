@@ -18,7 +18,7 @@ Sign-in happens in the browser (Custom Tab) on your own server, so SSO works; th
 Two Gradle modules:
 
 - `:core` (Android library, no UI): `core/account` (accounts, token vault), `core/api` (sync API client, tus), `core/auth` (browser login), `core/cache` (listing and file cache), `core/events` (live event stream), `core/layout` (spaces and document IDs), `core/upload` (upload queue and worker logic).
-- `:app` (application): `ui/*` (Compose screens: accounts, browser, preview, recent, search, trash, uploads, settings, share links, more), `login` (browser sign-in), `provider` (DocumentsProvider), `share` (share target), `sync` (background work), plus `AppGraph`, the hand-wired dependency container that `SyncletApp` creates once.
+- `:app` (application): `ui/*` (Compose screens: accounts, browser, preview, recent, search, trash, uploads, settings, share links, more), `login` (browser sign-in), `provider` (DocumentsProvider), `share` (share target), `sync` (live updates while the app is in the foreground, late revocation of signed-out devices), plus `AppGraph`, the hand-wired dependency container that `SyncletApp` creates once.
 
 ## Build
 

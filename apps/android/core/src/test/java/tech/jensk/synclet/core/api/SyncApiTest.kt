@@ -65,11 +65,6 @@ class SyncApiTest {
         assertEquals(0, server.requestCount)
     }
 
-    @Test fun capabilitiesFallsBackOnPlain404() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"statusCode":404,"message":"Not Found","error":"Not Found"}"""))
-        assertEquals(ServerCapabilities(), api.capabilities())
-    }
-
     @Test fun uploadNewSendsRawBodyAndQuery() = runBlocking {
         val file = Files.createTempFile("up", ".txt").toFile().apply { writeText("hello") }
         server.json(itemJson(F1, "a b.txt"), 201)

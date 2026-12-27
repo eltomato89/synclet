@@ -1,5 +1,7 @@
 package tech.jensk.synclet.core.account
 
+import android.util.Log
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -83,7 +85,7 @@ class AccountRepository(
         val remote = session.api.account()
         return store.update(key) {
             it.copy(displayName = remote.displayName, email = remote.email, spaces = remote.spaces,
-                quotaBytes = remote.quotaBytes, usedBytes = remote.usedBytes, maxUploadBytes = remote.maxUploadBytes)
+                quotaBytes = remote.quotaBytes, usedBytes = remote.usedBytes)
         }
     }
 
@@ -97,11 +99,11 @@ class AccountRepository(
                 if (withTimeoutOrNull(5_000) { revoked(revoke) } == true) id?.let { vault.dropPendingRevoke(it) }
                 else if (id != null) onRevokePending()
             }
-            session.tokens.clear()
         }
+        // When one of these fails the account stays listed and the sign-out can be repeated.
         vault.delete(key)
         store.remove(key)
-        sessions.remove(key)
+        sessions.remove(key)?.tokens?.clear()
         try { onSignedOut(key) } finally { onAccountsChanged() }
     }
 
@@ -152,8 +154,13 @@ class AccountRepository(
         lateinit var tokens: AccountTokens
         tokens = AccountTokens(key, token) { accountKey, _ ->
             scope.launch {
-                signInMutex.withLock {
-                    if (tokens.signInRequired) store.update(accountKey) { it.copy(needsSignIn = true) }
+                try {
+                    signInMutex.withLock {
+                        if (tokens.signInRequired) store.update(accountKey) { it.copy(needsSignIn = true) }
+                    }
+                } catch (e: IOException) {
+                    // Not stored (disk full): the token stays unusable, the next start finds out again.
+                    Log.w("SyncletAccounts", "could not store that an account needs a sign-in")
                 }
                 onAccountsChanged()
             }
