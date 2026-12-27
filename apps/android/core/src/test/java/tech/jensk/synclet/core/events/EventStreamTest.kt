@@ -63,6 +63,15 @@ class EventStreamTest {
         assertTrue(sleeps.isEmpty())
     }
 
+    /** The page of a proxy in front of the server says nothing about the token. */
+    @Test fun a401WithoutAnErrorCodeBacksOffAndLeavesTheTokenAlone() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(401).setHeader("Content-Type", "text/html").setBody("<html>"))
+        server.enqueue(sse("event: hello\ndata: {\"cursor\":\"1\"}\n\n"))
+        withTimeout(5_000) { stream().events().first() }
+        assertEquals(60_000L, sleeps.first())
+        assertTrue(tokens.failures.isEmpty())
+    }
+
     @Test fun nonEventStreamResponseBacksOffToMaximum() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(200).setHeader("Content-Type", "text/html").setBody("<html>"))
         server.enqueue(sse("event: hello\ndata: {\"cursor\":\"1\"}\n\n"))

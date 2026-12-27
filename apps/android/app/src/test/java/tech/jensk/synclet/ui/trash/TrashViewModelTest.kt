@@ -1,5 +1,7 @@
 package tech.jensk.synclet.ui.trash
 
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -30,7 +32,7 @@ import tech.jensk.synclet.ui.components.UiMessage
 class TrashViewModelTest {
     @get:Rule val main = MainDispatcherRule()
     private lateinit var server: MockWebServer
-    private val published = mutableListOf<FolderChange>()
+    private val published = CopyOnWriteArrayList<FolderChange>()
 
     @Before fun setUp() { server = MockWebServer().apply { start() } }
     @After fun tearDown() { server.shutdown() }
@@ -71,7 +73,8 @@ class TrashViewModelTest {
         assertEquals("POST", req.method); assertEquals("/api/trash/t1/restore", req.path)
         assertTrue(vm.state.value.entries.isEmpty())
         assertEquals(UiMessage.Text(R.string.trash_restored_renamed, listOf("a (1).txt")), vm.state.value.message)
-        assertTrue(FolderChange.Everything("org") in published)
+        // Published after the message is shown, on the thread of the request.
+        runBlocking { withTimeout(5_000) { while (FolderChange.Everything("org") !in published) delay(5) } }
     }
 
     @Test fun restoreConflictShowsTheServerText() {

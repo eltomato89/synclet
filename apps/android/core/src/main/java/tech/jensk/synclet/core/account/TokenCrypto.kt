@@ -15,7 +15,8 @@ interface TokenCrypto {
 
 /** AES-256-GCM with a non-exportable key in the Android Keystore; blob = 12-byte IV + ciphertext. */
 class KeystoreTokenCrypto(private val alias: String = "synclet.tokens.v1") : TokenCrypto {
-    private fun key(): SecretKey {
+    /** One at a time: a second key generated under the alias would make what the first one encrypted unreadable. */
+    @Synchronized private fun key(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keyStore.getKey(alias, null) as? SecretKey)?.let { return it }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
