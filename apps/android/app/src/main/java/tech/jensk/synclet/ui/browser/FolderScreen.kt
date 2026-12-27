@@ -392,7 +392,7 @@ private fun ItemsPane(
                     ErrorState(context.syncErrorMessage(error), onRetry = vm::refresh)
                 }
             else -> Column(Modifier.fillMaxSize()) {
-                if (error is SyncError.Transport) OfflineBanner(onRetry = vm::refresh)
+                if (error is SyncError.Transport) OfflineBanner(context.syncErrorMessage(error), onRetry = vm::refresh)
                 if (state.items.isEmpty()) {
                     Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                         EmptyState(stringResource(R.string.browser_empty))

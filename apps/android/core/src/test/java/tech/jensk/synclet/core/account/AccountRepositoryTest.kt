@@ -37,6 +37,7 @@ import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
 import tech.jensk.synclet.core.testing.error
 import tech.jensk.synclet.core.testing.json
+import tech.jensk.synclet.core.tls.ServerClients
 
 class AccountRepositoryTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -56,7 +57,7 @@ class AccountRepositoryTest {
     }
     @After fun tearDown() { scope.cancel(); server.shutdown() }
 
-    private fun repo() = AccountRepository(store, vault, OkHttpClient(), BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()),
+    private fun repo() = AccountRepository(store, vault, ServerClients(OkHttpClient()), BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())),
         deviceName = "Pixel 9", installationId = "inst", appVersion = "0.1.5", scope = scope,
         onSignedIn = { signedIn += it }, onSignedOut = { signedOut += it }, onRevokePending = { revokesPending++ })
     private var revokesPending = 0
@@ -194,7 +195,7 @@ class AccountRepositoryTest {
         server.json("""{"device":$deviceJson,"token":"syd_a","account":$accountJson}""", 201)
         server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))
         var changed = 0
-        val repo = AccountRepository(store, vault, OkHttpClient(), BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()),
+        val repo = AccountRepository(store, vault, ServerClients(OkHttpClient()), BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())),
             deviceName = "Pixel 9", installationId = "inst", appVersion = "0.1.5", scope = scope,
             onAccountsChanged = { changed++ }, onSignedOut = { error("boom") })
         repo.load(); repo.completeBrowserLogin(server.url("/"), tokens)

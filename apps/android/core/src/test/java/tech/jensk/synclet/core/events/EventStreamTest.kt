@@ -1,5 +1,11 @@
 package tech.jensk.synclet.core.events
 
+import tech.jensk.synclet.core.testing.sha256
+import tech.jensk.synclet.core.testing.origin
+import tech.jensk.synclet.core.testing.tlsServer
+import tech.jensk.synclet.core.testing.testClients
+import tech.jensk.synclet.core.testing.TestCertificates
+import tech.jensk.synclet.core.api.SyncApi
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.take
@@ -28,7 +34,7 @@ class EventStreamTest {
     @After fun tearDown() = server.shutdown()
 
     private fun stream(client: OkHttpClient = OkHttpClient(), idleTimeoutMs: Long = 70_000) =
-        EventStream(server.api(tokens), client, ReconnectPolicy(random = { 0.5 }),
+        EventStream(server.api(tokens, client), ReconnectPolicy(random = { 0.5 }),
             sleep = { sleeps += it }, uptimeMs = { 0L }, idleTimeoutMs = idleTimeoutMs)
 
     private fun sse(body: String) = MockResponse().setResponseCode(200)
@@ -102,5 +108,20 @@ class EventStreamTest {
         val first = withTimeout(5_000) { stream(client, idleTimeoutMs = 5_000).events().first() }
         assertEquals(SyncEvent.Hello("1", emptyMap()), first)
         assertTrue(sleeps.isEmpty())
+    }
+
+    @Test fun usesTheClientOfTheAccountAsItIsWhenConnecting() = runBlocking {
+        val certificate = TestCertificates.selfSigned()
+        val tls = tlsServer(certificate)
+        try {
+            var pin: String? = null
+            tls.enqueue(sse("event: hello\ndata: {\"cursor\":\"5\",\"cursors\":{}}\n\n"))
+            val stream = EventStream(SyncApi(tls.origin(), tokens) { testClients().client(tls.origin(), pin) }, ReconnectPolicy(),
+                sleep = { assertEquals(0, tls.requestCount); pin = certificate.sha256 })     // refused first, then accepted
+            withTimeout(5_000) { stream.events().first() }
+            assertEquals("Bearer syd_test", tls.takeRequest().getHeader("Authorization"))
+        } finally {
+            tls.shutdown()
+        }
     }
 }

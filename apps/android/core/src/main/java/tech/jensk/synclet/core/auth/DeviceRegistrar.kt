@@ -1,16 +1,18 @@
 package tech.jensk.synclet.core.auth
 
 import okhttp3.HttpUrl
-import okhttp3.OkHttpClient
 import tech.jensk.synclet.core.api.DeviceRegistration
 import tech.jensk.synclet.core.api.FixedTokenSource
 import tech.jensk.synclet.core.api.RegisterDeviceRequest
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.sha256Hex
+import tech.jensk.synclet.core.tls.ServerClients
 
-class DeviceRegistrar(private val client: OkHttpClient) {
-    suspend fun register(origin: HttpUrl, accessToken: String, name: String, installationId: String?, appVersion: String): DeviceRegistration =
-        SyncApi(origin, client, FixedTokenSource(accessToken)).registerDevice(
+class DeviceRegistrar(private val clients: ServerClients) {
+    suspend fun register(
+        origin: HttpUrl, accessToken: String, name: String, installationId: String?, appVersion: String, pin: String? = null,
+    ): DeviceRegistration =
+        SyncApi(origin, clients.client(origin, pin), FixedTokenSource(accessToken)).registerDevice(
             RegisterDeviceRequest(
                 name = truncateUtf16(name.trim().ifEmpty { "Android" }, 100),
                 platform = "android",

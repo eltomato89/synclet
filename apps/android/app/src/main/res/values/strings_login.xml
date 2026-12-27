@@ -6,7 +6,7 @@
     <string name="login_continue">Continue in Browser</string>
     <string name="login_again_notice">Sign in again to reconnect %1$s.</string>
     <string name="login_error_invalid_address">Please enter a valid server address, e.g. files.example.com.</string>
-    <string name="login_error_insecure">Only https:// addresses are allowed.</string>
+    <string name="login_error_insecure">Only https:// addresses are allowed. Self-signed certificates work too: Synclet shows you the certificate to check.</string>
     <string name="login_error_not_synclet">No Synclet server at %1$s</string>
     <string name="login_error_unreachable">%1$s cannot be reached. Check the address and your connection.</string>
     <string name="login_error_state">The sign-in could not be verified. Please try again.</string>

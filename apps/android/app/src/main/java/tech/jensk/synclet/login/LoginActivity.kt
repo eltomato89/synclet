@@ -31,7 +31,7 @@ class LoginActivity : ComponentActivity() {
     private val vm: LoginViewModel by viewModels {
         viewModelFactory {
             initializer {
-                LoginViewModel(ServerCheck(graph.http), BrowserLogin(graph.http), graph.accounts,
+                LoginViewModel(ServerCheck(graph.clients), BrowserLogin(graph.clients), graph.accounts,
                     PendingLoginStore(File(noBackupFilesDir, "pending-login.json")), allowHttp = BuildConfig.DEBUG,
                     ready = { graph.awaitReady() }, workScope = graph.scope)
             }

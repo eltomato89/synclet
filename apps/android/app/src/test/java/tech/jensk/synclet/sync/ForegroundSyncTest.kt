@@ -41,6 +41,7 @@ import tech.jensk.synclet.core.api.SyncJson
 import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.core.events.FolderChange
 import tech.jensk.synclet.provider.ProviderNotifier
+import tech.jensk.synclet.core.tls.ServerClients
 
 private const val D1 = "d_33333333-3333-3333-3333-333333333333"
 private const val F1 = "f_11111111-1111-1111-1111-111111111111"
@@ -96,8 +97,8 @@ class ForegroundSyncTest {
         server.start()
         vault = TokenVault(PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(tmp.root, "t.preferences_pb") }),
             SoftwareTokenCrypto(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()))
-        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, OkHttpClient(),
-            BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()), deviceName = "Pixel 9", installationId = null,
+        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, ServerClients(OkHttpClient()),
+            BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())), deviceName = "Pixel 9", installationId = null,
             appVersion = "0.1.5", scope = scope)
         runBlocking { accounts.load(); accounts.addWithDeviceToken(server.url("/"), "syd_a") }
     }
@@ -108,7 +109,7 @@ class ForegroundSyncTest {
     }
 
     private fun sync(ready: suspend () -> Unit = {}) =
-        ForegroundSync(scope, accounts, OkHttpClient(), listingCache, notifier, pollIntervalMs = 50, ready = ready)
+        ForegroundSync(scope, accounts, listingCache, notifier, pollIntervalMs = 50, ready = ready)
 
     private suspend fun eventually(condition: () -> Boolean) = withTimeout(5_000) { while (!condition()) delay(20) }
 
@@ -156,7 +157,7 @@ class ForegroundSyncTest {
         val store = AccountStore(File(tmp.root, "cold.json"))
         store.upsert(Account.from(server.url("/"), SyncJson.decodeFromString(SyncAccount.serializer(), accountJson), 1))
         vault.save("srv:u1", "syd_a")
-        accounts = AccountRepository(store, vault, OkHttpClient(), BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()),
+        accounts = AccountRepository(store, vault, ServerClients(OkHttpClient()), BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())),
             deviceName = "Pixel 9", installationId = null, appVersion = "0.1.5", scope = scope)
         val ready = CompletableDeferred<Unit>()
         val sync = sync(ready = { ready.await() })

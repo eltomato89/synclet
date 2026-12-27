@@ -14,11 +14,13 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.core.account.AccountRepository
+import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.LoginError
 import tech.jensk.synclet.core.auth.Pkce
 import tech.jensk.synclet.core.auth.ServerCheck
 import tech.jensk.synclet.core.auth.ServerUrl
+import tech.jensk.synclet.core.tls.ServerCertificate
 
 class LoginViewModel(
     private val check: ServerCheck,
@@ -32,26 +34,51 @@ class LoginViewModel(
     /** Where the completion runs; the app scope in production, so leaving the screen cannot cut it short. */
     private val workScope: CoroutineScope? = null,
 ) : ViewModel() {
-    data class State(val busy: Boolean = false, val error: Throwable? = null, val done: Account? = null)
+    /** The server's certificate needs the user's decision; [previous]: SHA-256 of the one accepted before. */
+    data class CertificateQuestion(val input: String, val loginHint: String?, val certificate: ServerCertificate, val previous: String?)
+    data class State(
+        val busy: Boolean = false, val error: Throwable? = null, val done: Account? = null, val question: CertificateQuestion? = null,
+    )
     private val mutableState = MutableStateFlow(State())
     val state: StateFlow<State> = mutableState.asStateFlow()
 
-    /** Checks the server and returns the authorize URL to open in a Custom Tab (null + error on failure). */
-    suspend fun prepare(input: String, loginHint: String?): HttpUrl? {
+    /**
+     * Checks the server and returns the authorize URL to open in a Custom Tab (null + error on failure, null + question
+     * when the user has to decide about the server's certificate).
+     */
+    suspend fun prepare(input: String, loginHint: String?): HttpUrl? = prepare(input, loginHint, null)
+
+    /** The user compared the fingerprint: only exactly this certificate passes from here on. */
+    suspend fun acceptCertificate(question: CertificateQuestion): HttpUrl? =
+        prepare(question.input, question.loginHint, question.certificate.sha256)
+
+    fun declineCertificate() { mutableState.value = State() }
+
+    private suspend fun prepare(input: String, loginHint: String?, accepted: String?): HttpUrl? {
         mutableState.value = State(busy = true)
+        var pin = accepted
         return try {
-            val origin = check.check(ServerUrl.normalize(input, allowHttp))
+            val origin = ServerUrl.normalize(input, allowHttp)
+            if (pin == null) pin = acceptedBefore(origin, loginHint)
+            check.check(origin, pin)
             val pkce = Pkce.create()
-            withContext(Dispatchers.IO) { pending.save(PendingLogin(origin.toString(), pkce.verifier, pkce.state, loginHint, clock())) }
+            withContext(Dispatchers.IO) { pending.save(PendingLogin(origin.toString(), pkce.verifier, pkce.state, loginHint, clock(), pin)) }
             mutableState.value = State()
             login.authorizeUrl(origin, pkce.challenge, pkce.state, loginHint)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: LoginError.UntrustedCertificate) {
+            mutableState.value = State(question = CertificateQuestion(input, loginHint, e.certificate, previous = pin))
+            null
         } catch (e: Exception) {
             mutableState.value = State(error = e)
             null
         }
     }
+
+    /** Signing in again to an account whose certificate was accepted already: not asked again while it stays the same. */
+    private fun acceptedBefore(origin: HttpUrl, loginHint: String?): String? = accounts.accounts.value
+        .firstOrNull { it.username == loginHint && SyncApi.sameOrigin(it.origin, origin) }?.pinnedCertificate
 
     /**
      * The browser came back with synclet://oauth?…. Any app can send such an intent, so one with a wrong
@@ -72,8 +99,8 @@ class LoginViewModel(
                 val origin = p.origin.toHttpUrl()
                 // Before the one-time code is spent: if the app cannot start, nothing is left half signed in.
                 ready()
-                val tokens = login.exchangeCode(origin, code, p.verifier)
-                mutableState.value = State(done = accounts.completeBrowserLogin(origin, tokens))
+                val tokens = login.exchangeCode(origin, code, p.verifier, p.certificate)
+                mutableState.value = State(done = accounts.completeBrowserLogin(origin, tokens, p.certificate))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

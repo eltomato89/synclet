@@ -17,9 +17,9 @@ import kotlinx.serialization.Transient
 import tech.jensk.synclet.core.api.SyncJson
 import tech.jensk.synclet.core.api.shortKey
 
-/** A signed-out device the server does not know about yet. */
+/** A signed-out device the server does not know about yet. [certificate]: the one accepted for [origin], see [Account.pinnedCertificate]. */
 @Serializable
-data class PendingRevoke(val origin: String, val token: String, val since: Long, @Transient val id: String = "")
+data class PendingRevoke(val origin: String, val token: String, val since: Long, val certificate: String? = null, @Transient val id: String = "")
 
 /** Device tokens, encrypted ([TokenCrypto]) and bound to their account (AAD = account key). Create once per process. */
 class TokenVault(private val store: DataStore<Preferences>, private val crypto: TokenCrypto) {

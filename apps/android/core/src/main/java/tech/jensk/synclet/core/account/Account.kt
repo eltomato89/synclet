@@ -5,6 +5,7 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import tech.jensk.synclet.core.api.SyncAccount
 import tech.jensk.synclet.core.api.SyncSpace
+import tech.jensk.synclet.core.tls.ServerCertificate
 
 @Serializable
 data class Account(
@@ -19,6 +20,10 @@ data class Account(
     val usedBytes: Long = 0,
     val needsSignIn: Boolean = false,
     val addedAt: Long = 0,
+    /** SHA-256 of the certificate the user accepted for [origin]; it is good for nothing else. */
+    val pinnedCertificate: String? = null,
+    /** The server shows a certificate that is neither trusted nor accepted: nothing is transferred until the user decided. */
+    val certificateProblem: ServerCertificate? = null,
 ) {
     val origin: HttpUrl get() = serverUrl.toHttpUrl()
     val host: String get() = origin.let { if (it.port == HttpUrl.defaultPort(it.scheme)) it.host else "${it.host}:${it.port}" }

@@ -236,6 +236,11 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
             nextAttemptAt = if (backOff) clock() + delay else null)
     }?.attempts ?: 0
 
+    /** Back to WAITING as if it had not been tried. */
+    suspend fun release(id: String) {
+        update(id) { it.copy(status = UploadStatus.WAITING) }
+    }
+
     suspend fun retry(id: String) {
         update(id) {
             // An app that detached the descriptor may have gone on writing to a kept, possibly incomplete copy.

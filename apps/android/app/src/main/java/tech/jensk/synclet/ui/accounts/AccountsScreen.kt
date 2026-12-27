@@ -3,6 +3,7 @@ package tech.jensk.synclet.ui.accounts
 import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -52,6 +53,7 @@ fun AccountsScreen(graph: AppGraph, onBack: () -> Unit) {
     val selected by vm.selected.collectAsStateWithLifecycle()
     val context = LocalContext.current
     var confirmKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var reviewKey by rememberSaveable { mutableStateOf<String?>(null) }
 
     val snackbar = remember { SnackbarHostState() }
     val error by vm.error.collectAsStateWithLifecycle()
@@ -84,12 +86,21 @@ fun AccountsScreen(graph: AppGraph, onBack: () -> Unit) {
                 ListItem(
                     headlineContent = { Text(account.title) },
                     supportingContent = {
-                        if (account.needsSignIn) {
-                            OutlinedButton(onClick = { signInAgain(context, account) }) {
-                                Text(stringResource(R.string.account_sign_in_required))
+                        Column {
+                            if (account.certificateProblem != null) {
+                                OutlinedButton(onClick = { reviewKey = account.key }) {
+                                    Text(stringResource(R.string.account_check_certificate))
+                                }
+                            } else if (account.needsSignIn) {
+                                OutlinedButton(onClick = { signInAgain(context, account) }) {
+                                    Text(stringResource(R.string.account_sign_in_required))
+                                }
+                            } else {
+                                Text(stringResource(R.string.account_signed_in))
                             }
-                        } else {
-                            Text(stringResource(R.string.account_signed_in))
+                            if (!account.origin.isHttps) {
+                                Text(stringResource(R.string.account_not_encrypted), color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     },
                     leadingContent = {
@@ -104,6 +115,8 @@ fun AccountsScreen(graph: AppGraph, onBack: () -> Unit) {
             }
         }
     }
+
+    CertificateReview(graph, accounts.firstOrNull { it.key == reviewKey }, onClose = { reviewKey = null })
 
     val confirming = confirmKey?.let { key -> accounts.firstOrNull { it.key == key } }
     if (confirming != null) {

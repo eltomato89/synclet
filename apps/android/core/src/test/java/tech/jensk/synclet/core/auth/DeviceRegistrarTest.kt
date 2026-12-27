@@ -11,6 +11,7 @@ import org.junit.Before
 import org.junit.Test
 import tech.jensk.synclet.core.api.sha256Hex
 import tech.jensk.synclet.core.testing.json
+import tech.jensk.synclet.core.tls.ServerClients
 
 class DeviceRegistrarTest {
     private val server = MockWebServer()
@@ -26,7 +27,7 @@ class DeviceRegistrarTest {
             201,
         )
         val installation = DeviceRegistrar.installationId("abc")
-        val registration = DeviceRegistrar(OkHttpClient()).register(server.url("/"), "jwt", "Pixel 9", installation, "0.1.5")
+        val registration = DeviceRegistrar(ServerClients(OkHttpClient())).register(server.url("/"), "jwt", "Pixel 9", installation, "0.1.5")
         val request = server.takeRequest()
         assertEquals("POST", request.method)
         assertEquals("/api/sync/v1/devices", request.path)

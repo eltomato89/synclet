@@ -6,11 +6,13 @@ import tech.jensk.synclet.core.api.ErrorCodes
 import tech.jensk.synclet.core.api.NameRules
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.isAuthFailure
+import tech.jensk.synclet.core.tls.refusedCertificate
 import tech.jensk.synclet.core.upload.UploadFailure
 
 fun isOffline(error: Throwable): Boolean = error is SyncError.Transport
 
 fun Context.syncErrorMessage(error: Throwable): String = when {
+    error.refusedCertificate() != null -> getString(R.string.error_certificate)
     error is SyncError.Transport -> getString(R.string.error_offline)
     error.isAuthFailure -> getString(R.string.error_sign_in_required)
     error is SyncError.Http -> when {

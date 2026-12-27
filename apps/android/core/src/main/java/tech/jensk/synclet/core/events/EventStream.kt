@@ -18,20 +18,21 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import tech.jensk.synclet.core.api.SyncApi
+import tech.jensk.synclet.core.api.SyncHttp
 import tech.jensk.synclet.core.api.SyncJson
 
 /** `GET /sync/v1/events` with reconnect (SYNC_API §5a). Cold: collecting connects, cancelling disconnects. */
 class EventStream(
     private val api: SyncApi,
-    private val client: OkHttpClient,
     private val policy: ReconnectPolicy = ReconnectPolicy(),
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val uptimeMs: () -> Long = { System.nanoTime() / 1_000_000 },
     /** No event or ping (every 25 s) for this long = dead connection (SYNC_API §5a: ~60 s plus margin). */
     private val idleTimeoutMs: Long = 70_000,
 ) {
-    private val streamClient: OkHttpClient =
-        client.newBuilder().readTimeout(idleTimeoutMs, TimeUnit.MILLISECONDS).build()
+    /** Per connection: the account's client changes with the accepted certificate. */
+    private fun streamClient(): OkHttpClient =
+        SyncHttp.sseClient(api.client).newBuilder().readTimeout(idleTimeoutMs, TimeUnit.MILLISECONDS).build()
     private val mutableState = MutableStateFlow(StreamState.IDLE)
     val state: StateFlow<StreamState> = mutableState.asStateFlow()
 
@@ -95,7 +96,7 @@ class EventStream(
                 done.complete(reason)
             }
         }
-        val source = EventSources.createFactory(streamClient).newEventSource(signed.request, listener)
+        val source = EventSources.createFactory(streamClient()).newEventSource(signed.request, listener)
         return try { done.await() } finally { source.cancel() }
     }
 

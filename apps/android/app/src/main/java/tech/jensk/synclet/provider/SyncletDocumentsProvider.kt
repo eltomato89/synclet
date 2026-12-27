@@ -97,7 +97,11 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
             row.add(Root.COLUMN_ROOT_ID, account.key)
             row.add(Root.COLUMN_DOCUMENT_ID, DocumentIds.top(account.key))
             row.add(Root.COLUMN_TITLE, ctx.getString(R.string.app_name))
-            row.add(Root.COLUMN_SUMMARY, if (account.needsSignIn) "${account.title} · ${env.signInRequiredSummary()}" else account.title)
+            row.add(Root.COLUMN_SUMMARY, when {
+                account.needsSignIn -> "${account.title} · ${env.signInRequiredSummary()}"
+                account.certificateProblem != null -> "${account.title} · ${env.certificateSummary()}"
+                else -> account.title
+            })
             row.add(Root.COLUMN_FLAGS, Root.FLAG_SUPPORTS_CREATE or Root.FLAG_SUPPORTS_SEARCH or
                 Root.FLAG_SUPPORTS_RECENTS or Root.FLAG_SUPPORTS_IS_CHILD)
             row.add(Root.COLUMN_ICON, R.mipmap.ic_launcher)
