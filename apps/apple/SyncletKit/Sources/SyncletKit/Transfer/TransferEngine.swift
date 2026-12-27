@@ -312,6 +312,10 @@ public final class TransferEngine: Sendable {
                 case .completed(let item, let fromResponse):
                     return Completion(item: item, fromResponse: fromResponse, matched: false)
                 case .offset(let next):
+                    // Accepted, but nothing arrived (a proxy?): try again later instead of forever.
+                    guard next > offset else {
+                        throw SyncAPIError.transport(.cannotParseResponse, message: "tus: the offset does not advance")
+                    }
                     offset = next
                     busy = 0
                 }

@@ -144,6 +144,7 @@ final class UploadRequestBuilderTests: XCTestCase {
         XCTAssertEqual(interpret(200, ["Upload-Offset": "16777216", "Upload-Length": "41943040"], "", .tusHead),
                        .tusOffset(16 << 20))
         XCTAssertEqual(interpret(204, ["upload-offset": "0"], "", .tusHead), .tusOffset(0))
+        XCTAssertEqual(interpret(204, ["Upload-Offset": "-1"], "", .tusHead), .retry)
         XCTAssertEqual(interpret(200, [:], "", .tusHead), .retry)
     }
 

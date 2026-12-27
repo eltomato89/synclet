@@ -67,6 +67,12 @@ final class RangeDownloaderTests: XCTestCase {
         XCTAssertEqual(sleeps.delays.count, 1)
     }
 
+    func testContentRangeWithImpossibleNumbersIsRefused() {
+        XCTAssertEqual(RangeDownloader.parseContentRange("bytes 5-9/10")?.1, 10)
+        XCTAssertNil(RangeDownloader.parseContentRange("bytes 5-9/-10"))
+        XCTAssertNil(RangeDownloader.parseContentRange("bytes 5-9/4"))
+    }
+
     /// The task is cancelled after the last check, before the request starts: `URLSession` may report the
     /// end before anyone waits for it.
     func testCancellationJustBeforeTheRequestEnds() async throws {

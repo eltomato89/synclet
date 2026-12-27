@@ -496,8 +496,9 @@ public final class BackgroundUploader: NSObject, Sendable {
             result = Self.isOffline(error) ? .offline : .retry
         } else if let answer {
             result = answer
-            if case .tusPatch(_, 0) = tag.step, case .tusOffset = result {
-                // An empty PATCH (publish retry) that did not publish: back off instead of looping.
+            if case .tusPatch(let offset, let length) = tag.step, case .tusOffset(let next) = result, length == 0 || next <= offset {
+                // An empty PATCH (publish retry) that did not publish, or a chunk that did not
+                // arrive: back off instead of looping.
                 return apply(.retry, entryId: tag.entryId, step: tag.step)
             }
         } else {
@@ -777,14 +778,22 @@ public final class BackgroundUploader: NSObject, Sendable {
 // MARK: - URLSession delegate
 
 extension BackgroundUploader: URLSessionDataDelegate, URLSessionDownloadDelegate {
+    /// More of a response is not kept (a proxy's error page can be of any size, the Share extension's
+    /// memory is small). The largest real answer is a page of 500 items.
+    static let maxBody = 4 << 20
+
     /// Background upload tasks deliver their response body here.
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        state.withLock { $0.bodies[dataTask.taskIdentifier, default: Data()].append(data) }
+        state.withLock { s in
+            let have = s.bodies[dataTask.taskIdentifier]?.count ?? 0
+            s.bodies[dataTask.taskIdentifier, default: Data()].append(data.prefix(Self.maxBody - have))
+        }
     }
 
     /// tus create and `HEAD` run as download tasks; their (small) body is read before the file goes away.
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let data = (try? Data(contentsOf: location)) ?? Data()
+        let size = (try? location.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        let data = size > Self.maxBody ? Data() : (try? Data(contentsOf: location)) ?? Data()
         state.withLock { $0.bodies[downloadTask.taskIdentifier] = data }
     }
 
