@@ -1692,6 +1692,75 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Unreadable_items_are_not_deleted_and_are_synced_once_readable()
+    {
+        _view.Items["d1"] = Folder("d1", Root, "Docs");
+        _view.Items["f1"] = File("f1", "d1", "a.txt");
+        _view.Items["f2"] = File("f2", Root, "b.txt");
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/Docs/a.txt", "edited");
+        _fs.Denied.Add($"{Top}/Docs");
+        _fs.Denied.Add($"{Top}/b.txt");
+
+        await _processor.ScanAsync();
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, $"{Top}/b.txt"));
+        await Settle(70);
+
+        Assert.Empty(_actions.Calls);
+        Assert.NotNull(_state.GetByItem("f1"));
+        Assert.Equal([new LocalProblem($"{Top}/Docs", LocalProblemCodes.Unreadable), new LocalProblem($"{Top}/b.txt", LocalProblemCodes.Unreadable)],
+            _problems.OrderBy(p => p.Path, StringComparer.Ordinal));
+
+        var resolved = new List<LocalProblem>();
+        _processor.ProblemResolved += resolved.Add;
+        _fs.Denied.Clear();
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 1);
+
+        Assert.Equal([$"Upload {Top}/Docs/a.txt f1 v1"], _actions.Calls);
+        Assert.Equal(_problems.Order(Comparer<LocalProblem>.Create((a, b) => string.CompareOrdinal(a.Path, b.Path))),
+            resolved.Order(Comparer<LocalProblem>.Create((a, b) => string.CompareOrdinal(a.Path, b.Path))));
+    }
+
+    [Fact]
+    public async Task Rename_to_an_unreadable_place_waits_and_deletes_nothing()
+    {
+        _view.Items["f1"] = File("f1", Root, "a.txt");
+        Start();
+        _fs.Denied.Add($"{Top}/b.txt");
+        Rename($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(70);
+        Assert.Empty(_actions.Calls);
+
+        _fs.Denied.Clear();
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 1);
+        Assert.Equal(["Move f1 - b.txt"], _actions.Calls);
+    }
+
+    [Fact]
+    public async Task Startup_scan_goes_on_after_a_folder_that_cannot_be_listed()
+    {
+        _view.Items["d1"] = Folder("d1", Root, "Docs");
+        _view.Items["f1"] = File("f1", "d1", "a.txt");
+        _view.Items["f2"] = File("f2", Root, "z.txt");
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/Docs/new.txt", "new");
+        _fs.UserWrite($"{Top}/z.txt", "edited");
+        _fs.Unlistable.Add($"{Top}/Docs");
+
+        await _processor.ScanAsync();
+        await Settle(5);
+
+        Assert.Equal([$"Upload {Top}/z.txt f2 v1"], _actions.Calls);
+        Assert.Equal([new LocalProblem($"{Top}/Docs", LocalProblemCodes.Unreadable)], _problems);
+
+        _fs.Unlistable.Clear();
+        await Settle(LocalChangeProcessor.RetryDelay.TotalSeconds + 1);
+        Assert.Equal($"Upload {Top}/Docs/new.txt", _actions.Calls[^1]);
+    }
+
+    [Fact]
     public async Task Root_registered_again_restores_missing_items_and_deletes_nothing_on_the_server()
     {
         Add(Folder("d1", Root, "Docs"));

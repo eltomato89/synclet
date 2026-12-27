@@ -147,11 +147,12 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
     public void Delete(string path)
     {
         var full = _fs.ToFullPath(path);
-        if (Directory.Exists(full))
+        if (WindowsFileSystem.Attributes(full) is not { } attributes) return;
+        if ((attributes & FileAttributes.Directory) != 0)
         {
             Directory.Delete(full, recursive: false);
         }
-        else if (File.Exists(full))
+        else
         {
             SetReadOnlyAttribute(full, false);
             File.Delete(full);
@@ -167,7 +168,8 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
     public bool DeleteIfUnchanged(string path, long mtime, long size)
     {
         var full = _fs.ToFullPath(path);
-        if (!File.Exists(full)) return !Directory.Exists(full);
+        if (WindowsFileSystem.Attributes(full) is not { } found) return true;
+        if ((found & FileAttributes.Directory) != 0) return false;
         using var handle = NativeMethods.OpenExclusiveForDelete(full);
         var (attrs, _) = NativeMethods.GetFileInfo(handle);
         if ((attrs & FileAttributes.Directory) != 0) return false;
@@ -361,7 +363,7 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
 
     // ------------------------------------------------------------ helpers
 
-    private static bool Exists(string full) => File.Exists(full) || Directory.Exists(full);
+    private static bool Exists(string full) => WindowsFileSystem.Attributes(full) is not null;
 
     internal static bool IsDehydratedFull(string full) =>
         File.Exists(full) && (File.GetAttributes(full) & (NativeMethods.RecallOnDataAccess | FileAttributes.Offline)) != 0;

@@ -45,7 +45,7 @@ public sealed class WindowsFileSystem : ILocalFileSystem
     public string? GetItemId(string path)
     {
         var full = ToFullPath(path);
-        return File.Exists(full) || Directory.Exists(full) ? CloudFilesPlaceholders.ReadIdentity(full) : null;
+        return Attributes(full) is not null ? CloudFilesPlaceholders.ReadIdentity(full) : null;
     }
 
     public bool IsOnlineOnly(string path) => CloudFilesPlaceholders.IsDehydratedFull(ToFullPath(path));
@@ -64,16 +64,42 @@ public sealed class WindowsFileSystem : ILocalFileSystem
     {
         if (IsLink(path)) return null;
         var full = ToFullPath(path);
+        if (Attributes(full) is not { } attributes) return null;
+        if ((attributes & FileAttributes.Directory) != 0) return new FileEntry(RelPath.Normalize(path), true, 0, 0);
         var file = new FileInfo(full);
-        if (file.Exists) return new FileEntry(RelPath.Normalize(path), false, file.Length, file.LastWriteTimeUtc.Ticks);
-        return Directory.Exists(full) ? new FileEntry(RelPath.Normalize(path), true, 0, 0) : null;
+        try
+        {
+            return new FileEntry(RelPath.Normalize(path), false, file.Length, file.LastWriteTimeUtc.Ticks);
+        }
+        catch (FileNotFoundException)
+        {
+            return null; // deleted since the check
+        }
+    }
+
+    /// <summary>
+    /// The attributes of the item at an OS path, null when nothing is there. Any other error throws, unlike
+    /// <see cref="File.Exists"/>, which takes "access denied" for "missing".
+    /// </summary>
+    internal static FileAttributes? Attributes(string full)
+    {
+        try
+        {
+            return File.GetAttributes(full);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException
+            || e.HResult == unchecked((int)0x8007007B)) // ERROR_INVALID_NAME: no such item can exist
+        {
+            return null;
+        }
     }
 
     public IReadOnlyList<FileEntry> GetChildren(string folderPath)
     {
         folderPath = RelPath.Normalize(folderPath);
+        if (IsLink(folderPath)) return [];
         var dir = new DirectoryInfo(ToFullPath(folderPath));
-        if (!dir.Exists || IsLink(folderPath)) return [];
+        if (Attributes(dir.FullName) is not { } attributes || (attributes & FileAttributes.Directory) == 0) return [];
         var list = new List<FileEntry>();
         try
         {
