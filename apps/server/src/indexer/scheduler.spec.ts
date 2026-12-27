@@ -20,7 +20,7 @@ describe('SchedulerService', () => {
   it('removes leftover temp files at startup and scans all users', async () => {
     const user = await createTestUser(ctx);
     const root = path.join(ctx.config.dataRoot, user.username);
-    await writeFile(path.join(root, '.synclet-tmp-dead'), 'partial');
+    await writeFile(path.join(root, '.synclet-tmp-00000000000dead0'), 'partial');
     await writeFile(path.join(root, 'real.txt'), 'x');
     const s = ctx.app.get(SchedulerService);
     expect(await s.startupCleanup()).toBe(1);
@@ -49,22 +49,41 @@ describe('SchedulerService', () => {
     const user = await createTestUser(ctx);
     const root = path.join(ctx.config.dataRoot, user.username);
     const outside = await mkdtemp(path.join(os.tmpdir(), 'synclet-outside-'));
-    await writeFile(path.join(outside, '.synclet-tmp-keep'), 'x');
+    await writeFile(path.join(outside, '.synclet-tmp-0000000000000ee9'), 'x');
     await mkdir(path.join(root, 'a', 'b'), { recursive: true });
-    await mkdir(path.join(root, '.synclet-tmp-dir', 'inner'), { recursive: true });
-    await writeFile(path.join(root, '.synclet-tmp-dir', 'inner', 'f'), 'x');
-    await writeFile(path.join(root, 'a', 'b', '.synclet-tmp-deep'), 'x');
-    await writeFile(path.join(root, 'a', '.synclet-tmp-fresh'), 'x');
+    await mkdir(path.join(root, '.synclet-tmp-000000000000d140', 'inner'), { recursive: true });
+    await writeFile(path.join(root, '.synclet-tmp-000000000000d140', 'inner', 'f'), 'x');
+    await writeFile(path.join(root, 'a', 'b', '.synclet-tmp-0000000000deeb00'), 'x');
+    await writeFile(path.join(root, 'a', '.synclet-tmp-000000000f4e5400'), 'x');
     await mkdir(path.join(root, '.synclet-trash-x'));
-    await writeFile(path.join(root, '.synclet-trash-x', '.synclet-tmp-intrash'), 'x');
+    await writeFile(path.join(root, '.synclet-trash-x', '.synclet-tmp-00000000014a5400'), 'x');
     await symlink(outside, path.join(root, 'a', 'link'));
-    await symlink(outside, path.join(root, '.synclet-tmp-link'));
+    await symlink(outside, path.join(root, '.synclet-tmp-0000000000114c00'));
     expect(await ctx.app.get(SchedulerService).startupCleanup()).toBe(3);
-    expect((await readdir(root)).sort()).toEqual(['.synclet-tmp-link', '.synclet-trash-x', 'a']);
+    expect((await readdir(root)).sort()).toEqual(['.synclet-tmp-0000000000114c00', '.synclet-trash-x', 'a']);
     expect((await readdir(path.join(root, 'a'))).sort()).toEqual(['b', 'link']);
-    expect(await readdir(path.join(root, '.synclet-trash-x'))).toEqual(['.synclet-tmp-intrash']);
-    expect(await readdir(outside)).toEqual(['.synclet-tmp-keep']);
+    expect(await readdir(path.join(root, '.synclet-trash-x'))).toEqual(['.synclet-tmp-00000000014a5400']);
+    expect(await readdir(outside)).toEqual(['.synclet-tmp-0000000000000ee9']);
     await rm(outside, { recursive: true, force: true });
+  });
+
+  it('cleanup spares names that only look like temp entries of the server', async () => {
+    const user = await createTestUser(ctx);
+    const nas = await createTestSpace(ctx, 'NAS', 'external');
+    const names = ['.synclet-tmp-backup', '.synclet-tmp-2024', '.synclet-tmp-0A1B2C3D4E5F6A7B', '.synclet-tmp-0a1b2c3d4e5f6a7', '.synclet-tmp-0a1b2c3d4e5f6a7b8'].sort();
+    for (const dir of [path.join(ctx.config.dataRoot, user.username), path.join(ctx.config.dataRoot, user.username, 'a'), path.join(nas.rootPath, 'a')]) {
+      for (const n of names) {
+        await mkdir(path.join(dir, n), { recursive: true });
+        await writeFile(path.join(dir, n, 'mine.txt'), 'x');
+      }
+    }
+    const s = ctx.app.get(SchedulerService);
+    expect(await s.startupCleanup()).toBe(0);
+    expect(await s.deepCleanup(new Date(Date.now() + 1000))).toBe(0);
+    expect(await readdir(path.join(ctx.config.dataRoot, user.username, 'a'))).toEqual(names);
+    expect(await readdir(path.join(nas.rootPath, 'a', names[0]))).toEqual(['mine.txt']);
+    await s.scanAll(); // still ignored, as before
+    expect((await ctx.prisma.item.findMany()).map((i) => i.path)).toEqual(['a', 'a']);
   });
 
   it('scanAll refreshes the watcher user map (disabled users are dropped)', async () => {
@@ -257,7 +276,7 @@ describe('SchedulerService', () => {
 
   it('startup discovers spaces and cleans temp leftovers in team and storage roots', async () => {
     await mkdir(path.join(ctx.config.teamsRoot, 'Familie'));
-    await writeFile(path.join(ctx.config.teamsRoot, 'Familie', '.synclet-tmp-dead'), 'x');
+    await writeFile(path.join(ctx.config.teamsRoot, 'Familie', '.synclet-tmp-00000000000dead0'), 'x');
     await writeFile(path.join(ctx.config.teamsRoot, 'Familie', 'keep.txt'), 'x');
     const s = ctx.app.get(SchedulerService);
     await s.startup();
@@ -269,25 +288,25 @@ describe('SchedulerService', () => {
     const nas = await createTestSpace(ctx, 'NAS', 'external');
     const team = await createTestSpace(ctx, 'Familie');
     await mkdir(path.join(nas.rootPath, 'a', 'b'), { recursive: true });
-    await writeFile(path.join(nas.rootPath, '.synclet-tmp-top'), 'x');
-    await writeFile(path.join(nas.rootPath, 'a', 'b', '.synclet-tmp-deep'), 'x');
+    await writeFile(path.join(nas.rootPath, '.synclet-tmp-0000000000007090'), 'x');
+    await writeFile(path.join(nas.rootPath, 'a', 'b', '.synclet-tmp-0000000000deeb00'), 'x');
     await mkdir(path.join(team.rootPath, 'd'));
-    await writeFile(path.join(team.rootPath, 'd', '.synclet-tmp-deep'), 'x');
+    await writeFile(path.join(team.rootPath, 'd', '.synclet-tmp-0000000000deeb00'), 'x');
     const s = ctx.app.get(SchedulerService);
     expect(await s.startupCleanup()).toBe(1);
     expect(await readdir(nas.rootPath)).toEqual(['a']);
-    expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual(['.synclet-tmp-deep']);
-    expect(await readdir(path.join(team.rootPath, 'd'))).toEqual(['.synclet-tmp-deep']);
+    expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual(['.synclet-tmp-0000000000deeb00']);
+    expect(await readdir(path.join(team.rootPath, 'd'))).toEqual(['.synclet-tmp-0000000000deeb00']);
 
     // Background sweep after listen: only leftovers from before the boot, never an in-flight temp.
     await new Promise((r) => setTimeout(r, 30));
     const bootAt = new Date();
     await new Promise((r) => setTimeout(r, 30));
-    await writeFile(path.join(nas.rootPath, 'a', '.synclet-tmp-inflight'), 'x');
+    await writeFile(path.join(nas.rootPath, 'a', '.synclet-tmp-0000000000f11687'), 'x');
     expect(await s.deepCleanup(bootAt)).toBe(2);
     expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual([]);
     expect(await readdir(path.join(team.rootPath, 'd'))).toEqual([]);
-    expect((await readdir(path.join(nas.rootPath, 'a'))).sort()).toEqual(['.synclet-tmp-inflight', 'b']);
+    expect((await readdir(path.join(nas.rootPath, 'a'))).sort()).toEqual(['.synclet-tmp-0000000000f11687', 'b']);
   });
 
   it('honours a per-space scan interval for periodic cycles', async () => {
