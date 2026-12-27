@@ -113,6 +113,13 @@ public enum ItemMapping {
 
     // MARK: Names
 
+    /// A server name as a file name: no path separators, never empty or a dot name (a space
+    /// can be called "Sales/Marketing"; the system refuses such an item with its whole folder).
+    public static func fileName(_ name: String) -> String {
+        let cleaned = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "\0", with: "")
+        return ["", ".", ".."].contains(cleaned) ? "_" : cleaned
+    }
+
     private static let ignoredExact: Set<String> = [
         ".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems", ".localized",
         "Thumbs.db", "desktop.ini", "$RECYCLE.BIN", "@eaDir", "#recycle", "lost+found",
