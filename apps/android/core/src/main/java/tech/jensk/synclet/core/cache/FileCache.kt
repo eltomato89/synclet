@@ -10,17 +10,23 @@ import kotlinx.coroutines.withContext
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
+import tech.jensk.synclet.core.api.requireSyncId
+import tech.jensk.synclet.core.api.sha256Hex
 import tech.jensk.synclet.core.api.shortKey
 
 /**
  * Opened files: <dir>/<shortKey>/<itemId>/<version>/<name>, LRU by the item directory's mtime, version-bound.
+ * Ids are validated and versions hashed: nothing the server sends can lead out of the item's directory.
  * Used by the app (preview, "open with", share) and by the provider for reads.
  */
 class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30) {
     private val locks = ConcurrentHashMap<String, Mutex>()
 
     private fun accountDir(accountKey: String) = File(dir, shortKey(accountKey))
-    private fun itemDir(accountKey: String, itemId: String) = File(accountDir(accountKey), itemId)
+    private fun itemDir(accountKey: String, itemId: String): File {
+        requireSyncId(itemId)
+        return File(accountDir(accountKey), itemId)
+    }
     private fun versionDir(accountKey: String, item: SyncItem) = File(itemDir(accountKey, item.id), versionKey(item))
     private fun target(accountKey: String, item: SyncItem) = File(versionDir(accountKey, item), safeName(item.name))
 
@@ -80,7 +86,8 @@ class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30) {
     private fun size(entry: File): Long = entry.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
 
     companion object {
-        fun versionKey(item: SyncItem): String = item.contentEtag ?: item.version?.let { "v$it" } ?: item.etag
-        private fun safeName(name: String): String = name.replace('/', '_').replace('\u0000', '_').ifEmpty { "file" }
+        /** Directory name of the version (the etag is an arbitrary string of the server). */
+        fun versionKey(item: SyncItem): String = sha256Hex(item.contentEtag ?: item.version?.let { "v$it" } ?: item.etag)
+        private fun safeName(name: String): String = name.replace('/', '_').replace('\u0000', '_').ifEmpty { "file" }.let { if (it == "." || it == "..") "file" else it }
     }
 }
