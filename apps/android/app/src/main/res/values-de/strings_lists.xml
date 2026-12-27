@@ -27,5 +27,9 @@
     <string name="share_send">Teilen</string>
     <string name="share_revoke">Widerrufen</string>
     <string name="share_password_kept">Ein Passwort ist gesetzt. Zum Ändern ein neues eingeben.</string>
+    <string name="share_password_required">Gib ein Passwort ein oder schalte das Passwort aus.</string>
+    <string name="share_password_too_short">Das Passwort braucht mindestens %1$d Zeichen.</string>
+    <string name="share_password_hint">Mindestens %1$d Zeichen.</string>
+    <string name="share_password_refused">Der Server hat dieses Passwort nicht akzeptiert. Versuche es mit einem längeren.</string>
     <string name="trash_group_unknown">Bereich</string>
 </resources>
