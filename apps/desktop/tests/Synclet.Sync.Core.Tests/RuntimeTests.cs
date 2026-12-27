@@ -153,8 +153,11 @@ public sealed class RuntimeTests : IAsyncDisposable
         await StartAsync(teamRoot);
         _server.AddFile("root", "a.txt");
         _server.AddFile(teamRoot, "b.txt");
+        var connected = 0;
+        _runtime.Connected += () => connected++;
 
         await _events.PushAsync(new SyncEvent.Hello("0", new Dictionary<string, string>()));
+        Assert.Equal(1, connected);
         // The round has ended (Idle after the mirror got both) and the host was told.
         await WaitUntilAsync(() => Has("root", "a.txt") && Has(teamRoot, "b.txt") && _runtime.Status.State == SyncState.Idle
             && _host.Changes.Any(c => c.New?.Name == "a.txt"));
