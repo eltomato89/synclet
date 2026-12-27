@@ -9,6 +9,8 @@ data class PendingLogin(
     val origin: String, val verifier: String, val state: String, val loginHint: String? = null, val createdAt: Long,
     /** SHA-256 of the server certificate the user accepted for this sign-in. */
     val certificate: String? = null,
+    /** Key of the account to sign in to again; null: a new account. */
+    val accountKey: String? = null,
 )
 
 /** PKCE values of a running browser login, kept in `noBackupFilesDir` so a redirect into a new process still completes. */

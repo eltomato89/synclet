@@ -46,7 +46,7 @@ public enum AuthFailureSignal {
         if isStale(started, container: container, key16: key16) { return false }
         if let last = date(of: marker), abs(now.timeIntervalSince(last)) < throttle { return false }
         do {
-            try Data(formatter.string(from: started).utf8).write(to: marker, options: .atomic)
+            try Data(SyncDate.format(started).utf8).write(to: marker, options: .atomic)
         } catch {
             return false
         }
@@ -88,20 +88,6 @@ public enum AuthFailureSignal {
         guard let data = try? Data(contentsOf: marker) else { return nil }
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         // A marker without a readable date still counts (written now-ish).
-        return formatter.date(from: text) ?? plainFormatter.date(from: text) ?? Date(timeIntervalSince1970: 0)
+        return SyncDate.parse(text) ?? Date(timeIntervalSince1970: 0)
     }
-
-    /// Written with milliseconds (compared with the sign-in time).
-    nonisolated(unsafe) private static let formatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
-
-    /// Markers of earlier versions (whole seconds).
-    nonisolated(unsafe) private static let plainFormatter: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
 }

@@ -4,7 +4,7 @@
     <string name="login_server_label">Server address</string>
     <string name="login_server_hint" translatable="false">files.example.com</string>
     <string name="login_continue">Continue in Browser</string>
-    <string name="login_again_notice">Sign in again to reconnect %1$s.</string>
+    <string name="login_again_notice">Sign in again to reconnect %1$s. If the server’s address has changed, enter the new one.</string>
     <string name="login_error_invalid_address">Please enter a valid server address, e.g. files.example.com.</string>
     <string name="login_error_insecure">Only https:// addresses are allowed. Self-signed certificates work too: Synclet shows you the certificate to check.</string>
     <string name="login_error_not_synclet">No Synclet server at %1$s</string>
@@ -13,5 +13,6 @@
     <string name="login_error_denied">The sign-in was refused (%1$s).</string>
     <string name="login_error_expired">The sign-in expired. Please start again.</string>
     <string name="login_error_no_browser">No browser is installed to sign in.</string>
+    <string name="login_error_other_address">%1$s names the account %2$s, which is signed in at another address. If the address of your server has changed, choose “Sign In Again” for that account under Accounts and enter the new address.</string>
     <string name="login_error_generic">Sign-in failed (%1$s).</string>
 </resources>

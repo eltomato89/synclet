@@ -190,4 +190,15 @@ describe('PublicSharePage', () => {
     await vi.waitFor(() => expect(click).toHaveBeenCalled());
     expect((click.mock.contexts[0] as HTMLAnchorElement).getAttribute('href')).toBe(`${BASE}/items/f_t/content?download=1`);
   });
+
+  it('leaves the session alone when the user signs in in another tab', async () => {
+    const urls = mockServer((url) => (url === BASE ? json(200, folderInfo) : url.endsWith('/items') ? json(200, []) : undefined));
+    renderAt(`/s/${TOKEN}`);
+    await screen.findByRole('heading', { name: 'Urlaub 2026' });
+    const otherTab = new BroadcastChannel('synclet-auth');
+    otherTab.postMessage({ type: 'login' });
+    await act(async () => { await new Promise((r) => setTimeout(r, 50)); });
+    otherTab.close();
+    noSessionCalls(urls);
+  });
 });

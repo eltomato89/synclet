@@ -116,7 +116,7 @@ public final class RangeDownloader: Sendable {
         let parts = trimmed.dropFirst(6).split(separator: "/")
         guard parts.count == 2, let total = Int64(parts[1]) else { return nil }
         let range = parts[0].split(separator: "-")
-        guard range.count == 2, let start = Int64(range[0]) else { return nil }
+        guard range.count == 2, let start = Int64(range[0]), total >= start else { return nil }
         return (start, total)
     }
 }

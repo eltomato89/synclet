@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import java.util.concurrent.TimeUnit
@@ -15,6 +16,7 @@ import org.junit.Assert.assertNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -35,6 +37,7 @@ import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncJson
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
+import tech.jensk.synclet.core.auth.LoginError
 import tech.jensk.synclet.core.testing.error
 import tech.jensk.synclet.core.testing.json
 import tech.jensk.synclet.core.tls.ServerClients
@@ -204,6 +207,84 @@ class AccountRepositoryTest {
         runCatching { repo.signOut("srv:u1") }
         assertEquals(before + 1, changed)
         assertNull(store.get("srv:u1"))
+    }
+
+    private suspend fun AccountRepository.signedInAtTheOldAddress(): AccountSession {
+        server.json("""{"device":$deviceJson,"token":"syd_old","account":$accountJson}""", 201)
+        server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))
+        load(); completeBrowserLogin(server.url("/"), tokens)
+        repeat(3) { server.takeRequest() }
+        return session("srv:u1")!!
+    }
+    private suspend fun otherServer(block: suspend (MockWebServer) -> Unit) {
+        val other = MockWebServer().apply { start() }
+        try { block(other) } finally { other.shutdown() }
+    }
+
+    /** Registering would end the stored account's device when both addresses lead to the same server. */
+    @Test fun anAccountOfAnotherAddressIsRefusedBeforeTheDeviceIsRegistered() = runBlocking {
+        val repo = repo(); val session = repo.signedInAtTheOldAddress()
+        otherServer { other ->
+            other.enqueue(MockResponse().setResponseCode(204))
+            val e = runCatching { repo.completeBrowserLogin(other.url("/"), tokens) }.exceptionOrNull() as LoginError.AccountAtOtherAddress
+            assertEquals(store.get("srv:u1")!!.title, e.account)
+            assertEquals("/api/auth/logout", other.takeRequest().path)
+            assertEquals(1, other.requestCount)
+        }
+        assertSame(session, repo.session("srv:u1"))
+        assertEquals("syd_old", vault.load("srv:u1"))
+        assertEquals("syd_old", session.api.currentToken())
+        assertFalse(store.get("srv:u1")!!.needsSignIn)
+        assertEquals(listOf("srv:u1"), signedIn)
+    }
+
+    @Test fun aServerThatNamesTheAccountOnlyAfterTheRegistrationIsRefusedToo() = runBlocking {
+        val repo = repo(); val session = repo.signedInAtTheOldAddress()
+        val stored = store.get("srv:u1")
+        otherServer { other ->
+            other.json("""{"device":$deviceJson,"token":"syd_other","account":$accountJson}""", 201)
+            other.json(accountJson); repeat(2) { other.enqueue(MockResponse().setResponseCode(204)) }
+            val user = tokens.copy(user = tokens.user.copy(id = "someone-else"))
+            assertTrue(runCatching { repo.completeBrowserLogin(other.url("/"), user) }.exceptionOrNull() is LoginError.AccountAtOtherAddress)
+            repeat(2) { other.takeRequest() }
+            val revoke = other.takeRequest()                                     // the device just registered there
+            assertEquals("DELETE Bearer syd_other", "${revoke.method} ${revoke.getHeader("Authorization")}")
+        }
+        assertSame(session, repo.session("srv:u1"))
+        assertEquals("syd_old", vault.load("srv:u1"))
+        assertEquals(stored, store.get("srv:u1"))
+    }
+
+    /** The registration ends the old device, so requests that still run with it are answered with 401 at any moment. */
+    @Test fun signingInAgainMovesTheAccountWhateverTheOldSessionHears() = runBlocking<Unit> {
+        val repo = repo(); val old = repo.signedInAtTheOldAddress()
+        otherServer { other ->
+            other.json("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}""", 201)
+            other.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody(accountJson).setHeadersDelay(500, TimeUnit.MILLISECONDS))
+            other.enqueue(MockResponse().setResponseCode(204))
+            val signIn = async(Dispatchers.IO) { repo.completeBrowserLogin(other.url("/"), tokens, signInAgain = "srv:u1") }
+            repeat(2) { other.takeRequest() }
+            old.tokens.onUnauthorized("syd_old", SyncError.Http(401, "device_revoked", null))
+            withTimeout(5_000) { store.accounts.first { it.single().needsSignIn } }
+            assertEquals("syd_old", vault.load("srv:u1"))                          // nothing is dropped before the new token is there
+            assertTrue(signedOut.isEmpty())
+            val account = signIn.await()
+            assertEquals(other.port, account.origin.port)
+            assertEquals("syd_new", vault.load("srv:u1"))
+            assertEquals("syd_new", repo.session("srv:u1")!!.api.currentToken())
+            assertFalse(store.get("srv:u1")!!.needsSignIn)
+        }
+    }
+
+    @Test fun aLate401OfTheOldAddressDoesNotTouchTheMovedAccount() = runBlocking<Unit> {
+        val repo = repo(); val old = repo.signedInAtTheOldAddress()
+        otherServer { other ->
+            other.json("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}""", 201)
+            other.json(accountJson); other.enqueue(MockResponse().setResponseCode(204))
+            repo.completeBrowserLogin(other.url("/"), tokens, signInAgain = "srv:u1")
+            old.tokens.onUnauthorized("syd_old", SyncError.Http(401, "device_revoked", null))
+            assertNull(withTimeoutOrNull(500) { store.accounts.first { it.single().needsSignIn } })
+        }
     }
 
     /** The store must never publish an account whose session does not exist yet. */

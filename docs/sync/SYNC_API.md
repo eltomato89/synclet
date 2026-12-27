@@ -602,7 +602,7 @@ uploaded with `POST /items/upload?onConflict=rename` into the same folder, named
 
 ### 6.5 ZIP of several items
 
-`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots, duplicates or items inside another listed folder → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards); a user has at most 20 unused tickets, a further one replaces the oldest. It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
+`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots, duplicates or items inside another listed folder → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards); a user has at most 20 unused tickets, a further one replaces the oldest. It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). Too many downloads at once → `503 rate_limited` with `Retry-After`; the link stays valid. File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
 
 ---
 
@@ -765,7 +765,7 @@ folders → `400`) – accepts a download token of the same item (`?dt=`, either
   bytes never change; a new content version has a new `sha256`.
 - `404 not_found` until the background worker produced the thumbnail – and forever for types
   without thumbnails. Thumbnails exist for images (jpg, jpeg, png, gif, webp, avif, heic, heif, tif,
-  tiff, bmp, svg), PDFs and videos (mp4, m4v, mov, webm, mkv), when the server has the needed tools.
+  tiff, svg), PDFs and videos (mp4, m4v, mov, webm, mkv), when the server has the needed tools.
 - `preview.thumbnail` in a `SyncItem` tells whether a thumbnail existed when the item was
   serialized. It turning `true` is not journaled: clients that want a thumbnail poll this route
   with backoff (e.g. after 2 s, 5 s, 15 s, then on the next metadata read).

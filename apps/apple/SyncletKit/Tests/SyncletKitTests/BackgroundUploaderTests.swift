@@ -336,6 +336,35 @@ final class BackgroundUploaderTests: XCTestCase {
         await waitUntil("chunks cleaned") { chunkFiles().isEmpty }
     }
 
+    /// A proxy that swallows the chunk, or a wrong offset: back off like after any other bad answer.
+    func testAnOffsetThatDoesNotAdvanceBacksOff() async throws {
+        let size = Int64(40 << 20)
+        for answer in ["0", "-1"] {
+            MockURLProtocol.reset { request in
+                request.method == "POST" ? .empty(201, headers: ["Location": "/api/sync/v1/uploads/abc"])
+                    : request.method == "PATCH" ? .empty(204, headers: ["Upload-Offset": answer]) : .empty(500)
+            }
+            let entry = try enqueueSparse(size: size)
+            await uploader.pump()
+            await waitUntil("backing off after \(answer)") { status(entry.id) == .waiting }
+            XCTAssertEqual(queue.entry(id: entry.id)?.attempts, 1)
+            XCTAssertEqual(queue.entry(id: entry.id)?.tusOffset, 0)
+            XCTAssertEqual(MockURLProtocol.requests.filter { $0.method == "PATCH" }.count, 1)
+            queue.remove(id: entry.id)
+        }
+    }
+
+    func testAHugeErrorPageIsNotKept() async throws {
+        let page = Data(repeating: 0x20, count: BackgroundUploader.maxBody + 1)
+            + Data(#"{"statusCode":403,"message":"from the end","code":"forbidden"}"#.utf8)
+        MockURLProtocol.reset { _ in .data(403, page) }
+        let entry = try enqueueSmall()
+        await uploader.pump()
+        await waitUntil { status(entry.id) == .failed }
+        XCTAssertEqual(queue.entry(id: entry.id)?.failure, .readOnly)
+        XCTAssertNil(queue.entry(id: entry.id)?.failureMessage)
+    }
+
     func testResumeUsesHeadOffset() async throws {
         let size: Int64 = 40 << 20
         MockURLProtocol.reset(tusHandler(size: size, headOffset: 16 << 20))

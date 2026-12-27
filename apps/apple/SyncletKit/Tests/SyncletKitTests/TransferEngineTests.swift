@@ -119,6 +119,22 @@ final class TransferEngineTests: XCTestCase {
         server.assertRangesContiguous(length: Int64(size))
     }
 
+    func testAnOffsetThatDoesNotAdvanceEndsTheAttempt() async throws {
+        let server = FakeTusServer()
+        let file = patternFile(40 * Self.mib)
+        server.onPatch = { number, _ in number == 2 ? .swallow : number > 2 ? .dropBefore : .proceed }
+        do {
+            _ = try await engine().upload(file: file, newIn: "root", name: "Big.bin", modifiedAt: nil, resumeKey: "k")
+            XCTFail("error expected")
+        } catch let error as SyncAPIError {
+            XCTAssertTrue(error.isTransient)
+        }
+        XCTAssertEqual(server.tusRequests.map(\.method), ["POST", "PATCH", "PATCH"])
+        server.onPatch = nil
+        _ = try await engine().upload(file: file, newIn: "root", name: "Big.bin", modifiedAt: nil, resumeKey: "k")
+        server.assertRangesContiguous(length: Int64(40 * Self.mib))
+    }
+
     func testHead404RestartsFromZero() async throws {
         let server = FakeTusServer()
         let size = 40 * Self.mib

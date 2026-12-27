@@ -16,6 +16,7 @@ import { DerivedStore } from '../derivatives/derived-store';
 import { chooseFolderThumbs, FolderThumbnails } from '../derivatives/folder-thumbnails';
 import { FilesService } from '../files/files.service';
 import { ItemStore } from '../journal/item-store';
+import { pathBelow } from '../journal/subtree-sql';
 import { SpaceAccess, type Role } from '../spaces/space-access.service';
 import { apiSpaceId } from '../spaces/space-ids';
 import { PrismaService } from '../prisma/prisma.service';
@@ -278,7 +279,7 @@ export class SharesService {
       const [row] = await this.prisma.$queryRaw<{ total: bigint | null }[]>`
         SELECT SUM(size)::bigint AS total FROM "Item"
         WHERE "spaceId" = ${share.spaceId}::uuid AND "deletedAt" IS NULL AND type = 'file'
-        AND left(path, char_length(${root.path}) + 1) = ${root.path} || '/'`;
+        AND ${pathBelow(root.path)}`;
       size = Number(row?.total ?? 0n);
     }
     await this.prisma.shareLink.update({ where: { id: share.id }, data: { hits: { increment: 1 } } });
