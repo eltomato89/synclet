@@ -1,5 +1,6 @@
-- Freigabelinks mit leerem Passwort werden nicht mehr ungeschützt erstellt. Passwörter brauchen mindestens 6 Zeichen.
-- Änderungen aus anderen Apps bleiben erhalten, wenn ein Upload scheitert: siehe Mehr → Uploads.
-- Ein fehlgeschlagener Upload hält die anderen nicht mehr auf.
-- Beim Teilen mehrerer Dateien nennt die App nicht lesbare Dateien.
-- Downloads werden auf Vollständigkeit geprüft.
+- Server mit selbst signiertem Zertifikat: Die App zeigt den Fingerabdruck und fragt einmal nach.
+- „Erneut anmelden“ ist immer erreichbar und nimmt eine neue Serveradresse an. Wartende Uploads bleiben erhalten.
+- Dateien, die gerade geladen werden, verschwinden nicht mehr aus dem Zwischenspeicher.
+- Videos und Musik laufen auch mit bestätigtem Zertifikat.
+- Sehr lange PDF-Seiten lassen die App nicht mehr abstürzen.
+- Seltener unnötige Aufforderungen zur Neuanmeldung.
