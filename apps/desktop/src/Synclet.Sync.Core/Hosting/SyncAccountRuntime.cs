@@ -306,6 +306,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     /// <summary>Queues a local change for upload (see <see cref="UploadQueue"/>).</summary>
     public void EnqueueUpload(UploadRequest request) => _uploads.Enqueue(request);
 
+    /// <summary>Drops the queued upload of <paramref name="key"/> (see <see cref="UploadQueue.Cancel"/>).</summary>
+    public void CancelUpload(string key) => _uploads.Cancel(key);
+
     /// <summary>
     /// <c>POST /items</c> (<c>onConflict: fail</c>, a taken name throws <c>409 name_conflict</c>). The new folder is
     /// in the mirror on return and reported to the host before or shortly after it (another thread may be delivering
