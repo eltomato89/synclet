@@ -708,15 +708,7 @@ public final class BackgroundUploader: NSObject, Sendable {
         let target = chunkURL(of: entryId, offset: offset)
         do {
             try fm.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
-            let handle = try FileHandle(forReadingFrom: queue.fileURL(for: entryId))
-            defer { try? handle.close() }
-            try handle.seek(toOffset: UInt64(offset))
-            let data = length > 0 ? (try handle.read(upToCount: Int(length)) ?? Data()) : Data()
-            guard data.count == length else {
-                Log.upload.error("copy shorter than expected")
-                return nil
-            }
-            try data.write(to: target, options: .atomic)
+            try FileBlocks.copy(queue.fileURL(for: entryId), offset: offset, length: length, to: target)
             return target
         } catch {
             Log.upload.error("chunk not written: \(error.localizedDescription, privacy: .public)")

@@ -17,7 +17,7 @@ Sources/SyncletKit/
                  ItemMapping, ErrorMapping, ConflictNaming, ErrorLog (problems for the app's list)
   Transfer/      TransferEngine (≤ 32 MiB single request – POST upload / PUT replace; above tus,
                  replace with itemId + ifMatch),
-                 TusUploader (tus 1.0, 16 MiB chunks), UploadStateStore (resume state),
+                 TusUploader (tus 1.0, 16 MiB chunks sent from a file), UploadStateStore (resume state),
                  RangeDownloader (streamed, resumable downloads)
   Upload/        UploadQueue (app + share extension), BackgroundUploader (background URLSession; after a
                  lost answer it looks for the published file before uploading again)

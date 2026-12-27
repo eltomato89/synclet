@@ -107,7 +107,7 @@ public final class TusUploader: Sendable {
         var request = try await request("POST", endpoint)
         request.setValue(String(length), forHTTPHeaderField: "Upload-Length")
         request.setValue(metadata.headerValue, forHTTPHeaderField: "Upload-Metadata")
-        let (data, http) = try await send(request, body: nil)
+        let (data, http) = try await send(request)
         guard http.statusCode == 201 else { throw SyncAPIClient.error(http, data: data) }
         guard let location = http.value(forHTTPHeaderField: "Location"),
               let url = URL(string: location, relativeTo: api.baseURL)?.absoluteURL else {
@@ -124,7 +124,7 @@ public final class TusUploader: Sendable {
     /// `HEAD <upload>` → current offset and length. `404`/`410` = the upload is gone.
     public func head(_ uploadURL: URL) async throws -> (offset: Int64, length: Int64?) {
         let request = try await request("HEAD", uploadURL)
-        let (data, http) = try await send(request, body: nil)
+        let (data, http) = try await send(request)
         guard http.statusCode == 200 || http.statusCode == 204,
               let offset = http.value(forHTTPHeaderField: "Upload-Offset").flatMap(Int64.init) else {
             throw SyncAPIClient.error(http, data: data)
@@ -132,13 +132,13 @@ public final class TusUploader: Sendable {
         return (offset, http.value(forHTTPHeaderField: "Upload-Length").flatMap(Int64.init))
     }
 
-    /// `PATCH <upload>` with `chunk` at `offset`. An empty chunk at the final offset retries
+    /// `PATCH <upload>` with the content of `chunkFile` at `offset`. An empty chunk at the final offset retries
     /// a publish that failed on the server's side (§7.5).
-    public func patch(_ uploadURL: URL, offset: Int64, chunk: Data) async throws -> TusPatchResult {
+    public func patch(_ uploadURL: URL, offset: Int64, chunkFile: URL) async throws -> TusPatchResult {
         var request = try await request("PATCH", uploadURL)
         request.setValue(String(offset), forHTTPHeaderField: "Upload-Offset")
         request.setValue("application/offset+octet-stream", forHTTPHeaderField: "Content-Type")
-        let (data, http) = try await send(request, body: chunk)
+        let (data, http) = try await send(request, bodyFile: chunkFile)
         switch http.statusCode {
         case 200, 201:
             let published = try await publishedItem(http, data: data)
@@ -156,7 +156,7 @@ public final class TusUploader: Sendable {
     /// `DELETE <upload>` – terminates an unfinished upload (an unknown one counts as done).
     public func terminate(_ uploadURL: URL) async throws {
         let request = try await request("DELETE", uploadURL)
-        let (data, http) = try await send(request, body: nil)
+        let (data, http) = try await send(request)
         guard (200...299).contains(http.statusCode) || http.statusCode == 404 || http.statusCode == 410 else {
             throw SyncAPIClient.error(http, data: data)
         }
@@ -187,10 +187,10 @@ public final class TusUploader: Sendable {
         return request
     }
 
-    private func send(_ request: URLRequest, body: Data?) async throws -> (Data, HTTPURLResponse) {
+    private func send(_ request: URLRequest, bodyFile: URL? = nil) async throws -> (Data, HTTPURLResponse) {
         let (data, response) = try await api.perform {
-            if let body {
-                try await self.api.session.upload(for: request, from: body)
+            if let bodyFile {
+                try await self.api.session.upload(for: request, fromFile: bodyFile)
             } else {
                 try await self.api.session.data(for: request)
             }
