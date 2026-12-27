@@ -1,6 +1,6 @@
 # Synclet for macOS
 
-A menu bar app plus a File Provider extension (`NSFileProviderReplicatedExtension`). Each signed-in account appears in Finder under **Locations** as "Synclet – `<user>@<host>`". Inside it, "My Files" (the personal space) holds your files, which download on demand. The shared core (Sync API client, transfers, live events, pinning, the extension base class) is the Swift package [`apps/apple/SyncletKit`](../apple/SyncletKit), which the later iOS app reuses.
+A menu bar app plus a File Provider extension (`NSFileProviderReplicatedExtension`). Each signed-in account appears in Finder under **Locations** as "Synclet – `<user>@<host>`". Inside it, "My Files" (the personal space) holds your files, which download on demand. The shared core (Sync API client, transfers, live events, pinning, the extension base class) is the Swift package [`apps/apple/SyncletKit`](../apple/SyncletKit), which the [iOS app](../ios) shares.
 
 - **Requirements:** macOS 26 or later; Xcode 26 or later; [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`).
 - **Identifiers:**
@@ -11,7 +11,7 @@ A menu bar app plus a File Provider extension (`NSFileProviderReplicatedExtensio
   - keychain group `JC32M95WLZ.tech.jensk.synclet.shared`
   - URL scheme `synclet://oauth`
   - logger subsystem `tech.jensk.synclet`
-  - version 0.1.0
+  - version: `MARKETING_VERSION` in `project.yml`
 
 ## Layout
 
@@ -20,7 +20,6 @@ A menu bar app plus a File Provider extension (`NSFileProviderReplicatedExtensio
 | `project.yml` | XcodeGen spec. The generated `Synclet.xcodeproj` is committed; regenerate it whenever `project.yml` or the file list changes. |
 | `Synclet/` | Menu bar app: login (`ASWebAuthenticationSession`), accounts, settings (accounts, offline pinning), status menu, change monitor (SSE). |
 | `SyncletFileProvider/` | The extension: a thin subclass of SyncletKit's `SyncletReplicatedExtension`. |
-| `Shared/` | Code compiled into both targets (auth-failure signal, enumerator wrapper). |
 | `SyncletTests/` | App unit tests (hosted by `Synclet.app`). |
 | `build_and_notarize.sh`, `ExportOptions.plist`, `dmg/` | Release build: Developer ID export, notarization, DMG. |
 | `dmg/render-artwork.swift` | Draws the app icon set, the DMG background and the volume icon (`swift dmg/render-artwork.swift`). |
@@ -136,17 +135,11 @@ The script stops with a clear message, and exit code 3, at the notarization step
 
 The DMG window layout is set through Finder (AppleScript). That needs an unlocked GUI session and the Automation permission for your terminal. Without them the script warns, and the DMG still works but has no background or icon positions.
 
-**State on 2026-10-16 (Task 9 run):** the archive builds. The export fails because this Mac has:
-- no Xcode account ("No Accounts")
-- no Developer ID Application certificate (only Apple Development identities)
-- no Developer ID profiles for `tech.jensk.synclet.mac` and `tech.jensk.synclet.mac.fileprovider`
-- no `synclet-notary` profile
-
-Complete the setup above, then run the script again.
+Without a local Developer ID certificate the export uses Xcode's cloud signing, which needs an Xcode account with the Admin or Account Holder role. The DMG itself then stays unsigned, but its notarization ticket is stapled and the app inside is signed. The published `Synclet.dmg` of v0.1.9 is built this way (`xcrun stapler validate` accepts it).
 
 ## Manual end-to-end checklist (Finder)
 
-The automated tests cover SyncletKit against a real server, but not what Finder and macOS do with the extension. None of the following was observed during development, because the Mac's screen was locked. Run these steps at an unlocked Mac.
+The automated tests cover SyncletKit against a real server, but not what Finder and macOS do with the extension. No run of this list is recorded yet. Run these steps at an unlocked Mac, and note the date and the result of each step here.
 
 How to use this list:
 - Each step gives the **expected** result and **what to report if it differs**.
@@ -199,7 +192,7 @@ Some steps decide rulings that are still open. They are marked **(ruling)**.
    - **Expected:**
      - All five fail cleanly: Finder refuses or shows an error. No item is created on the server (web UI unchanged).
      - For (b), the file stays on the Desktop, so nothing is lost.
-     - The menu shows "Letzte Probleme" → "… Hier nicht erlaubt …".
+     - The menu shows "Recent Problems" → "… Not allowed here …".
      - After 1 minute, no item at the root shows a "waiting to sync" / cloud-with-clock badge or a spinner.
    - **Report:**
      - the exact Finder message for each of (a)–(e)
@@ -341,7 +334,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
      - "Recent Problems" shows "<file> – Too large for the server – not uploaded."
      - The account line reads "Error", and the badge is shown. Clicking the entry selects the file.
      - Copying again gives no second entry.
-     - "Liste leeren" empties the section.
+     - "Clear List" empties the section.
    - **Report if different:** the entries shown.
 27. **Two accounts.** The accounts from steps 3 and 26 have the same user name on two servers.
    - **Expected:**
@@ -376,7 +369,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
 29. **Sign out with pending changes.**
    1. Stop the server of step 1 (`docker compose -p <project> stop server`).
    2. Create a file in its "My Files".
-   3. Choose Settings → Konten → "Abmelden…".
+   3. Choose Settings → Accounts → "Sign Out…".
    - **Expected:**
      - The confirmation says: "1 local change has not been uploaded yet. It is kept in a separate folder.", or the generic "Changes that have not been uploaded are kept in a separate folder."
      - After you confirm:
@@ -390,7 +383,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
    2. Start another server whose files folder is on it: `SYNCLET_MACLIVE_DATA_DIR=/Volumes/SyncletFull/files scripts/macos-live-tests.sh --serve`, and sign in to it (the printed address).
    3. Fill the image outside the files folder: `dd if=/dev/zero of=/Volumes/SyncletFull/filler bs=1m` (it stops with "No space left on device").
    4. Copy a 5 MB file and a 40 MB file (tus) into this account's "My Files".
-   - **Expected:** "Letzte Probleme" shows "<file> – Der Speicher des Servers ist voll – neuer Versuch folgt." The files stay pending (cloud icon with an error badge), nothing is lost.
+   - **Expected:** "Recent Problems" shows "<file> – The server's storage is full – will retry later." The files stay pending (cloud icon with an error badge), nothing is lost.
    5. Free the space: `rm /Volumes/SyncletFull/filler`. Note the time.
    - **Expected:** both files upload within about 1 minute, without restarting the app or signing in again, and the server has exactly one copy of each (no "(2)"). The app lifts the system's throttling (`signalErrorResolved` for `.insufficientQuota` and `.serverUnreachable`) on every new SSE connection and after every successful `/account` refresh (every 15 minutes). If nothing happens within 1 minute, wait up to 15 minutes; if it still does not upload, run `docker compose -p <project> restart server` (a new SSE `hello` lifts the throttling as well).
    - **Report:** the time from `rm` until the upload, and which of the three cases it took (by itself within 1 minute, at the 15-minute refresh, only after the server restart). Also report the `transfer` log lines.
@@ -422,7 +415,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
 - **Conflicts** are not merged. The local version becomes a "(Konflikt …)" copy next to the server version.
 - **Pinning** downloads only into macOS's File Provider storage. Free space is managed by macOS, and unpinned files can be evicted.
 - **Distribution.** Only a notarized Developer ID DMG, with no App Store and no auto-update. macOS 26 or later.
-- **Not yet observed in Finder** (see the checklist):
+- **No recorded check in Finder yet** (see the checklist):
   - root-drop behaviour
   - extension enabling
   - resume across `createItem` retries
