@@ -26,6 +26,16 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         public bool Hydrated => IsFolder || PlaceholderId is null || Content is not null;
     }
 
+    /// <summary>Paths whose access is denied, with everything below them.</summary>
+    public HashSet<string> Denied { get; } = new(Comparer);
+    /// <summary>Folders that cannot be listed.</summary>
+    public HashSet<string> Unlistable { get; } = new(Comparer);
+
+    private void CheckAccess(string path)
+    {
+        if (Denied.Any(d => RelPath.IsSameOrDescendant(path, d, StringComparison.OrdinalIgnoreCase))) throw new UnauthorizedAccessException(path);
+    }
+
     private readonly Dictionary<string, Node> _nodes = new(Comparer);
     private long _clock = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks;
 
@@ -102,6 +112,7 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
 
     public FileEntry? GetEntry(string path)
     {
+        CheckAccess(path);
         var n = Find(path);
         return n is null || n.Path.Length == 0 || IsLink(n.Path) ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
     }
@@ -109,10 +120,12 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     public IReadOnlyList<FileEntry> GetChildren(string folderPath)
     {
         folderPath = RelPath.Normalize(folderPath);
+        CheckAccess(folderPath);
+        if (Unlistable.Contains(folderPath)) throw new UnauthorizedAccessException(folderPath);
         return _nodes.Values
             .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath) && !IsLink(n.Path))
             .OrderBy(n => n.Path, StringComparer.Ordinal)
-            .Select(n => GetEntry(n.Path)!)
+            .Select(n => new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime))
             .ToList();
     }
 

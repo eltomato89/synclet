@@ -9,6 +9,8 @@ public sealed record FileEntry(string Path, bool IsFolder, long Size, long Modif
 /// Changes go through <see cref="IPlaceholderProvider"/>.
 /// Links (junctions, symbolic links) may lead out of the sync root, so they and everything reached through them are
 /// not part of it: <see cref="GetEntry"/> and <see cref="GetChildren"/> leave them out.
+/// What cannot be read (access denied, a disk error) throws an <see cref="IOException"/> or
+/// <see cref="UnauthorizedAccessException"/>; it never looks like nothing is there.
 /// </summary>
 public interface ILocalFileSystem
 {
