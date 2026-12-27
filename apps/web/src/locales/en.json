@@ -178,6 +178,7 @@
       "expand": "Expand {{name}}",
       "collapse": "Collapse {{name}}",
       "noSubfolders": "No subfolders",
+      "loadFailed": "Couldn't load the subfolders.",
       "tree": "Destination folder"
     },
     "deleteDialog": {

@@ -178,6 +178,7 @@
       "expand": "{{name}} aufklappen",
       "collapse": "{{name}} zuklappen",
       "noSubfolders": "Keine Unterordner",
+      "loadFailed": "Unterordner konnten nicht geladen werden.",
       "tree": "Zielordner"
     },
     "deleteDialog": {

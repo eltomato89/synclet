@@ -45,7 +45,7 @@ export function DropZone({ enabled, folderName, onPicked, folders = true }: {
       depth.current = 0;
       setActive(false);
       pickedFromDataTransfer(e.dataTransfer, { walk: latest.current.folders }).then(
-        (picked) => { if (picked.files.length || picked.folders.length) latest.current.onPicked(picked); },
+        (picked) => { if (picked.files.length || picked.folders.length || picked.unreadable) latest.current.onPicked(picked); },
         () => { toast.error(latest.current.t('files.folderUpload.readFailed'), { position: 'bottom-center' }); },
       );
     };

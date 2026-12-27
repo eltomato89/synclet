@@ -103,6 +103,7 @@ export function PublicUploadZone({ token, folderId, folderName, onUploaded, onSh
         folderName={folderName}
         onPicked={(p) => {
           if (p.folders.length) toast.info(t('files.drop.foldersUnsupported'), { position: 'bottom-center' });
+          if (p.unreadable) toast.error(t('files.folderUpload.unreadable', { count: p.unreadable }), { position: 'bottom-center' });
           enqueue(p.files.map((f) => f.file));
         }}
       />

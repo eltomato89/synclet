@@ -85,6 +85,37 @@ describe('tree traversal', () => {
     expect(picked.files.find((f) => f.path === 'Urlaub/a.jpg')!.file.name).toBe('a.jpg');
   });
 
+  it('never reads more than eight files and folders at once, however deep the tree is', async () => {
+    let active = 0;
+    let peak = 0;
+    /** Counts a read of the entries API from its call to its answer. */
+    const slow = <T,>(ok: (v: T) => void, v: T) => {
+      peak = Math.max(peak, ++active);
+      setTimeout(() => { active--; ok(v); }, 0);
+    };
+    const file = (name: string) => ({ ...fileEntry(name), file: (ok: (f: File) => void) => slow(ok, new File(['x'], name)) }) as unknown as Entry;
+    const dir = (name: string, children: Entry[]) => ({
+      isFile: false, isDirectory: true, name,
+      createReader: () => { let rest = children; return { readEntries: (ok: (e: Entry[]) => void) => { const b = rest; rest = []; slow(ok, b); } }; },
+    }) as unknown as Entry;
+    const level = (depth: number): Entry[] => Array.from({ length: 5 }, (_, i) => (depth === 1 ? file(`${i}.txt`) : dir(`${i}`, level(depth - 1))));
+
+    const picked = await pickedFromEntries(level(4));
+    expect(peak).toBe(8);
+    expect(picked.files).toHaveLength(5 ** 4);
+    // In the order of the drop, folders before what is in them.
+    expect(picked.files.slice(0, 6).map((f) => f.path)).toEqual(['0/0/0/0.txt', '0/0/0/1.txt', '0/0/0/2.txt', '0/0/0/3.txt', '0/0/0/4.txt', '0/0/1/0.txt']);
+    expect(picked.folders.slice(0, 4)).toEqual(['0', '0/0', '0/0/0', '0/0/1']);
+  });
+
+  it('leaves out an unreadable file when folders are not walked', async () => {
+    const broken = { ...fileEntry('kaputt.txt'), file: (_ok: unknown, fail: (e: Error) => void) => fail(new Error('NotReadableError')) } as unknown as Entry;
+    const dt = { items: [fileEntry('a.txt'), broken, dirEntry('Urlaub', []), fileEntry('b.txt')].map((e) => ({ kind: 'file', webkitGetAsEntry: () => e, getAsFile: () => null })), files: [] } as unknown as DataTransfer;
+    const picked = await pickedFromDataTransfer(dt, { walk: false });
+    expect(picked.files.map((f) => f.path)).toEqual(['a.txt', 'b.txt']);
+    expect(picked).toMatchObject({ folders: ['Urlaub'], unreadable: 1 });
+  });
+
   it('takes the entries of a drop synchronously (they are gone after the event) and walks them', async () => {
     const entries = [dirEntry('Urlaub', [fileEntry('a.jpg')]), fileEntry('lose.txt')];
     let live = true;

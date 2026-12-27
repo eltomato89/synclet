@@ -1,5 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import * as apiMod from '@/lib/api';
 import i18n from '@/lib/i18n';
 import { UploadPanel } from './UploadPanel';
 import { type UploadTransport, UploadQueue } from './uploads';
@@ -45,4 +46,19 @@ it('shows a folder upload as one row with its file count and folder errors', () 
   fireEvent.click(screen.getByRole('button', { name: 'Cancel folder upload' }));
   expect(q.groupSnapshot()).toEqual([]);
   expect(q.snapshot()).toEqual([]);
+});
+
+it('retries an upload that failed as unauthorized even when the session refresh fails', async () => {
+  FakeXHR.instances = [];
+  vi.stubGlobal('XMLHttpRequest', FakeXHR as unknown as typeof XMLHttpRequest);
+  const refresh = vi.spyOn(apiMod, 'refreshSession').mockRejectedValue(new apiMod.ApiError(0, 'network', 'offline'));
+  const q = new UploadQueue(() => 'tok', () => {}, undefined, RAW);
+  render(<UploadPanel queue={q} />);
+  act(() => q.enqueue([new File(['x'], 'a.jpg')], 'd_1'));
+  act(() => { const x = FakeXHR.instances[0]; x.status = 401; x.onload?.(); });
+  expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'unauthorized' });
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Try again' })); });
+  expect(refresh).toHaveBeenCalled();
+  expect(FakeXHR.instances).toHaveLength(2);
+  expect(q.snapshot()[0].status).toBe('uploading');
 });
