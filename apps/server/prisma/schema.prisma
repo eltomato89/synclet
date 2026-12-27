@@ -167,16 +167,21 @@ model Session {
   /// Why the session ended. Refresh-token reuse detection applies only to `rotated` (and to
   /// legacy rows revoked before this column existed, which have none).
   revokedReason SessionRevokeReason?
+  /// First session of the login this one descends from by rotation (null = this one is the first).
+  familyId      String?              @db.Uuid
   userAgent     String?
   createdAt     DateTime             @default(now())
 
   @@index([userId])
+  @@index([familyId])
 }
 
 enum SessionRevokeReason {
   rotated
   admin
   logout
+  /// Ended because another, already rotated token of the user was presented.
+  reuse
 }
 
 model SyncDevice {

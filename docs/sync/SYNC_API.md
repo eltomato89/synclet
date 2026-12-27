@@ -129,7 +129,8 @@ Other routes of the flow (used by the web page, listed for completeness):
   → `{ code }`. A device token is refused with `403 forbidden` (a device token can never be turned
   into a session).
 - `POST /api/auth/app/refresh` `{ refreshToken }` → same body as `/token`, with a **new** refresh
-  token. Refresh tokens rotate: re-using a spent one is treated as theft and revokes **all**
+  token. Refresh tokens rotate: re-using a spent one (more than 10 seconds after its rotation; until then
+  concurrent or repeated refreshes are answered normally) is treated as theft and revokes **all**
   sessions of the user (`401`).
 
 All `/api/auth/app/*` routes are rate-limited per client IP (`429 rate_limited` with `Retry-After`);

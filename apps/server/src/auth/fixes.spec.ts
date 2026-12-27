@@ -12,15 +12,6 @@ describe('auth fixes', () => {
   const setup = () =>
     ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery' } });
 
-  it('concurrent refreshes with the same token: at most one succeeds', async () => {
-    const rt = (await setup()).cookies.find((c) => c.name === 'synclet_refresh')!.value;
-    const results = await Promise.all(
-      Array.from({ length: 4 }, () => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt } })),
-    );
-    expect(results.filter((r) => r.statusCode === 200).length).toBeLessThanOrEqual(1);
-    expect(results.filter((r) => r.statusCode === 401).length).toBeGreaterThanOrEqual(3);
-  });
-
   it('login for an unknown user returns 401', async () => {
     const res = await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'nobody', password: 'whatever long' } });
     expect(res.statusCode).toBe(401);

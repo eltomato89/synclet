@@ -221,6 +221,9 @@ describe('admin backend', () => {
     const content = () => ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/f_${item.id}/content?dt=${dt}` });
     const verifier = 'v'.repeat(43);
     const pkce = { clientId: 'ios', redirectUri: 'synclet://oauth', codeChallenge: pkceChallenge(verifier), codeChallengeMethod: 'S256' };
+    const cookie = (await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'anna', password: 'another long password' } })).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = () => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: cookie } });
+    expect((await refresh()).statusCode).toBe(200); // just rotated: would still be in the grace period
     const authorize = () => call('POST', '/auth/app/authorize/session', token, pkce);
     const code = (await authorize()).json().code as string;
     expect(code).toBeTruthy();
@@ -231,6 +234,7 @@ describe('admin backend', () => {
     expect((await call('POST', '/sync/v1/devices', token, { name: 'x', platform: 'linux', appVersion: '1' })).statusCode).toBe(401);
     expect((await authorize()).statusCode).toBe(401);
     expect((await content()).statusCode).toBe(401);
+    expect((await refresh()).statusCode).toBe(401);
     const exchanged = await ctx.app.inject({ method: 'POST', url: '/api/auth/app/token', payload: { code, codeVerifier: verifier, clientId: pkce.clientId, redirectUri: pkce.redirectUri } });
     expect(exchanged.statusCode).toBe(400);
     // Signing in again works; a login that verified the old state cannot slip a session in afterwards.
@@ -254,6 +258,7 @@ describe('admin backend', () => {
     expect(rb.statusCode).toBe(200);
     expect((await refresh(rb.cookies.find((c) => c.name === 'synclet_refresh')!.value)).statusCode).toBe(200);
     // A rotated token is still treated as theft.
+    await ctx.prisma.session.updateMany({ where: { revokedReason: 'rotated' }, data: { revokedAt: new Date(Date.now() - 60_000) } }); // past the grace period
     expect((await refresh(b)).statusCode).toBe(401);
     expect(await ctx.prisma.session.count({ where: { userId: user.id, revokedAt: null } })).toBe(0);
   });
