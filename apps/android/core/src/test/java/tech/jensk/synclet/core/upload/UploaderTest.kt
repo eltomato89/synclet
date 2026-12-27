@@ -367,5 +367,17 @@ class UploaderTest {
         assertEquals(0, server.requestCount)
     }
 
+    @Test fun anIncompleteEditIsUploadedAsACopyWithoutTouchingTheOriginal() = runBlocking {
+        queue.enqueueAsCopy(WorkingEdit(accountKey = "k", itemId = F1, parentId = D1, name = "a.txt", ifMatch = "v1"),
+            tmp.newFile().apply { writeText("half") })
+        val copyName = "a (Konflikt Pixel 9 2026-10-16 09-05).txt"
+        server.json(itemJson(F2, copyName, parentId = D1, size = 4), 201)
+        assertEquals(copyName, (uploader.upload(queue.claimNext("k")!!) as UploadOutcome.Done).conflictCopyName)
+        val post = server.takeRequest()
+        assertEquals("POST", post.method)
+        assertEquals(copyName, post.requestUrl!!.queryParameter("name"))
+        assertEquals(1, server.requestCount)
+    }
+
     private fun b64(s: String) = java.util.Base64.getEncoder().encodeToString(s.toByteArray(Charsets.UTF_8))
 }

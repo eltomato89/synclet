@@ -10,7 +10,8 @@ import kotlinx.serialization.Serializable
     @SerialName("insufficient_storage") INSUFFICIENT_STORAGE, @SerialName("target_gone") TARGET_GONE,
     @SerialName("signed_out") SIGNED_OUT, @SerialName("too_large") TOO_LARGE, @SerialName("invalid_name") INVALID_NAME,
     @SerialName("read_only") READ_ONLY, @SerialName("space_unavailable") SPACE_UNAVAILABLE, @SerialName("network") NETWORK,
-    @SerialName("source_missing") SOURCE_MISSING, @SerialName("other") OTHER,
+    @SerialName("source_missing") SOURCE_MISSING, @SerialName("incomplete") INCOMPLETE,
+    @SerialName("other") OTHER,
 }
 
 @Serializable
@@ -25,6 +26,7 @@ data class UploadEntry(
     val itemId: String? = null,          // replace: the file
     val ifMatch: String? = null,         // replace: content etag when the source was opened
     val chainAfter: String? = null,      // replace: earlier upload of the same file this one is based on
+    val asCopy: Boolean = false,         // replace whose content may be incomplete: only ever uploaded as a new file
     val status: UploadStatus = UploadStatus.WAITING,
     val failure: UploadFailure? = null,  // unknown values in a newer file decode as null (coerceInputValues)
     val message: String? = null,

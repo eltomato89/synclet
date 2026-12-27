@@ -8,6 +8,7 @@ import java.nio.file.StandardCopyOption
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,33 +69,79 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
 
     suspend fun enqueueReplace(
         accountKey: String, itemId: String, parentId: String, parentName: String, name: String,
-        ifMatch: String, workingCopy: File, chainAfter: String?,
+        ifMatch: String, workingCopy: File, chainAfter: String?, id: String = UUID.randomUUID().toString(),
     ): UploadEntry = mutex.withLock {
         ensureLoaded()
+        val size = workingCopy.length()
         val waiting = state.value.lastOrNull {
-            it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && it.status == UploadStatus.WAITING
+            it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && it.status == UploadStatus.WAITING &&
+                !it.asCopy
         }
         if (waiting != null) {
             // Newest content wins; the base (ifMatch / chainAfter) of the waiting upload stays.
-            withContext(Dispatchers.IO) { moveInto(workingCopy, copyFile(waiting.id)) }
-            val merged = waiting.copy(name = name, size = copyFile(waiting.id).length(), tusUrl = null, tusOffset = 0, sent = 0,
+            val merged = waiting.copy(name = name, size = size, tusUrl = null, tusOffset = 0, sent = 0,
                 attempts = 0, message = null)
-            write(state.value.map { if (it.id == waiting.id) merged else it })
+            recordThenMove(state.value.map { if (it.id == waiting.id) merged else it }, workingCopy, copyFile(waiting.id))
             return@withLock merged
         }
-        val id = UUID.randomUUID().toString()
-        withContext(Dispatchers.IO) { moveInto(workingCopy, copyFile(id)) }
         val entry = UploadEntry(id = id, accountKey = accountKey, parentId = parentId, parentName = parentName, name = name,
-            size = copyFile(id).length(), kind = UploadKind.REPLACE, itemId = itemId, ifMatch = ifMatch,
+            size = size, kind = UploadKind.REPLACE, itemId = itemId, ifMatch = ifMatch,
             chainAfter = chainAfter, createdAt = clock())
-        write(state.value + entry)
+        recordThenMove(state.value.filterNot { it.id == id } + entry, workingCopy, copyFile(id))
         entry
+    }
+
+    /** Queues an edit that may be incomplete: it is uploaded as a new file next to the original. */
+    suspend fun enqueueAsCopy(edit: WorkingEdit, workingCopy: File): UploadEntry = mutex.withLock {
+        ensureLoaded()
+        val entry = entryOf(edit, workingCopy.length()).copy(asCopy = true)
+        recordThenMove(state.value.filterNot { it.id == entry.id } + entry, workingCopy, copyFile(entry.id))
+        entry
+    }
+
+    /**
+     * Last resort for an edit that cannot be queued: keeps its content and lists it as FAILED, so the user can retry
+     * or remove it. False when the entry could not be written: it is then listed for as long as the process lives
+     * (or until the next successful write), and the caller must keep the edit's record for [WorkingCopies.recover].
+     */
+    suspend fun keepFailed(edit: WorkingEdit, workingCopy: File, failure: UploadFailure, message: String?): Boolean = mutex.withLock {
+        ensureLoaded()
+        withContext(Dispatchers.IO) { moveInto(workingCopy, copyFile(edit.id)) }
+        val entry = entryOf(edit, copyFile(edit.id).length()).copy(asCopy = !edit.closed, status = UploadStatus.FAILED,
+            failure = failure, message = message, finishedAt = clock())
+        val entries = state.value.filterNot { it.id == entry.id } + entry
+        try {
+            write(entries)
+            true
+        } catch (e: IOException) {
+            state.value = entries
+            false
+        }
+    }
+
+    private fun entryOf(edit: WorkingEdit, size: Long) = UploadEntry(id = edit.id, accountKey = edit.accountKey,
+        parentId = edit.parentId, parentName = edit.parentName, name = edit.name, size = size, kind = UploadKind.REPLACE,
+        itemId = edit.itemId, ifMatch = edit.ifMatch, chainAfter = edit.chainAfter, createdAt = clock())
+
+    /**
+     * Records [entries] first, then moves [source] into the queue. Until the move is done the working copy is intact:
+     * a failure is undone here, a killed process is repaired by [WorkingCopies.recover].
+     */
+    private suspend fun recordThenMove(entries: List<UploadEntry>, source: File, target: File) {
+        val before = state.value
+        write(entries)
+        try {
+            withContext(Dispatchers.IO) { moveInto(source, target) }
+        } catch (e: Throwable) {
+            withContext(NonCancellable) { write(before) }
+            throw e
+        }
     }
 
     suspend fun pendingReplace(accountKey: String, itemId: String): UploadEntry? = mutex.withLock {
         ensureLoaded()
         state.value.lastOrNull {
-            it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE &&
+            it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE && !it.asCopy &&
                 (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING)
         }
     }
@@ -136,7 +183,11 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         update(id) { it.copy(status = UploadStatus.WAITING, attempts = it.attempts + 1, message = message) }?.attempts ?: 0
 
     suspend fun retry(id: String) {
-        update(id) { it.copy(status = UploadStatus.WAITING, attempts = 0, failure = null, message = null, finishedAt = null) }
+        update(id) {
+            // An app that detached the descriptor may have gone on writing to a kept, possibly incomplete copy.
+            val size = if (it.asCopy) copyFile(id).length() else it.size
+            it.copy(status = UploadStatus.WAITING, size = size, attempts = 0, failure = null, message = null, finishedAt = null)
+        }
     }
 
     suspend fun remove(id: String): UploadEntry? = mutex.withLock {
@@ -149,14 +200,14 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
 
     /**
      * After an explicit delete of [itemId]: removes its waiting or running replaces (a running upload stops when its
-     * entry is gone) and returns them. Replaces that became conflict copies stay: they carry the user's edit as a
+     * entry is gone) and returns them. Replaces that became (or will be) copies stay: they carry the user's edit as a
      * new file, which must not be lost with the deleted one.
      */
     suspend fun dropReplacesOf(accountKey: String, itemId: String): List<UploadEntry> = mutex.withLock {
         ensureLoaded()
         val (doomed, kept) = state.value.partition {
             it.accountKey == accountKey && it.itemId == itemId && it.kind == UploadKind.REPLACE &&
-                it.conflictCopyName == null && (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING)
+                it.conflictCopyName == null && !it.asCopy && (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING)
         }
         if (doomed.isEmpty()) return@withLock emptyList()
         write(kept)
@@ -224,13 +275,11 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
 
     /**
      * Moves [source] onto [target] atomically: a rename, or (other file system) a synced copy to `<target>.part`
-     * renamed into place, so a crash never leaves a truncated live copy.
+     * renamed into place, so a crash never leaves a truncated live copy. When it throws, [source] is intact.
      */
     private fun moveInto(source: File, target: File) {
-        if (source.renameTo(target)) {
-            FileOutputStream(target, true).use { it.fd.sync() }
-            return
-        }
+        FileOutputStream(source, true).use { it.fd.sync() }
+        if (source.renameTo(target)) return
         val part = File(target.path + ".part")
         try {
             source.inputStream().use { input -> FileOutputStream(part).use { out -> input.copyTo(out, 64 * 1024); out.fd.sync() } }

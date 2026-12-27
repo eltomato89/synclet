@@ -7,6 +7,7 @@ import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.upload.UploadQueue
+import tech.jensk.synclet.core.upload.WorkingCopies
 
 /** What the DocumentsProvider needs from the app (implemented by AppGraph). */
 interface ProviderEnvironment {
@@ -17,6 +18,7 @@ interface ProviderEnvironment {
     val listingCache: ListingCache
     val fileCache: FileCache
     val uploadQueue: UploadQueue
+    val workingCopies: WorkingCopies
     val notifier: ProviderNotifier
     val deviceName: String
     fun scheduleUploads(accountKey: String)

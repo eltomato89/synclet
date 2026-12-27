@@ -53,7 +53,7 @@ class ProviderWriteTest : ProviderTestBase() {
         assertEquals(3L, entry.size)
         assertEquals(listOf("srv:u1"), env.scheduled)
         // The working copy lived outside the queue directory and is gone after the hand-over.
-        assertTrue(workFiles().isEmpty())
+        waitUntil { workFiles().isEmpty() }
         assertTrue(env.uploadQueue.copyFile(entry.id).isFile)
     }
 
@@ -212,17 +212,39 @@ class ProviderWriteTest : ProviderTestBase() {
         assertTrue(env.uploadQueue.copyFile(entry.id).isFile)
     }
 
-    @Test fun crashedWriterDropsTheEditAndNotifies() {
+    @Test fun crashedWriterKeepsTheEditAsAFailedEntryAndNotifies() {
         var listener: ParcelFileDescriptor.OnCloseListener? = null
         provider.openWritable = { file, mode, _, l -> listener = l; ParcelFileDescriptor.open(file, mode) }
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument("srv:u1/$F1", "w", null)).use { it.write("half".toByteArray()) }
         listener!!.onClose(IOException("Remote side is dead"))      // what the close channel reports for a crashed writer
-        assertTrue(env.uploadQueue.entries.value.isEmpty())
-        assertTrue(workFiles().isEmpty())
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val notifications = shadowOf(context.getSystemService(NotificationManager::class.java)).allNotifications
-        assertTrue(notifications.any { it.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "a.txt" })
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.FAILED, entry.status)
+        assertEquals("a.txt", entry.name)
+        assertEquals("half", env.uploadQueue.copyFile(entry.id).readText())
+        assertTrue(env.scheduled.isEmpty())                         // never uploaded by itself
+        assertFailedNotice("a.txt")
+    }
+
+    @Test fun anEditThatCannotBeQueuedIsKeptAsAFailedEntry() {
+        val blocked = File(env.uploadQueue.copyFile("x").parentFile, "queue.json.tmp")
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        val out = ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument("srv:u1/$F1", "w", null))
+        blocked.mkdirs()                                            // queue.json cannot be written (as on a full disk)
+        out.use { it.write("edit".toByteArray()) }
+        waitUntil { env.uploadQueue.entries.value.isNotEmpty() }
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.FAILED, entry.status)
+        assertEquals("edit", env.uploadQueue.copyFile(entry.id).readText())
+        waitUntil { failedNotices().contains("a.txt") }
+        // Not on disk yet: the record of the edit stays, so a restart finds it.
+        assertEquals(listOf("${entry.id}.json"), workFiles().map { it.name })
+
+        blocked.deleteRecursively()                                 // room again: "Try Again" uploads it as the edit it is
+        runBlocking { env.uploadQueue.retry(entry.id) }
+        val retried = runBlocking { env.uploadQueue.claimNext("srv:u1") }!!
+        assertEquals("v3", retried.ifMatch)
+        assertEquals(4L, retried.size)
     }
 
     @Test fun queuedWriteInASpaceRootNamesTheSpace() {
@@ -236,14 +258,12 @@ class ProviderWriteTest : ProviderTestBase() {
     }
 
     @Test fun clearingAnAccountsWorkCopiesLeavesOtherAccounts() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         val writer = provider.openDocument("srv:u1/$F1", "w", null)           // still open while the account signs out
-        val foreign = File(context.cacheDir, "provider-work/other/copy").apply { parentFile!!.mkdirs(); writeText("x") }
-        assertEquals(1, workFiles().count { it != foreign })
-        SyncletDocumentsProvider.clearWorkCopies(context, "srv:u1")
+        val foreign = File(env.dir, "work/other/copy").apply { parentFile!!.mkdirs(); writeText("x") }
+        assertEquals(2, workFiles().count { it != foreign })                  // the copy and its record
+        env.workingCopies.clearAccount("srv:u1")
         assertEquals(listOf(foreign), workFiles())
-        foreign.delete()
     }
 
     @Test fun failedDeleteKeepsTheQueuedEdit() {
@@ -306,8 +326,14 @@ class ProviderWriteTest : ProviderTestBase() {
         assertEquals(0, server.requestCount)
     }
 
+    private fun failedNotices(): List<String?> =
+        shadowOf(ApplicationProvider.getApplicationContext<Context>().getSystemService(NotificationManager::class.java)).allNotifications
+            .map { it.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() }
+
+    private fun assertFailedNotice(name: String) = assertTrue(failedNotices().contains(name))
+
     private fun workFiles(): List<File> =
-        File(ApplicationProvider.getApplicationContext<Context>().cacheDir, "provider-work").walkTopDown().filter { it.isFile }.toList()
+        File(env.dir, "work").walkTopDown().filter { it.isFile }.toList()
 
     private fun read(id: String) =
         ParcelFileDescriptor.AutoCloseInputStream(provider.openDocument(id, "r", null)).use { it.readBytes().decodeToString() }
