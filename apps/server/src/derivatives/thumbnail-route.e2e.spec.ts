@@ -1,4 +1,4 @@
-import { readFile, rm } from 'node:fs/promises';
+import { readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { createTestApp, TestContext } from '../../test/context';
@@ -70,6 +70,20 @@ describe('thumbnail route and preview field', () => {
     await runner.tick();
     expect((await api('GET', `/items/${item.id}/thumbnail?size=1024`)).statusCode).toBe(200);
     expect((await api('GET', `/items/${item.id}`)).json().preview).toEqual({ kind: 'image', thumbnail: true });
+  });
+
+  it('a thumbnail file replaced by a symlink is not followed → 404', async () => {
+    const item = await upload('pic.png', await readFile(path.join(FIXTURES, 'sample.png')));
+    await runner.tick();
+    const file = ctx.app.get(DerivedStore).pathFor(item.sha256, 'thumb', 256);
+    const secret = path.join(ctx.config.metaRoot, 'secret.txt');
+    await writeFile(secret, 'secret');
+    await rm(file);
+    await symlink(secret, file);
+    const res = await api('GET', `/items/${item.id}/thumbnail?size=256`);
+    expect(res.statusCode).toBe(404);
+    expect(res.body).not.toContain('secret');
+    expect((await api('GET', `/items/${item.id}/thumbnail?size=1024`)).statusCode).toBe(200);
   });
 
   it('size other than 256/1024 → 400; another user → 404; folders → 400', async () => {

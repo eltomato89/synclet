@@ -10,13 +10,27 @@ public struct SyncDownloadResult: Sendable, Hashable {
     public var statusCode: Int
     /// `Content-Type` of the response.
     public var mime: String?
+    /// The server declared how long the content is, and that many bytes arrived.
+    public var lengthConfirmed: Bool
 
-    public init(fileURL: URL, etag: String?, statusCode: Int, mime: String?) {
+    public init(fileURL: URL, etag: String?, statusCode: Int, mime: String?, lengthConfirmed: Bool) {
         self.fileURL = fileURL
         self.etag = etag
         self.statusCode = statusCode
         self.mime = mime
+        self.lengthConfirmed = lengthConfirmed
     }
+
+    /// Whether the file holds the whole content. A response without a declared length can end
+    /// early without an error (a proxy closing the connection): then the size must be the
+    /// item's. A declared length counts even if the item says otherwise: a file edited on the
+    /// server's disk is served with its new bytes before the item is updated (§6.1).
+    public func isComplete(for item: SyncItem) throws -> Bool {
+        try lengthConfirmed || TransferEngine.fileInfo(fileURL).size == item.size
+    }
+
+    /// The download ended before all of the content arrived (transient).
+    public static let incompleteError = SyncAPIError.transport(.networkConnectionLost, message: "incomplete download")
 }
 
 /// A thumbnail (`GET /items/:id/thumbnail`).
@@ -198,6 +212,12 @@ public final class SyncAPIClient: Sendable {
             }
             try fm.moveItem(at: tempURL, to: destination)
         case 206:
+            // Content-Range: bytes a-b/size; a must be where the existing file ends.
+            let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
+            let have = (try? TransferEngine.fileInfo(destination).size) ?? 0
+            guard let (start, _) = RangeDownloader.parseContentRange(range), start == offset, start == have else {
+                throw SyncAPIError.transport(.cannotParseResponse, message: "unexpected Content-Range \(range)")
+            }
             try Self.append(contentsOf: tempURL, to: destination)
         case 304:
             throw SyncAPIError.notModified
@@ -209,7 +229,8 @@ public final class SyncAPIClient: Sendable {
             fileURL: destination,
             etag: http.value(forHTTPHeaderField: "ETag").map(Self.unquoted),
             statusCode: http.statusCode,
-            mime: http.value(forHTTPHeaderField: "Content-Type")
+            mime: http.value(forHTTPHeaderField: "Content-Type"),
+            lengthConfirmed: http.expectedContentLength >= 0
         )
     }
 

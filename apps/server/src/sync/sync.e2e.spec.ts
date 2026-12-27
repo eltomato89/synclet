@@ -1,6 +1,7 @@
-import { symlink, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, rename, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createTestApp, itIfCaseSensitive, personalSpace, TestContext } from '../../test/context';
+import { createTestApp, createTestUser, itIfCaseSensitive, personalSpace, TestContext } from '../../test/context';
+import { AuthService } from '../auth/auth.service';
 import * as fsOps from '../files/fs-ops';
 import { FilesService } from '../files/files.service';
 import { ItemStore } from '../journal/item-store';
@@ -102,7 +103,31 @@ describe('Sync API v1', () => {
     expect(page.changes).toEqual([expect.objectContaining({ op: 'upsert', item: expect.objectContaining({ name: 'external.md', parentId: 'root' }) })]);
   });
 
-  it('410 for expired cursors, 400 for unknown ids, 404 for other users items', async () => {
+  it("404 for every route on another user's items, the same as for ids that do not exist", async () => {
+    const folder = (await api('POST', '/items', { payload: { parentId: 'root', type: 'folder', name: 'Private' } })).json();
+    const file = (await api('POST', `/items/upload?parentId=${folder.id}&name=mine.txt`, { body: 'mine' })).json();
+    const bob = await createTestUser(ctx, 'bob');
+    const authorization = `Bearer ${await ctx.app.get(AuthService).signAccess(await ctx.prisma.user.findUniqueOrThrow({ where: { id: bob.id } }))}`;
+    const asBob = (method: string, url: string, opts: Parameters<typeof api>[2] = {}) => api(method, url, { ...opts, headers: { ...opts.headers, authorization } });
+    const requests: [string, string, Parameters<typeof api>[2]?][] = [
+      ['GET', `/items/${file.id}`], ['GET', `/items/${folder.id}`], ['GET', `/items/${folder.id}/children`],
+      ['GET', `/items/${file.id}/content`], ['GET', `/items/${file.id}/preview-text`], ['GET', `/items/${file.id}/thumbnail`],
+      ['POST', `/items/${file.id}/download-token`],
+      ['PUT', `/items/${file.id}/content`, { body: 'evil', headers: { 'if-match': '*' } }],
+      ['PATCH', `/items/${file.id}`, { payload: { name: 'evil.txt' } }], ['PATCH', `/items/${file.id}`, { payload: { parentId: 'root' } }],
+      ['DELETE', `/items/${file.id}`], ['DELETE', `/items/${folder.id}`],
+      ['POST', '/items', { payload: { parentId: folder.id, type: 'folder', name: 'evil' } }],
+      ['POST', `/items/upload?parentId=${folder.id}&name=evil.txt`, { body: 'evil' }],
+    ];
+    for (const [method, url, opts] of requests) {
+      const res = await asBob(method, url, opts);
+      expect([method, url, res.statusCode, res.json().code, res.json().item]).toEqual([method, url, 404, 'not_found', undefined]);
+    }
+    expect((await api('GET', `/items/${file.id}/content`)).body).toBe('mine');
+    expect((await api('GET', `/items/${folder.id}/children`)).json().items.map((i: { name: string }) => i.name)).toEqual(['mine.txt']);
+  });
+
+  it('410 for expired cursors, 400 for malformed ids, 404 for ids that do not exist', async () => {
     expect((await api('GET', '/changes?cursor=999')).json().code).toBe('cursor_expired');
     expect((await api('GET', '/items/bogus')).statusCode).toBe(400);
     expect((await api('GET', '/items/f_3f2b8c1e-1d2a-4c3b-9a8b-0123456789ab')).statusCode).toBe(404);
@@ -413,5 +438,21 @@ describe('Sync API v1', () => {
     const res = await api('GET', `/items/${f.id}/content`);
     expect(res.statusCode).toBe(404);
     expect(res.body).not.toContain('secret');
+  });
+  it('nothing is read through a folder that was swapped for a symlink to outside the space', async () => {
+    const docs = (await api('POST', '/items', { payload: { parentId: 'root', type: 'folder', name: 'Docs' } })).json();
+    const f = (await api('POST', `/items/upload?parentId=${docs.id}&name=a.txt`, { body: 'mine' })).json();
+    const root = path.join(ctx.config.dataRoot, 'jens');
+    const outside = path.join(ctx.config.dataRoot, 'bob');
+    await mkdir(outside);
+    await writeFile(path.join(outside, 'a.txt'), 'secret');
+    await rename(path.join(root, 'Docs'), path.join(root, '.synclet-tmp-aside'));
+    await symlink('../bob', path.join(root, 'Docs'));
+    await expect(ctx.app.get(FilesService).openRead(personalSpace(ctx, { id: userId, username: 'jens' }), f.id.slice(2))).rejects.toMatchObject({ code: 'not_found' });
+    for (const route of ['content', 'preview-text']) {
+      const res = await api('GET', `/items/${f.id}/${route}`);
+      expect([route, res.statusCode]).toEqual([route, 404]);
+      expect(res.body).not.toContain('secret');
+    }
   });
 });

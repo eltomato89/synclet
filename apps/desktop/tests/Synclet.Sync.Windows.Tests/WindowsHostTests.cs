@@ -190,6 +190,27 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Online_only_file_moved_over_another_keeps_its_content()
+    {
+        RequireWindows();
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        var moved = _server.AddFile(SyncIds.PersonalRoot, "a.txt", "only on the server");
+        var replaced = _server.AddFile(folder.Id, "a.txt", "replaced");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Docs"));
+        Assert.True(IsDehydrated(Local(Personal, "a.txt")));
+
+        Reader.Run($"Move-Item -Force -LiteralPath '{Local(Personal, "a.txt")}' -Destination '{Local(Personal, "Docs", "a.txt")}'");
+        await Eventually(() => _api.Locked(() => _server[moved.Id].ParentId) == folder.Id);
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.True(_api.Locked(() => _server.Exists(moved.Id)));
+        Assert.False(_api.Locked(() => _server.Exists(replaced.Id)));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("only on the server")), Reader.Hash(Local(Personal, "Docs", "a.txt")));
+    }
+
+    [Fact]
     public async Task Moved_folder_keeps_what_was_never_opened()
     {
         RequireWindows();

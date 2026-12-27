@@ -27,6 +27,9 @@ public interface ILocalFileSystem
     /// </summary>
     string? GetItemId(string path);
 
+    /// <summary>Is the content of the file at <paramref name="path"/> (partly) on the server only?</summary>
+    bool IsOnlineOnly(string path);
+
     /// <summary>Does the folder directly hold a link (so it cannot be deleted as empty)?</summary>
     bool HasLinks(string folderPath);
 }

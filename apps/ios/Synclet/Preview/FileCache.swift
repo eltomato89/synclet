@@ -96,7 +96,8 @@ actor FileCache {
         try fm.createDirectory(at: versionDirectory, withIntermediateDirectories: true)
         let partial = versionDirectory.appending(path: ".download-\(UUID().uuidString)")
         do {
-            _ = try await api.downloadContent(itemID: item.id, to: partial, progress: progress)
+            let result = try await api.downloadContent(itemID: item.id, to: partial, progress: progress)
+            guard try result.isComplete(for: item) else { throw SyncDownloadResult.incompleteError }
             try fm.moveItem(at: partial, to: destination)
         } catch {
             try? fm.removeItem(at: entry)

@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -234,6 +234,25 @@ describe('TrashService', () => {
       expect(await readFile(path.join(root, 'Projekt/a.txt'), 'utf8')).toBe('alpha');
     });
 
+    it.each([['same file system', false], ['copied across file systems', true]])('never restores through a parent swapped for a symlink: goes to the root (%s)', async (_name, exdev) => {
+      const { proj } = await project();
+      await files.remove(space, proj.id);
+      const e = await trashOf(proj.id);
+      const outside = path.join(ctx.config.dataRoot, 'bob');
+      await mkdir(outside);
+      await rename(path.join(root, 'Docs'), path.join(root, '.synclet-tmp-aside'));
+      await symlink('../bob', path.join(root, 'Docs'));
+      if (exdev) {
+        const proto = TrashService.prototype as unknown as { moveIn(src: string, dst: string): Promise<void> };
+        const real = proto.moveIn;
+        jest.spyOn(proto, 'moveIn').mockImplementationOnce(() => Promise.reject(Object.assign(new Error('EXDEV'), { code: 'EXDEV' }))).mockImplementation(real);
+      }
+      const r = await trash.restore(space, e.id);
+      expect(r).toMatchObject({ restoredTo: 'Projekt', item: { name: 'Projekt', parentId: 'root' } });
+      expect(await readdir(outside)).toEqual([]);
+      expect(await readFile(path.join(root, 'Projekt', 'a.txt'), 'utf8')).toBe('alpha');
+    });
+
     it('keeps the original ids after the tombstones were purged', async () => {
       const { proj } = await project();
       const before = await liveIds();
@@ -359,7 +378,7 @@ describe('TrashService', () => {
       await files.remove(space, proj.id);
       const e = await trashOf(proj.id);
       // The copy succeeds, but publishing it fails as well.
-      await expect(trash.restore(space, e.id)).rejects.toBeTruthy();
+      await expect(trash.restore(space, e.id)).rejects.toMatchObject({ code: 'EXDEV' });
       expect(await tree(root)).toEqual(['Docs']);
       expect(await ctx.prisma.trashEntry.count()).toBe(1);
     });

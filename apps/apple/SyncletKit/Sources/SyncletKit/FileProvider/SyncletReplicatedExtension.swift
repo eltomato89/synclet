@@ -267,7 +267,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// Downloads the content into a temp file (streamed, resumed after network errors by
     /// ``RangeDownloader``) and returns the matching item. If the content changes meanwhile
     /// (ETag ≠ `contentEtag`), it is loaded again up to twice; after that the state of the
-    /// downloaded file wins.
+    /// downloaded file wins. An incomplete file is never handed over.
     func download(_ id: String, client: SyncAPIClient, progress: Progress) async throws -> (url: URL, item: SyncItem) {
         let directory = temporaryDirectory()
         let downloader = RangeDownloader(api: client)
@@ -286,8 +286,12 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                 try? FileManager.default.removeItem(at: destination)
                 throw CocoaError(.fileReadUnknown)
             }
-            if result.etag == nil || item.contentEtag == nil || result.etag == item.contentEtag {
-                return (destination, item)
+            let sameVersion = result.etag == nil || item.contentEtag == nil || result.etag == item.contentEtag
+            let complete = try result.isComplete(for: item)
+            if sameVersion, complete { return (destination, item) }
+            if attempt == 2, !complete {
+                try? FileManager.default.removeItem(at: destination)
+                throw SyncDownloadResult.incompleteError
             }
             if attempt == 2 {
                 // Report the state of the file – the newer version arrives with the changes.

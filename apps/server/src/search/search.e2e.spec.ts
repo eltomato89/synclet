@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import type { SearchResponse, SyncItem } from '@synclet/shared';
 import { readFile, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -97,22 +98,33 @@ describe('search, recent and text preview', () => {
       expect((await search('report', '&limit=999')).hits).toHaveLength(5);
     });
 
-    it('the name predicates can use Item_name_trgm_idx (same expression, partial predicate)', async () => {
-      // Enough live rows with statistics that an index is worth it; then the same predicates as
-      // SearchService (expression + partial predicate of the index) must be planned on the trigram index.
+    it('the search query uses Item_name_trgm_idx for the name predicates', async () => {
+      // Enough live rows with statistics that an index is worth it.
       const owner = await ctx.prisma.user.findFirstOrThrow({ where: { username: 'jens' } });
       await ctx.prisma.$executeRaw`
         INSERT INTO "Item" (id, "spaceId", type, name, "nameKey", path, mtime, "updatedAt")
         SELECT gen_random_uuid(), ${owner.id}::uuid, 'file', n, lower(n), n, now(), now()
         FROM (SELECT 'file-' || g || '-' || md5(g::text) || '.txt' AS n FROM generate_series(1, 5000) g) s`;
       await ctx.prisma.$executeRawUnsafe('ANALYZE "Item"');
-      const plan = await ctx.prisma.$queryRawUnsafe<{ 'QUERY PLAN': string }[]>(
-        `EXPLAIN SELECT id FROM "Item" i WHERE i."spaceId" = $1::uuid AND i."deletedAt" IS NULL
-           AND (synclet_unaccent(lower(i.name)) % synclet_unaccent(lower($2))
-             OR synclet_unaccent(lower($2)) <% synclet_unaccent(lower(i.name))
-             OR synclet_unaccent(lower(i.name)) LIKE '%' || synclet_unaccent(lower($2)) || '%')`,
-        owner.id, 'rechnung');
-      expect(plan.map((r) => r['QUERY PLAN']).join('\n')).toContain('Item_name_trgm_idx');
+      // EXPLAINs the statement SearchService really sends, in its own transaction (same settings).
+      const plans: string[] = [];
+      const begin = ctx.prisma.$transaction.bind(ctx.prisma) as (fn: (tx: Prisma.TransactionClient) => Promise<unknown>, opts?: object) => Promise<unknown>;
+      const spy = jest.spyOn(ctx.prisma, '$transaction').mockImplementation(((fn: (tx: unknown) => Promise<unknown>, opts?: object) => begin((tx) => fn({
+        $queryRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
+          if (strings.join('').includes('name_hits')) {
+            const plan = await tx.$queryRaw<{ 'QUERY PLAN': string }[]>(Prisma.sql`EXPLAIN ${Prisma.sql(strings, ...values)}`);
+            plans.push(plan.map((r) => r['QUERY PLAN']).join('\n'));
+          }
+          return tx.$queryRaw(strings, ...values);
+        },
+      }), opts)) as never);
+      try {
+        expect((await search('rechnung')).total).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(plans).toHaveLength(1);
+      expect(plans[0]).toContain('Item_name_trgm_idx');
     });
   });
 

@@ -852,6 +852,8 @@ internal sealed class RuntimeAdapter(SyncAccountRuntime runtime) : IAccountView,
 
     public void EnqueueUpload(UploadRequest request) => runtime.EnqueueUpload(request);
 
+    public void CancelUpload(string key) => runtime.CancelUpload(key);
+
     public Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default) =>
         runtime.CreateFolderAsync(parentId, name, ct);
 

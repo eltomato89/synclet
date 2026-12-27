@@ -14,8 +14,8 @@ export interface FakeIdp {
   clientSecret: string;
   /** Claims (incl. `sub`) of the user who "logs in" at the next authorize request. */
   nextClaims: Record<string, unknown>;
-  /** Tampering for negative tests: id_token `iss`/`nonce`/`aud` overrides. */
-  tamper: { iss?: string; nonce?: string; aud?: string };
+  /** Tampering for negative tests: id_token `iss`/`nonce`/`aud` overrides, or already expired. */
+  tamper: { iss?: string; nonce?: string; aud?: string; expired?: boolean };
   /** Claims served only by userinfo (not in the id_token). */
   userinfoOnly: Record<string, unknown>;
   /** HTTP status userinfo fails with; null = it works. */
@@ -104,8 +104,8 @@ export async function startFakeIdp(): Promise<FakeIdp> {
         .setIssuer(idp.tamper.iss ?? idp.issuer)
         .setAudience(idp.tamper.aud ?? grant.clientId)
         .setSubject(String(grant.claims.sub))
-        .setIssuedAt()
-        .setExpirationTime('5m')
+        .setIssuedAt(idp.tamper.expired ? '-2h' : undefined)
+        .setExpirationTime(idp.tamper.expired ? '-1h' : '5m')
         .sign(privateKey);
       return json(res, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 300, id_token: idToken });
     }

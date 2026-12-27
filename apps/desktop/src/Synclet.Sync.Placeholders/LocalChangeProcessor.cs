@@ -15,7 +15,9 @@ namespace Synclet.Sync.Placeholders;
 /// <item>Renames of tracked items whose source is gone (followed through later renames) → <c>MoveAsync</c>: only the
 /// parent changed = the server name stays; a new name is sent as <see cref="WindowsNames.ToServer"/>. A new target
 /// folder is created first. A move to another folder arrives as a delete and a create, one made while the app was not
-/// running as no event at all: both are recognized by the server id in the placeholder.</item>
+/// running as no event at all: both are recognized by the server id in the placeholder. An online-only file moved over
+/// a synced one replaces it: that one is deleted on the server, then the move is sent (a downloaded one is uploaded as a
+/// new version of the file it replaced).</item>
 /// <item>Tracked items missing on disk → <c>DeleteAsync</c>, once the path has been missing for
 /// <see cref="DeleteGrace"/>. A placeholder that never existed on disk (stored by <c>Populate</c>, not created yet,
 /// see <see cref="LocalState.IsUnconfirmed"/>) is not a delete, unless a delete event was seen for it.</item>
@@ -264,7 +266,7 @@ public sealed class LocalChangeProcessor : IDisposable
     /// <summary>Takes the missing items of spaces that miss too many of them out of <paramref name="scan"/> and restores them.</summary>
     private void RestoreMassDeletes(HashSet<string> scan)
     {
-        var moved = _engine.Locked(() => scan.Select(MovedFrom).OfType<string>().ToHashSet(StringComparer.Ordinal));
+        var moved = _engine.Locked(() => scan.Select(p => MovedFrom(p) ?? ReplacedBy(p)).OfType<string>().ToHashSet(StringComparer.Ordinal));
         var lost = _engine.Locked(() => _state.Children("")
             .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(IsLost).ToList()))
             .Where(space => space.Missing.Count > MassDeleteLimit).ToList());
@@ -377,6 +379,9 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         var round = new Round(touched, _time.GetUtcNow());
 
+        // Before the renames: a replaced file no longer holds the name its replacement moves to.
+        foreach (var path in round.Touched.ToList())
+            await Guarded(path, round, () => ReplacedAsync(path, round)).ConfigureAwait(false);
         for (var i = 0; i < renames.Count; i++)
         {
             var at = i;
@@ -413,6 +418,74 @@ public sealed class LocalChangeProcessor : IDisposable
         && _fs.GetItemId(path) is { } id && _state.GetByItem(id) is { } entry
         && !string.Equals(entry.Path, path, StringComparison.OrdinalIgnoreCase) && _fs.GetEntry(entry.Path) is null
             ? entry.Path : null;
+
+    /// <summary>
+    /// The stored path of the online-only file that was moved over the file stored at <paramref name="path"/>; null when
+    /// there is none. Its content is only on the server, so it must not be deleted there and cannot be uploaded from here.
+    /// </summary>
+    private string? ReplacedBy(string path) =>
+        _state.Get(path) is { IsFolder: false } replaced && _fs.GetEntry(path) is { IsFolder: false }
+        && _fs.GetItemId(path) is { } id && id != replaced.ItemId && _state.GetByItem(id) is { IsFolder: false } entry
+        && _fs.GetEntry(entry.Path) is null && _fs.IsOnlineOnly(path)
+            ? entry.Path : null;
+
+    /// <summary>
+    /// An online-only file was moved over the synced file at <paramref name="path"/>: the replaced file is deleted on the
+    /// server; the other one is then an ordinary move to a free name (in this round, or whenever it can be sent). A
+    /// refusal undoes the move and brings the replaced file back.
+    /// </summary>
+    private async Task ReplacedAsync(string path, Round round)
+    {
+        var (from, replaced) = _engine.Locked(() => (ReplacedBy(path), _state.Get(path)));
+        if (from is null || replaced is null) return;
+        if (replaced.ItemId is { } id)
+        {
+            var decision = Policy.CanRename(from, path);
+            if (!decision.Allowed)
+            {
+                Undo(path, from, decision.Reason!, round);
+                _engine.RestoreDeleted(path, id);
+                return;
+            }
+        }
+        // Waiting uploads are of the replaced content, which is gone.
+        foreach (var u in _uploads.Where(u => u.CurrentPath == path).ToList())
+        {
+            _actions.CancelUpload(u.Request.Key);
+            Forget(u);
+        }
+        ReleaseClaim(path);
+        _engine.Locked(() =>
+        {
+            _state.Remove(path); // first: the delete comes back as a remote change, which must not touch the new file
+            return 0;
+        });
+        if (replaced.ItemId is null) return;
+        try
+        {
+            await _actions.DeleteAsync(replaced.ItemId).ConfigureAwait(false);
+        }
+        catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
+        {
+            // already gone
+        }
+        catch (Exception e) when (IsPermanent(e))
+        {
+            Undo(path, from, LocalProblemCodes.DeleteFailed, round);
+            _engine.RestoreDeleted(path, replaced.ItemId);
+        }
+        catch (Exception)
+        {
+            _engine.Locked(() =>
+            {
+                if (_state.Get(path) is null && _state.GetByItem(replaced.ItemId) is null) _state.Upsert(replaced);
+                return 0;
+            });
+            round.Held.Add(from);
+            round.Held.Add(path);
+            Recheck(path, round, RetryDelay);
+        }
+    }
 
     private async Task RenameAsync(List<(string From, string To)> renames, int index, Round round)
     {
@@ -901,7 +974,7 @@ public sealed class LocalChangeProcessor : IDisposable
             var e = Lookup(path);
             if (e is not { ItemId: { } id, IsFolder: false }) return (null, null);
             var l = _fs.GetEntry(e.Path);
-            if (l is null || l.IsFolder) return (null, null);
+            if (l is null || l.IsFolder || ReplacedBy(e.Path) is not null) return (null, null);
             _state.Confirm(id);
             return (e, l);
         });
