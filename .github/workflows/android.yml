@@ -1,7 +1,7 @@
 name: Android
 
-# Pushes and pull requests touching apps/android: unit tests + debug build.
-# Published release (tag v1.2.3): signed release build, Synclet.apk attached to that release
+# Pushes and pull requests touching apps/android: unit tests, lint, debug build and unsigned (minified) release build.
+# Published release (tag v1.2.3): the same checks on the tag, then the signed build, Synclet.apk attached to that release
 # (the README and website link to releases/latest/download/Synclet.apk).
 # Signing secrets (see apps/android/README.md, "Release"):
 #   SYNCLET_ANDROID_KEYSTORE_B64  base64 of the upload keystore (synclet-release.jks)
@@ -36,20 +36,25 @@ concurrency:
 
 jobs:
   test:
-    if: github.event_name != 'release' && inputs.tag == ''
+    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-24.04
     defaults:
       run:
         working-directory: apps/android
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }} # empty = the commit of the event
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@v4
-      - name: Unit tests and debug build
-        run: ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+      - name: Unit tests, lint, debug and unsigned release build
+        run: >-
+          ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest
+          :core:lintDebug :app:lintDebug :app:assembleDebug :app:assembleRelease
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -59,7 +64,7 @@ jobs:
           retention-days: 7
 
   release:
-    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    needs: test # nothing is published unless the checks pass on the tag
     if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || inputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
