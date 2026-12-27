@@ -12,7 +12,7 @@ final class FileCacheTests: XCTestCase {
             // /api/sync/v1/items/<id>/content → "<id>:v<n>" padded to 6 bytes
             let parts = request.path.split(separator: "/")
             guard parts.count == 6, parts[5] == "content" else { return Items.error(404, "not_found") }
-            return .data(200, Data("\(parts[4])12345".prefix(6).utf8), headers: ["ETag": "\"v1\""])
+            return .data(200, Data("\(parts[4])12345".prefix(6).utf8), headers: ["ETag": "\"v1\"", "Content-Length": "6"])
         }
     }
 
@@ -89,6 +89,23 @@ final class FileCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         _ = try await cache.localURL(for: Items.file("a.txt", id: "a"), api: api, progress: Progress())
         XCTAssertEqual(contentGETs, 2)
+    }
+
+    /// A response without a declared length that ended early (its size is not the item's).
+    func testIncompleteDownloadThrowsAndCachesNothing() async throws {
+        MockURLProtocol.reset { _ in .data(200, Data("abc".utf8), headers: ["ETag": "\"v1\""]) }
+        let cache = FileCache(directory: directory)
+        var item = Items.file("a.txt", id: "a")
+        item.size = 6
+        do {
+            _ = try await cache.localURL(for: item, api: client(), progress: Progress())
+            XCTFail("expected an error")
+        } catch {
+            XCTAssertEqual(error as? SyncAPIError, SyncDownloadResult.incompleteError)
+        }
+        item.size = 3
+        let url = try await cache.localURL(for: item, api: client(), progress: Progress())
+        XCTAssertEqual(try Data(contentsOf: url), Data("abc".utf8))
     }
 
     func testFailedDownloadThrowsAndCachesNothing() async throws {

@@ -65,13 +65,14 @@ public final class RangeDownloader: Sendable {
                 if let total = stream.expectedTotal, have < total {
                     // Connection closed early without an error: resume like a network error.
                     failures += 1
-                    if failures >= maxAttempts { throw SyncAPIError.transport(.networkConnectionLost, message: "incomplete download") }
+                    if failures >= maxAttempts { throw SyncDownloadResult.incompleteError }
                     try await sleep(retryDelay)
                     continue
                 }
                 progress?.completedUnitCount = progress?.totalUnitCount ?? have
                 return SyncDownloadResult(fileURL: destination, etag: etag, statusCode: response.statusCode,
-                                          mime: response.value(forHTTPHeaderField: "Content-Type"))
+                                          mime: response.value(forHTTPHeaderField: "Content-Type"),
+                                          lengthConfirmed: stream.expectedTotal != nil)
             case .success(let response):
                 if response.statusCode == 304 { throw SyncAPIError.notModified }
                 if response.statusCode == 416, have > 0, failures + 1 < maxAttempts {
@@ -91,7 +92,8 @@ public final class RangeDownloader: Sendable {
                     // Every byte arrived before the connection dropped: complete.
                     progress?.completedUnitCount = progress?.totalUnitCount ?? have
                     return SyncDownloadResult(fileURL: destination, etag: etag, statusCode: response.statusCode,
-                                              mime: response.value(forHTTPHeaderField: "Content-Type"))
+                                              mime: response.value(forHTTPHeaderField: "Content-Type"),
+                                              lengthConfirmed: true)
                 }
                 failures += 1
                 if failures >= maxAttempts { throw error }
@@ -104,6 +106,17 @@ public final class RangeDownloader: Sendable {
     static func truncate(_ handle: FileHandle, to size: Int64) throws {
         try handle.truncate(atOffset: UInt64(size))
         try handle.seek(toOffset: UInt64(size))
+    }
+
+    /// `bytes a-b/size` → (a, size).
+    static func parseContentRange(_ value: String) -> (Int64, Int64)? {
+        let trimmed = value.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("bytes ") else { return nil }
+        let parts = trimmed.dropFirst(6).split(separator: "/")
+        guard parts.count == 2, let total = Int64(parts[1]) else { return nil }
+        let range = parts[0].split(separator: "-")
+        guard range.count == 2, let start = Int64(range[0]) else { return nil }
+        return (start, total)
     }
 }
 
@@ -123,7 +136,9 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
     private var writing = false
     private(set) var bytesOnDisk: Int64
     private(set) var expectedTotal: Int64?
+    /// At most ``maxErrorBody`` bytes (a proxy's error page can be of any size).
     private(set) var errorBody = Data()
+    static let maxErrorBody = 64 << 10
 
     init(handle: FileHandle, resumeOffset: Int64, progress: Progress?) {
         self.handle = handle
@@ -163,7 +178,7 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
             case 206:
                 // Content-Range: bytes a-b/size; a must be where the file ends.
                 let range = http.value(forHTTPHeaderField: "Content-Range") ?? ""
-                guard let (start, total) = Self.parseContentRange(range), start == bytesOnDisk else {
+                guard let (start, total) = RangeDownloader.parseContentRange(range), start == bytesOnDisk else {
                     try RangeDownloader.truncate(handle, to: 0)
                     bytesOnDisk = 0
                     writeError = SyncAPIError.transport(.cannotParseResponse, message: "unexpected Content-Range \(range)")
@@ -190,7 +205,7 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard writing else {
-            errorBody.append(data)
+            errorBody.append(data.prefix(Self.maxErrorBody - errorBody.count))
             return
         }
         do {
@@ -224,16 +239,5 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
             result = .failure(SyncAPIError.invalidResponse("Not an HTTP response"))
         }
         continuation?.resume(returning: Outcome(response: response, result: result))
-    }
-
-    /// `bytes a-b/size` → (a, size).
-    static func parseContentRange(_ value: String) -> (Int64, Int64)? {
-        let trimmed = value.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("bytes ") else { return nil }
-        let parts = trimmed.dropFirst(6).split(separator: "/")
-        guard parts.count == 2, let total = Int64(parts[1]) else { return nil }
-        let range = parts[0].split(separator: "-")
-        guard range.count == 2, let start = Int64(range[0]) else { return nil }
-        return (start, total)
     }
 }

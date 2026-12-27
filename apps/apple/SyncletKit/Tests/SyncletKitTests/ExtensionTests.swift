@@ -667,7 +667,7 @@ final class ExtensionTests: XCTestCase {
     func testDownloadReturnsMatchingItem() async throws {
         MockURLProtocol.reset { request in
             if request.path.hasSuffix("/content") {
-                return .data(200, Data("PDF".utf8), headers: ["ETag": "\"v3\""])
+                return .data(200, Data("PDF".utf8), headers: ["ETag": "\"v3\"", "Content-Length": "3"])
             }
             return .json(200, Fixtures.itemJSON(id: "f_1"))
         }
@@ -682,13 +682,38 @@ final class ExtensionTests: XCTestCase {
         MockURLProtocol.reset { request in
             if request.path.hasSuffix("/content") {
                 let n = counter.next()
-                return .data(200, Data("Stand \(n)".utf8), headers: ["ETag": n == 1 ? "\"v3\"" : "\"v4\""])
+                return .data(200, Data("Stand \(n)".utf8), headers: ["ETag": n == 1 ? "\"v3\"" : "\"v4\"", "Content-Length": "7"])
             }
             return .json(200, Fixtures.itemJSON(id: "f_1", version: 4, contentEtag: "v4", etag: "v4"))
         }
         let result = try await makeExtension().download("f_1", client: Fixtures.client(), progress: Progress(totalUnitCount: 100))
         XCTAssertEqual(result.item.contentEtag, "v4")
         XCTAssertEqual(try String(contentsOf: result.url, encoding: .utf8), "Stand 2")
+    }
+
+    /// #118: a response without a declared length that ends early is not handed over as the item's version.
+    func testDownloadThatEndsEarlyIsNotHandedOver() async throws {
+        for etag in ["\"v3\"", "\"v2\""] {
+            MockURLProtocol.reset { request in
+                request.path.hasSuffix("/content") ? .data(200, Data("PD".utf8), headers: ["ETag": etag])
+                    : .json(200, Fixtures.itemJSON(id: "f_1", size: 3))
+            }
+            do {
+                _ = try await makeExtension().download("f_1", client: Fixtures.client(), progress: Progress(totalUnitCount: 100))
+                XCTFail("error expected")
+            } catch {
+                XCTAssertEqual((ErrorMapping.fileProviderError(error) as NSError).code, NSFileProviderError.Code.serverUnreachable.rawValue)
+            }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: tempDir.path), [])
+        }
+
+        let counter = Counter()
+        MockURLProtocol.reset { request in
+            request.path.hasSuffix("/content") ? .data(200, Data((counter.next() == 1 ? "PD" : "PDF").utf8), headers: ["ETag": "\"v3\""])
+                : .json(200, Fixtures.itemJSON(id: "f_1", size: 3))
+        }
+        let result = try await makeExtension().download("f_1", client: Fixtures.client(), progress: Progress(totalUnitCount: 100))
+        XCTAssertEqual(try String(contentsOf: result.url, encoding: .utf8), "PDF", "the second attempt is complete")
     }
 
     /// M4: a keychain read error is transient (`serverUnreachable`); only a missing token
