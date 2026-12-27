@@ -1,9 +1,12 @@
 import type { AuthResponse } from '@synclet/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { closeChannelsAfterEach } from '@/test/channels';
 
 type ApiModule = typeof import('./api');
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const auth = (token: string): AuthResponse => ({ accessToken: token, user: { id: 'u1', username: 'jens', displayName: 'Jens', email: null, role: 'admin' } });
+
+closeChannelsAfterEach();
 
 let mod: ApiModule;
 let peer: BroadcastChannel; // plays "another tab"
@@ -67,7 +70,7 @@ describe('refresh failures', () => {
 });
 
 describe('cross-tab coordination', () => {
-  it('refreshes inside the synclet-refresh Web Lock and shares the new session', async () => {
+  it('refreshes inside the synclet-refresh Web Lock and never puts a token on the channel', async () => {
     const request = vi.fn((_name: string, cb: () => Promise<unknown>) => cb());
     Object.defineProperty(navigator, 'locks', { value: { request }, configurable: true });
     const received: unknown[] = [];
@@ -79,28 +82,41 @@ describe('cross-tab coordination', () => {
       .mockResolvedValueOnce(json(200, { ok: 1 }));
     expect(await mod.api('/thing')).toEqual({ ok: 1 });
     expect(request).toHaveBeenCalledWith('synclet-refresh', expect.any(Function));
-    await vi.waitFor(() => expect(received).toContainEqual(expect.objectContaining({ type: 'session', auth: auth('new') })));
+    mod.broadcastLogin();
+    await vi.waitFor(() => expect(received).toContainEqual({ type: 'login' }));
+    expect(received).toEqual([{ type: 'login' }]); // a refresh concerns only this tab
   });
 
-  it('adopts a token another tab obtained while waiting for the lock instead of reusing the cookie', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>((r) => { release = r; });
-    const request = vi.fn(async (_name: string, cb: () => Promise<unknown>) => { await gate; return cb(); });
-    Object.defineProperty(navigator, 'locks', { value: { request }, configurable: true });
+  it('fetches its own session after a login in another tab', async () => {
     mod.setAccessToken('old');
-    const fetchMock = vi.spyOn(globalThis, 'fetch')
-      .mockResolvedValueOnce(json(401, { statusCode: 401, code: 'unauthorized', message: 'x' }))
-      .mockResolvedValueOnce(json(200, { ok: 2 }));
+    const listener = vi.fn();
+    mod.onAuthChange(listener);
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(json(200, auth('mine')));
+    peer.postMessage({ type: 'login' });
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledWith(auth('mine')));
+    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(['/api/auth/refresh']);
+    expect(mod.getAccessToken()).toBe('mine');
+  });
 
-    const pending = mod.api('/thing');
-    await vi.waitFor(() => expect(request).toHaveBeenCalled());
-    peer.postMessage({ type: 'session', at: Date.now(), auth: auth('from-other-tab') });
-    await vi.waitFor(() => expect(mod.getAccessToken()).toBe('from-other-tab'));
-    release();
+  it('a login in another tab during a refresh: refreshes once more, with the new cookie', async () => {
+    let answer!: (r: Response) => void;
+    vi.spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(() => new Promise((r) => { answer = r; }))
+      .mockResolvedValueOnce(json(200, auth('new-user')));
+    const first = mod.refreshSession();
+    await vi.waitFor(() => expect(answer).toBeTypeOf('function'));
+    peer.postMessage({ type: 'login' });
+    await new Promise((r) => setTimeout(r, 20));
+    answer(json(401, { statusCode: 401, code: 'unauthorized', message: 'the login ended the old session' }));
+    expect(await first).toBe(false);
+    await vi.waitFor(() => expect(mod.getAccessToken()).toBe('new-user'));
+  });
 
-    expect(await pending).toEqual({ ok: 2 });
-    expect(fetchMock.mock.calls.map((c) => c[0])).toEqual(['/api/thing', '/api/thing']); // no /auth/refresh
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({ headers: expect.objectContaining({ Authorization: 'Bearer from-other-tab' }) });
+  it('ignores a token sent over the channel', async () => {
+    mod.setAccessToken('old');
+    peer.postMessage({ type: 'session', at: Date.now(), auth: auth('planted') });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(mod.getAccessToken()).toBe('old');
   });
 
   it('applies a logout from another tab', async () => {
