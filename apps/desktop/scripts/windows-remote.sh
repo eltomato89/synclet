@@ -13,18 +13,20 @@
 # SYNCLET_LIVE_URL and SYNCLET_LIVE_TOKEN are forwarded to `test` when set (live server tests).
 # SKIP_TESTS=1 skips the test run before publish and setup.
 # The tree is shipped to C:\src\synclet-build\<worktree folder name> (stable per worktree, so parallel
-# worktrees do not collide). WIN_HOST overrides the server (default jens@172.20.90.23).
+# worktrees do not collide). WIN_HOST (required) is the SSH destination of the server, "user@host".
 # The server's SSH default shell is PowerShell 7; tar.exe is built in.
 set -euo pipefail
 
 # macOS tar would add AppleDouble "._*" files (they match *.csproj globs on the server).
 export COPYFILE_DISABLE=1
 
-host="${WIN_HOST:-jens@172.20.90.23}"
 fake=""
-if [ -n "${SYNCLET_FAKE_MSB4166:-}" ]; then fake="\$env:SYNCLET_FAKE_MSB4166 = '${SYNCLET_FAKE_MSB4166//\'/\'\'}'; "; fi
+if [ "${SYNCLET_FAKE_MSB4166:-}" = 1 ]; then fake="\$env:SYNCLET_FAKE_MSB4166 = '1'; "; fi
 cmd="${1:-}"
 if [ $# -gt 0 ]; then shift; fi
+case "$cmd" in
+  test|integration|publish|setup) host="${WIN_HOST:?set WIN_HOST to the SSH destination of the Windows build server (user@host)}" ;;
+esac
 
 root="$(git rev-parse --show-toplevel)"
 name="$(basename "$root")"
@@ -52,12 +54,15 @@ case "$cmd" in
       if [ -n "$enc" ]; then b64=" -TestArgs64 $enc"; fi
     fi
     # ssh returns the remote exit code; $LASTEXITCODE is propagated explicitly for pwsh.
-    # SYNCLET_LIVE_URL / SYNCLET_LIVE_TOKEN (live server tests) are forwarded when set.
+    # SYNCLET_LIVE_URL / SYNCLET_LIVE_TOKEN (live server tests) are forwarded when set. They go through stdin, one
+    # NAME=<base64> per line: a command line can be read by other processes and ends up in logs.
     envs=""
     for v in SYNCLET_LIVE_URL SYNCLET_LIVE_TOKEN; do
-      if [ -n "${!v:-}" ]; then envs+="\$env:$v = '${!v//\'/\'\'}'; "; fi
+      if [ -n "${!v:-}" ]; then envs+="$v=$(printf '%s' "${!v}" | base64 | tr -d '\n')"$'\n'; fi
     done
-    ssh "$host" "${envs}${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task test$b64; exit \$LASTEXITCODE"
+    read_envs='foreach ($l in @($input)) { $n, $v = $l -split "=", 2; if ($v) { Set-Item "Env:$n" ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($v))) } }; '
+    printf '%s' "$envs" |
+      ssh "$host" "${read_envs}${fake}Set-Location '$dest\\apps\\desktop'; pwsh -NoProfile -File packaging\\windows\\build.ps1 -Task test$b64; exit \$LASTEXITCODE"
     ;;
   integration)
     ship

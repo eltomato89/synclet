@@ -205,14 +205,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         CancellationToken ct = default) =>
         StartAsync(account, vault, paths, (db, host, token) =>
         {
-            // Composed like SyncAccountRuntime.Create (shared client, tus state in db), but by hand: sign-out needs the
-            // API for UnregisterCurrentDeviceAsync, which the runtime does not expose.
-            var http = SyncHttp.Shared;
-            var api = SyncApiClient.Create(http, account.Origin, token, db);
-            var events = new EventStream(http, account.Origin, token);
-            var runtime = new SyncAccountRuntime(account, api, events, db, host, TimeProvider.System,
-                CultureInfo.CurrentUICulture, account.DeviceName, FallbackDevice);
-            return (runtime, api);
+            var runtime = SyncAccountRuntime.Create(account, token, db, host, CultureInfo.CurrentUICulture, FallbackDevice);
+            return (runtime, runtime.Api);
         }, log ?? NullSyncLog.Instance, ct);
 
     internal static async Task<WindowsAccountHost> StartAsync(Account account, ITokenVault vault, AppPaths paths,
