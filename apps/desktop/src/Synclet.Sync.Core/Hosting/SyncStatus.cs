@@ -19,10 +19,20 @@ public enum SyncState
     SignedOut,
     /// <summary>The last round failed with a non-transient error (see <see cref="SyncStatus.Problems"/>); retried by polling.</summary>
     Error,
+    /// <summary>
+    /// The server's certificate is neither trusted by the system nor the accepted one: nothing is sent, everything
+    /// local (also queued uploads) stays. The user has to look at it (<see cref="SyncProblem.CertificateRefused"/>);
+    /// polling goes on, so an acceptable certificate resumes by itself.
+    /// </summary>
+    CertificateRefused,
 }
 
 /// <summary>A problem to show to the user. <see cref="Code"/> is the stable error code (or a client code).</summary>
-public sealed record SyncProblem(DateTimeOffset At, string? Path, string Code, string Message);
+public sealed record SyncProblem(DateTimeOffset At, string? Path, string Code, string Message)
+{
+    /// <summary><see cref="Code"/> of the problem that goes with <see cref="SyncState.CertificateRefused"/>.</summary>
+    public const string CertificateRefused = "certificate_refused";
+}
 
 public enum TransferDirection
 {

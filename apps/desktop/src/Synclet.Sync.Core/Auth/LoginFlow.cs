@@ -19,13 +19,19 @@ public sealed class LoginFlow
 {
     private static readonly TimeSpan BestEffortTimeout = TimeSpan.FromSeconds(3);
 
-    private readonly HttpClient _http;
+    private readonly Func<Uri, string?, HttpClient> _http;
     private readonly AccountStore _accounts;
     private readonly ITokenVault _vault;
     private readonly TimeProvider _time;
 
-    /// <param name="http">Shared client without <c>BaseAddress</c>; not disposed here.</param>
-    public LoginFlow(HttpClient http, AccountStore accounts, ITokenVault vault, TimeProvider time)
+    /// <summary>With the clients of <see cref="SyncHttp.For"/>.</summary>
+    public LoginFlow(AccountStore accounts, ITokenVault vault, TimeProvider time)
+        : this(SyncHttp.For, accounts, vault, time)
+    {
+    }
+
+    /// <param name="http">The client for an origin and the certificate accepted for it; not disposed here.</param>
+    internal LoginFlow(Func<Uri, string?, HttpClient> http, AccountStore accounts, ITokenVault vault, TimeProvider time)
     {
         _http = http;
         _accounts = accounts;
@@ -39,12 +45,20 @@ public sealed class LoginFlow
     /// device token (on failure the device is unregistered again and the error rethrown) → sign the account's
     /// previous device token out (best effort, 3 s) → end the login session → store the account.
     /// </summary>
+    /// <param name="certificateSha256">
+    /// The certificate the user accepted for <paramref name="origin"/> (<see cref="SyncHttp.CheckCertificateAsync"/>); stored
+    /// with the account. Null: only what the system trusts. The browser does not know it and shows its own warning.
+    /// </param>
+    /// <param name="signInAgainKey"><see cref="Account.Key"/> of the account the user signs in again; null adds one.</param>
+    /// <exception cref="ArgumentException">Plain http to another device.</exception>
     /// <exception cref="LoginException">The browser's return carried a wrong state, an error or no code.</exception>
     /// <exception cref="SyncApiException">A server call failed.</exception>
     public async Task<Account> SignInAsync(Uri origin, string? loginHint, LoginOptions options, Func<Uri, Task> openBrowser,
-        CancellationToken ct)
+        CancellationToken ct, string? certificateSha256 = null, string? signInAgainKey = null)
     {
-        var auth = new AuthClient(_http, origin, _time);
+        if (ServerUrl.IsUnencrypted(origin)) throw new HttpsRequiredException("Plain http is only allowed for this device; use https.", nameof(origin));
+        var http = _http(origin, certificateSha256);
+        var auth = new AuthClient(http, origin, _time);
         var (verifier, challenge, state) = Pkce.Create();
 
         string code;
@@ -76,7 +90,7 @@ public sealed class LoginFlow
         {
             registration = await auth.RegisterDeviceAsync(tokens.AccessToken, DeviceNameOrFallback(options), options.Platform,
                 options.AppVersion, InstallationId.From(options.InstallationRawId), ct).ConfigureAwait(false);
-            remote = await StoreDeviceTokenAsync(origin, registration, ct).ConfigureAwait(false);
+            remote = await StoreDeviceTokenAsync(http, origin, registration, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -91,9 +105,23 @@ public sealed class LoginFlow
             ? AuthClient.Truncate(DeviceNameOrFallback(options), AuthClient.MaxDeviceName)
             : registration.Device.Name;
         var account = new Account(remote.OrganizationId, AccountStore.Key16(remote.OrganizationId), origin, remote.UserId,
-            remote.Slug, remote.DisplayName, deviceName, existing?.AddedAt ?? _time.GetUtcNow());
+            remote.Slug, remote.DisplayName, deviceName, existing?.AddedAt ?? _time.GetUtcNow(),
+            certificateSha256, FolderOrigin(existing, origin, signInAgainKey));
         _accounts.Save(account);
         return account;
+    }
+
+    /// <summary>
+    /// The sync folder stays with another address only when the user signed exactly this account in again there. A server
+    /// that merely claims to be the account's does not get the folder of the existing one.
+    /// </summary>
+    private static Uri? FolderOrigin(Account? existing, Uri origin, string? signInAgainKey)
+    {
+        if (existing is null) return null;
+        if (ServerUrl.SameOrigin(existing.Origin, origin)) return existing.FolderOrigin;
+        if (signInAgainKey != existing.Key) return null;
+        var first = existing.FolderOrigin ?? existing.Origin;
+        return ServerUrl.SameOrigin(first, origin) ? null : first;
     }
 
     /// <summary>
@@ -103,7 +131,8 @@ public sealed class LoginFlow
     public async Task SignOutAsync(Account account, CancellationToken ct)
     {
         var token = await _vault.GetAsync(account.Key).ConfigureAwait(false);
-        if (token != null) await UnregisterBestEffortAsync(account.Origin, token, ct).ConfigureAwait(false);
+        if (token != null)
+            await UnregisterBestEffortAsync(_http(account.Origin, account.CertificateSha256), account.Origin, token, ct).ConfigureAwait(false);
         await _vault.DeleteAsync(account.Key).ConfigureAwait(false);
         _accounts.Remove(account.Key);
     }
@@ -120,15 +149,16 @@ public sealed class LoginFlow
     /// Fetches the account, stores the new device token and signs a previous one of the same account out. Whatever
     /// fails (also cancellation) before the token is stored unregisters the new device again, so no orphan stays.
     /// </summary>
-    private async Task<SyncAccount> StoreDeviceTokenAsync(Uri origin, DeviceRegistration registration, CancellationToken ct)
+    private async Task<SyncAccount> StoreDeviceTokenAsync(HttpClient http, Uri origin, DeviceRegistration registration,
+        CancellationToken ct)
     {
         string key;
         string? previousToken;
-        Uri previousOrigin;
+        Account? previous;
         SyncAccount remote;
         try
         {
-            var device = new SyncApiClient(_http, origin, registration.Token, _time);
+            var device = new SyncApiClient(http, origin, registration.Token, _time);
             try
             {
                 // Authoritative for spaces; the registration's copy is the fallback.
@@ -141,31 +171,36 @@ public sealed class LoginFlow
 
             key = remote.OrganizationId;
             previousToken = await _vault.GetAsync(key).ConfigureAwait(false);
-            previousOrigin = _accounts.Load().FirstOrDefault(a => a.Key == key)?.Origin ?? origin;
+            previous = _accounts.Load().FirstOrDefault(a => a.Key == key);
             await _vault.SetAsync(key, registration.Token).ConfigureAwait(false);
         }
         catch
         {
             // The token is not kept: do not leave an orphaned device behind.
-            await UnregisterBestEffortAsync(origin, registration.Token, CancellationToken.None).ConfigureAwait(false);
+            await UnregisterBestEffortAsync(http, origin, registration.Token, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
 
         // Only now that the new token is stored: the server may already have revoked the previous one (same
         // installationId, §2.2) – that is fine.
         if (previousToken != null && previousToken != registration.Token)
-            await UnregisterBestEffortAsync(previousOrigin, previousToken, ct).ConfigureAwait(false);
+        {
+            // At the origin it belongs to, with the certificate just accepted when that is the same one.
+            var previousOrigin = previous?.Origin ?? origin;
+            var client = ServerUrl.SameOrigin(previousOrigin, origin) ? http : _http(previousOrigin, previous?.CertificateSha256);
+            await UnregisterBestEffortAsync(client, previousOrigin, previousToken, ct).ConfigureAwait(false);
+        }
         return remote;
     }
 
     /// <summary><c>DELETE /devices/current</c> with <paramref name="token"/>, at most 3 s; every failure is ignored.</summary>
-    private async Task UnregisterBestEffortAsync(Uri origin, string token, CancellationToken ct)
+    private async Task UnregisterBestEffortAsync(HttpClient http, Uri origin, string token, CancellationToken ct)
     {
         try
         {
             using var timeout = new CancellationTokenSource(BestEffortTimeout, _time);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
-            await new SyncApiClient(_http, origin, token, _time).UnregisterCurrentDeviceAsync(linked.Token).ConfigureAwait(false);
+            await new SyncApiClient(http, origin, token, _time).UnregisterCurrentDeviceAsync(linked.Token).ConfigureAwait(false);
         }
         catch (Exception e) when (e is SyncApiException or OperationCanceledException)
         {

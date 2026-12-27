@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Synclet.Desktop.UI.Localization;
 using Synclet.Desktop.UI.Services;
+using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Hosting;
 
 namespace Synclet.Desktop.UI.ViewModels;
@@ -61,12 +62,29 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     private bool _isSigningOut;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Prompt))]
     private SignOutViewModel? _signOutPrompt;
+
+    /// <summary>The question about the server's certificate, while it is open.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(Prompt))]
+    private CertificateViewModel? _certificatePrompt;
+
+    /// <summary>The open question, shown over the account.</summary>
+    public object? Prompt => (object?)SignOutPrompt ?? CertificatePrompt;
 
     [ObservableProperty]
     private string? _errorText;
 
     public bool NeedsSignIn => Status.State is SyncState.AuthRequired or SyncState.SignedOut;
+
+    /// <summary>Signed in with plain http by an earlier version: it goes on, with a permanent note.</summary>
+    public bool IsUnencrypted => ServerUrl.IsUnencrypted(Session.Account.Origin);
+
+    public bool OffersSignIn => NeedsSignIn || IsUnencrypted;
+
+    /// <summary>The server's certificate was refused and no round succeeded since.</summary>
+    public bool NeedsCertificateCheck => Status.Problems.Any(p => p.Code == SyncProblem.CertificateRefused);
 
     public bool HasTransfers => Transfers.Count > 0;
 
@@ -74,6 +92,9 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
 
     /// <summary>"Erneut anmelden" was chosen; the main view opens the sign-in for this account.</summary>
     public event Action<AccountViewModel>? SignInAgainRequested;
+
+    /// <summary>The account runs in a new session (its certificate was accepted).</summary>
+    public event Action<AccountSession>? Replaced;
 
     /// <summary>The account was signed out and is gone.</summary>
     public event Action<AccountViewModel>? SignedOut;
@@ -95,6 +116,8 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
         Problems.Clear();
         foreach (var p in status.Problems) Problems.Add(new ProblemViewModel(p));
         OnPropertyChanged(nameof(NeedsSignIn));
+        OnPropertyChanged(nameof(OffersSignIn));
+        OnPropertyChanged(nameof(NeedsCertificateCheck));
         OnPropertyChanged(nameof(HasTransfers));
         OnPropertyChanged(nameof(HasProblems));
         // Spaces only change in a sync round; reading them on every progress update is not needed.
@@ -126,6 +149,48 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
 
     [RelayCommand]
     private void SignInAgain() => SignInAgainRequested?.Invoke(this);
+
+    /// <summary>
+    /// "Zertifikat prüfen…": asks the server for its certificate again and shows it with the one accepted before. When it
+    /// is trusted or the accepted one by now, syncing just goes on.
+    /// </summary>
+    [RelayCommand]
+    private async Task CheckCertificateAsync()
+    {
+        ErrorText = null;
+        var origin = Session.Account.Origin;
+        var known = Session.Account.CertificateSha256;
+        try
+        {
+            var certificate = await _platform.CheckCertificateAsync(origin, CancellationToken.None);
+            if (certificate is null || ServerCertificate.SameFingerprint(known, certificate.Sha256))
+            {
+                _platform.SyncNow();
+                return;
+            }
+            if (Prompt is not null) return;
+            CertificatePrompt = new CertificateViewModel(origin, certificate, known, forSignIn: false,
+                accepted => _ = AnswerCertificateAsync(certificate, accepted));
+        }
+        catch (Exception e)
+        {
+            ErrorText = AddAccountViewModel.Describe(e, origin, userCancelled: false);
+        }
+    }
+
+    private async Task AnswerCertificateAsync(ServerCertificate certificate, bool accepted)
+    {
+        CertificatePrompt = null;
+        if (!accepted) return;
+        try
+        {
+            Replaced?.Invoke(await _platform.AcceptCertificateAsync(Session, certificate.Sha256));
+        }
+        catch (Exception e)
+        {
+            ErrorText = Strings.Format("Error_AcceptCertificate", e.Message);
+        }
+    }
 
     /// <summary>
     /// "Abmelden…": always asks first; lists the files that were not uploaded yet (read off the UI thread). When the

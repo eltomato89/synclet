@@ -59,6 +59,24 @@ public class HeadlessTests
             main.AddAccount();
             Single<AddAccountView>(window);
 
+            // The certificate question: everything behind it is disabled and Cancel is the default.
+            platform.Certificate = new ServerCertificate("files.example.com", new string('A', 64), DateTimeOffset.UnixEpoch, CertificateIssues.SelfSigned);
+            var add = (AddAccountViewModel)main.Page!;
+            add.ServerUrl = "files.example.com";
+            add.SignInCommand.Execute(null);
+            var question = Single<CertificateView>(window);
+            Assert.True(main.IsModalOpen);
+            Assert.False(Single<AddAccountView>(window).FindControl<TextBox>("ServerBox")!.IsEffectivelyEnabled);
+            var cancel = question.FindControl<Button>("CancelButton")!;
+            var accept = question.FindControl<Button>("AcceptButton")!;
+            Assert.True(cancel is { IsDefault: true, IsCancel: true, IsFocused: true });
+            Assert.False(accept.IsDefault);
+            Assert.StartsWith("AA:AA:", question.FindControl<SelectableTextBlock>("FingerprintText")!.Text);
+            cancel.Command!.Execute(null);
+            Dispatcher.UIThread.RunJobs();
+            Assert.False(main.IsModalOpen);
+            Assert.Empty(platform.AddCalls);
+
             main.ShowSettings();
             Single<SettingsView>(window);
 

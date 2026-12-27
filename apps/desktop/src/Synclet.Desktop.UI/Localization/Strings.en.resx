@@ -90,4 +90,26 @@
   <data name="Tray_Open" xml:space="preserve"><value>Open Synclet</value></data>
   <data name="Tray_SyncNow" xml:space="preserve"><value>Sync Now</value></data>
   <data name="Tray_Quit" xml:space="preserve"><value>Quit Synclet</value></data>
+  <data name="Status_CertificateRefused" xml:space="preserve"><value>Check the server’s certificate</value></data>
+  <data name="Account_Unencrypted" xml:space="preserve"><value>Connection not encrypted: others on the network can read along. Sign in again with the server’s https:// address.</value></data>
+  <data name="Account_CheckCertificate" xml:space="preserve"><value>Check Certificate…</value></data>
+  <data name="Error_AcceptCertificate" xml:space="preserve"><value>The certificate could not be saved: {0}</value></data>
+  <data name="AddAccount_HttpsOnly" xml:space="preserve"><value>Only https:// addresses are allowed. Self-signed certificates work too: Synclet then shows the fingerprint for you to compare.</value></data>
+  <data name="AddAccount_Checking" xml:space="preserve"><value>Checking the server…</value></data>
+  <data name="AddAccount_CertificateRejected" xml:space="preserve"><value>The certificate was not accepted. No sign-in data was sent.</value></data>
+  <data name="AddAccount_CertificateChanged" xml:space="preserve"><value>{0} showed a different certificate during the sign-in. Please try again.</value></data>
+  <data name="Certificate_Title" xml:space="preserve"><value>This certificate is not trusted</value></data>
+  <data name="Certificate_TitleChanged" xml:space="preserve"><value>The server’s certificate has changed</value></data>
+  <data name="Certificate_SelfSigned" xml:space="preserve"><value>The certificate is self-signed.</value></data>
+  <data name="Certificate_UnknownIssuer" xml:space="preserve"><value>This device does not know the issuer of the certificate.</value></data>
+  <data name="Certificate_WrongName" xml:space="preserve"><value>The certificate is not valid for this address.</value></data>
+  <data name="Certificate_Expired" xml:space="preserve"><value>The certificate has expired.</value></data>
+  <data name="Certificate_NotYetValid" xml:space="preserve"><value>The certificate is not valid yet.</value></data>
+  <data name="Certificate_Other" xml:space="preserve"><value>This device could not verify the certificate.</value></data>
+  <data name="Certificate_Fingerprint" xml:space="preserve"><value>SHA-256 fingerprint</value></data>
+  <data name="Certificate_KnownFingerprint" xml:space="preserve"><value>Fingerprint accepted before</value></data>
+  <data name="Certificate_ValidUntil" xml:space="preserve"><value>Valid until</value></data>
+  <data name="Certificate_Compare" xml:space="preserve"><value>Compare the fingerprint with the one on your server. Cancel if you are unsure: someone could be posing as your server.</value></data>
+  <data name="Certificate_BrowserHint" xml:space="preserve"><value>The browser does not know your decision and shows a warning of its own. Compare the certificate there too before you continue and enter your password.</value></data>
+  <data name="Certificate_Accept" xml:space="preserve"><value>Accept Certificate</value></data>
 </root>
