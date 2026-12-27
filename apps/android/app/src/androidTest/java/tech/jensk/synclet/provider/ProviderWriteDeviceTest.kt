@@ -31,6 +31,8 @@ import tech.jensk.synclet.core.api.SyncSpace
 import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.upload.UploadQueue
+import tech.jensk.synclet.core.upload.UploadStatus
+import tech.jensk.synclet.core.upload.WorkingCopies
 
 /**
  * Write-on-close cases that need the real ParcelFileDescriptor close channel (Robolectric 4.17 never reports
@@ -62,13 +64,15 @@ class ProviderWriteDeviceTest {
         dir.deleteRecursively()
     }
 
-    @Test fun crashedWriterIsNotUploaded() {
+    @Test fun crashedWriterIsKeptButNotUploaded() {
         enqueueItem()
         val pfd = provider.openDocument("srv:u1/$F1", "w", null)
         FileOutputStream(pfd.fileDescriptor).write("half".toByteArray())
         pfd.closeWithError("crash")
-        waitUntil { workFiles().isEmpty() }                 // the listener ran and dropped the copy
-        assertTrue(env.uploadQueue.entries.value.isEmpty())
+        waitUntil { env.uploadQueue.entries.value.isNotEmpty() }      // the listener ran and kept the copy
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.FAILED, entry.status)
+        assertEquals("half", env.uploadQueue.copyFile(entry.id).readText())
         assertTrue(env.scheduled.isEmpty())
     }
 
@@ -102,7 +106,7 @@ class ProviderWriteDeviceTest {
         capabilities = Capabilities(read = true, write = true, rename = true, move = true, delete = true),
     )
 
-    private fun workFiles(): List<File> = File(context.cacheDir, "provider-work").walkTopDown().filter { it.isFile }.toList()
+    private fun workFiles(): List<File> = File(dir, "work").walkTopDown().filter { it.isFile }.toList()
 
     private fun waitUntil(ms: Long = 5_000, cond: () -> Boolean) {
         val end = System.currentTimeMillis() + ms
@@ -126,6 +130,7 @@ private class DeviceProviderEnvironment(server: MockWebServer, dir: File) : Prov
     override val listingCache = ListingCache()
     override val fileCache = FileCache(File(dir, "files"))
     override val uploadQueue = UploadQueue(File(dir, "uploads"))
+    override val workingCopies = WorkingCopies(File(dir, "work"))
     override val notifier = object : ProviderNotifier {
         override fun rootsChanged() {}
         override fun childrenChanged(accountKey: String, folderId: String) {}

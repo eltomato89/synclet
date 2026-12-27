@@ -21,11 +21,9 @@ import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.time.Instant
-import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlinx.coroutines.CancellationException
@@ -45,11 +43,13 @@ import tech.jensk.synclet.core.api.SyncSpace
 import tech.jensk.synclet.core.api.recent
 import tech.jensk.synclet.core.api.search
 import tech.jensk.synclet.core.api.sha256Hex
-import tech.jensk.synclet.core.api.shortKey
 import tech.jensk.synclet.core.layout.DocumentIds
 import tech.jensk.synclet.core.layout.SpaceLayout
 import tech.jensk.synclet.core.upload.dropReplacesOf
+import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadNotifications
+import tech.jensk.synclet.core.upload.WorkingCopies
+import tech.jensk.synclet.core.upload.WorkingEdit
 import tech.jensk.synclet.ui.components.nameProblemMessage
 import tech.jensk.synclet.ui.components.syncErrorMessage
 
@@ -59,13 +59,13 @@ import tech.jensk.synclet.ui.components.syncErrorMessage
  * network calls are allowed; they honour the CancellationSignal. Never touch the environment in onCreate:
  * providers are created before Application.onCreate.
  *
- * Writes go to a working copy in `cacheDir/provider-work` (never `filesDir/uploads`, whose unknown files the upload
- * queue prunes); on close a changed copy is handed to the upload queue as a `replace` with the etag seen at open.
+ * Writes go to a working copy ([WorkingCopies]); on close a changed copy is handed to the upload queue as a `replace` with the etag seen at open.
  * Until that upload is done, reads serve the queued copy (read-after-write returns the new content).
  *
  * Limitation: a client that calls `ParcelFileDescriptor.detachFd()` on a writable descriptor reports "detached"
- * through the close channel, which the listener sees as an error – its edit is dropped like a crashed writer's
- * (with an "upload failed" notification), because the provider can no longer tell when the content is final.
+ * through the close channel, which the listener sees as an error. Like a crashed writer's, its edit is then kept as a
+ * failed upload (with a notification) that the user can upload as a copy, because the provider can no longer tell
+ * when the content is final.
  */
 class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
     internal var environmentOverride: ProviderEnvironment? = null
@@ -81,7 +81,6 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
     private val loading: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val closeHandler: Handler by lazy { Handler(HandlerThread("synclet-documents-close").apply { start() }.looper) }
     private val writes = OpenWrites()
-    private val workDirSwept = AtomicBoolean(false)
 
     override fun onCreate(): Boolean = true
 
@@ -286,60 +285,89 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
             return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
         }
 
-        val work = File(workDir(ref.accountKey), UUID.randomUUID().toString())
-        // "w" truncates like "wt" (as ParcelFileDescriptor.parseMode does on devices); "rw" and "wa" start from the content.
-        val truncate = accessMode and ParcelFileDescriptor.MODE_TRUNCATE != 0 || mode == "w"
-        val baseSha = try {
-            if (truncate) { work.createNewFile(); null }
-            else { (pendingCopy ?: readable(session, ref.accountKey, item, signal)).copyTo(work, overwrite = true); sha256Hex(work) }
-        } catch (e: IOException) {
-            work.delete()
-            throw if (e is FileNotFoundException) e else FileNotFoundException(e.message)
-        }
         val accountKey = ref.accountKey
-        val ifMatch = item.contentEtag ?: item.etag
         val parentId = item.parentId ?: SyncItem.ROOT_ID
         // A file directly in a space root: its parent is the space (the root item itself is never listed).
         val parentName = session.layout.spaceForRootId(parentId)?.let { session.layout.displayName(it, env.personalSpaceName()) }
             ?: env.listingCache.item(accountKey, parentId)?.name ?: ""
-        val appContext = ctx.applicationContext
+        var edit = WorkingEdit(accountKey = accountKey, itemId = item.id, parentId = parentId, parentName = parentName, name = item.name,
+            ifMatch = item.contentEtag ?: item.etag, chainAfter = pending?.id)
+        val copies = env.workingCopies
+        val work = copies.file(edit)
+        // "w" truncates like "wt" (as ParcelFileDescriptor.parseMode does on devices); "rw" and "wa" start from the content.
+        val truncate = accessMode and ParcelFileDescriptor.MODE_TRUNCATE != 0 || mode == "w"
+        try {
+            if (truncate) work.createNewFile()
+            else {
+                (pendingCopy ?: readable(session, accountKey, item, signal)).copyTo(work, overwrite = true)
+                edit = edit.copy(baseSha = sha256Hex(work))
+            }
+            copies.save(edit)
+        } catch (e: IOException) {
+            copies.discard(edit)
+            throw if (e is FileNotFoundException) e else FileNotFoundException(e.message)
+        }
         writes.begin(writeKey)
         try {
             return openWritable(work, accessMode, closeHandler) { error ->
-                try {
-                    when {
-                        error != null -> {
-                            // The other app crashed (or detached the descriptor): never upload half a file, but say so.
-                            work.delete()
-                            runCatching { UploadNotifications.failed(appContext, item.name) }
-                        }
-                        env.session(accountKey) == null -> work.delete()                 // signed out meanwhile
-                        baseSha != null && sha256Hex(work) == baseSha -> work.delete()   // opened rw, nothing changed
-                        else -> {
-                            runBlocking {
-                                env.uploadQueue.enqueueReplace(accountKey, item.id, parentId, parentName, item.name,
-                                    ifMatch, work, chainAfter = pending?.id)
-                            }
-                            env.scheduleUploads(accountKey)
-                            env.notifier.documentChanged(accountKey, item.id)
-                            // DocumentsUI shows the new size/mtime once the parent listing is reloaded.
-                            changed(accountKey, parentId)
-                        }
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "could not queue the changed document", e)
-                    work.delete()
-                    // Never lose an edit silently.
-                    runCatching { UploadNotifications.failed(appContext, item.name) }
-                } finally {
-                    writes.end(writeKey)
-                }
+                try { closed(edit, work, error) } finally { writes.end(writeKey) }
             }
         } catch (e: IOException) {
             writes.end(writeKey)
-            work.delete()
+            copies.discard(edit)
             throw if (e is FileNotFoundException) e else FileNotFoundException(e.message)
         }
+    }
+
+    /** The other app is done with [work]. Whatever goes wrong here, its content is kept (see [WorkingCopies]). */
+    private fun closed(edit: WorkingEdit, work: File, error: IOException?) {
+        val copies = env.workingCopies
+        if (env.session(edit.accountKey) == null) return copies.discard(edit)       // signed out meanwhile
+        try {
+            val unchanged = edit.baseSha != null && sha256Hex(work) == edit.baseSha
+            when {
+                unchanged -> copies.discard(edit)                                    // opened rw, nothing changed
+                error != null -> {
+                    // The other app crashed (or detached the descriptor): never upload half a file by itself.
+                    if (copies.hasContent(edit)) keepFailed(edit, work, UploadFailure.INCOMPLETE, null) else copies.discard(edit)
+                    notifyFailed(edit)
+                }
+                else -> queue(edit.copy(closed = true), work)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not handle a closed document; its working copy stays", e)
+            notifyFailed(edit)
+        }
+    }
+
+    private fun queue(edit: WorkingEdit, work: File) {
+        // From here on the content is known to be complete, also for a restart.
+        runCatching { env.workingCopies.save(edit) }
+        try {
+            runBlocking {
+                env.uploadQueue.enqueueReplace(edit.accountKey, edit.itemId, edit.parentId, edit.parentName, edit.name,
+                    edit.ifMatch, work, edit.chainAfter, id = edit.id)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "could not queue the changed document", e)
+            keepFailed(edit, work, UploadFailure.OTHER, e.message)
+            notifyFailed(edit)
+            return
+        }
+        env.workingCopies.discard(edit)
+        env.scheduleUploads(edit.accountKey)
+        env.notifier.documentChanged(edit.accountKey, edit.itemId)
+        // DocumentsUI shows the new size/mtime once the parent listing is reloaded.
+        changed(edit.accountKey, edit.parentId)
+    }
+
+    /** Lists the edit as a failed upload. Its record stays until the queue has it on disk. */
+    private fun keepFailed(edit: WorkingEdit, work: File, failure: UploadFailure, message: String?) {
+        if (runBlocking { env.uploadQueue.keepFailed(edit, work, failure, message) }) env.workingCopies.discard(edit)
+    }
+
+    private fun notifyFailed(edit: WorkingEdit) {
+        runCatching { UploadNotifications.failed(ctx.applicationContext, edit.name) }
     }
 
     private fun readable(session: AccountSession, accountKey: String, item: SyncItem, signal: CancellationSignal?): File =
@@ -354,20 +382,6 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
         } catch (e: Exception) {
             throw notFound(e)
         }
-
-    /**
-     * Working copies of open writers, one directory per account (sign-out clears it, [clearWorkCopies]); leftovers of
-     * a killed process (older than a day) are removed once.
-     */
-    private fun workDir(accountKey: String): File {
-        val root = File(ctx.cacheDir, WORK_DIR)
-        if (workDirSwept.compareAndSet(false, true)) {
-            val cutoff = System.currentTimeMillis() - 24 * 3_600_000L
-            root.walkBottomUp().filter { it != root && it.lastModified() < cutoff && (it.isFile || it.list().isNullOrEmpty()) }
-                .forEach { it.delete() }
-        }
-        return File(root, shortKey(accountKey)).apply { mkdirs() }
-    }
 
     override fun openDocumentThumbnail(documentId: String, sizeHint: Point?, signal: CancellationSignal?): AssetFileDescriptor {
         ready()
@@ -607,14 +621,9 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
         private const val MAX_DEPTH = 64
         private const val HAND_OVER_WAIT_MS = 1_000L
         private const val CANCEL_POLL_MS = 20L
-        private const val WORK_DIR = "provider-work"
         /** The `query` parameter of a search URI (DocumentsContract.buildSearchDocumentsUri). */
         private const val URI_QUERY_PARAM = "query"
 
-        /** Sign-out: the account's working copies of open writers go too (their close then uploads nothing). */
-        fun clearWorkCopies(context: Context, accountKey: String) {
-            File(File(context.cacheDir, WORK_DIR), shortKey(accountKey)).deleteRecursively()
-        }
         private val ROOT_PROJECTION = arrayOf(Root.COLUMN_ROOT_ID, Root.COLUMN_DOCUMENT_ID, Root.COLUMN_TITLE, Root.COLUMN_SUMMARY,
             Root.COLUMN_FLAGS, Root.COLUMN_ICON, Root.COLUMN_AVAILABLE_BYTES)
         private val DOCUMENT_PROJECTION = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,

@@ -107,6 +107,6 @@ Permission justifications:
 - No offline browsing or pinning of folders.
 - No camera auto-upload.
 - No push notifications: the Files app views are current when you open them.
-- Third-party apps decide when they save: an edit is uploaded when the other app closes the file.
+- Third-party apps decide when they save: an edit is uploaded when the other app closes the file. If that app crashes, or hands the file over in a way that hides the close (`detachFd()`), the edit is kept under **More → Uploads**; "Try Again" uploads it as a separate copy. Edits interrupted by the end of the Synclet process are uploaded at the next start, as a separate copy unless the other app had closed the file.
 - Android 15 limits `dataSync` foreground services in time; the upload resumes (tus) when the system stops it.
 - Self-signed certificates are not supported in release builds (system CAs only).

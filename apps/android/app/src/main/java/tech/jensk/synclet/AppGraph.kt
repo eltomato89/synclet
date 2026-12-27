@@ -42,11 +42,11 @@ import tech.jensk.synclet.core.upload.UploadNames
 import tech.jensk.synclet.core.upload.UploadQueue
 import tech.jensk.synclet.core.upload.UploadScheduler
 import tech.jensk.synclet.core.upload.Uploader
+import tech.jensk.synclet.core.upload.WorkingCopies
 import tech.jensk.synclet.provider.ContentResolverNotifier
 import tech.jensk.synclet.provider.ProviderEnvironment
 import tech.jensk.synclet.share.ShareIntentParser
 import tech.jensk.synclet.provider.ProviderNotifier
-import tech.jensk.synclet.provider.SyncletDocumentsProvider
 import tech.jensk.synclet.sync.ForegroundSync
 import tech.jensk.synclet.core.R as CoreR
 
@@ -66,6 +66,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     val tokenVault = TokenVault.create(app)
     val settings = AppSettings.create(app)
     override val uploadQueue = UploadQueue(File(app.filesDir, "uploads"))
+    override val workingCopies = WorkingCopies(File(app.filesDir, "provider-work"))
     override val fileCache = FileCache(File(app.cacheDir, "files"))
     override val listingCache = ListingCache()
     val imageLoader: ImageLoader = ThumbnailCache.newImageLoader(app, http, File(app.cacheDir, "thumbnails"))
@@ -93,6 +94,8 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
             try {
                 accounts.load()
                 uploadQueue.load()
+                // Before the ready gate opens (no document is open yet) and before prune() sweeps unknown copies.
+                workingCopies.recover(uploadQueue, accounts.accounts.value.map { it.key }.toSet())
                 uploadQueue.prune()          // finished entries leave the list after 24 h even without new uploads
                 ready.complete(Unit)
             } catch (e: Throwable) {
@@ -199,7 +202,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         UploadScheduler.cancel(app, key)
         uploadQueue.removeAccount(key)
         fileCache.clearAccount(key)
-        withContext(Dispatchers.IO) { SyncletDocumentsProvider.clearWorkCopies(app, key) }
+        withContext(Dispatchers.IO) { workingCopies.clearAccount(key) }
         listingCache.clear(key)
         withContext(Dispatchers.IO) {
             imageLoader.diskCache?.clear()

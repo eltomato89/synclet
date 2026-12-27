@@ -60,6 +60,7 @@ class Uploader(
         entry.conflictCopyName?.let { copyName ->
             return UploadOutcome.Done(create(entry, copy, copyName, entry.parentId, onProgress), copyName)
         }
+        if (entry.asCopy) return uploadAsCopy(entry, copy, entry.parentId, onProgress)
         if (entry.itemId == null || entry.ifMatch == null) return UploadOutcome.Failed(UploadFailure.OTHER, "replace without base")
         val (itemId, ifMatch) = resolveBase(entry) ?: return UploadOutcome.Retry("waiting for the previous upload of this file")
         return try {
@@ -69,15 +70,7 @@ class Uploader(
         } catch (e: SyncError.Http) {
             when {
                 // Changed on the server meanwhile: keep our content as a conflict copy next to it (§6.3).
-                e.status == 412 && e.code == ErrorCodes.CONFLICT -> {
-                    val copyName = ConflictNaming.name(entry.name, deviceName, conflictWord, now())
-                    val parentId = e.item?.parentId ?: entry.parentId
-                    // Persist the decision first: an interrupted copy upload must resume as the conflict copy.
-                    val fresh = queue.update(entry.id) {
-                        it.copy(conflictCopyName = copyName, parentId = parentId, tusUrl = null, tusOffset = 0, sent = 0)
-                    } ?: throw RemovedSignal()
-                    UploadOutcome.Done(create(fresh, copy, copyName, parentId, onProgress), copyName)
-                }
+                e.status == 412 && e.code == ErrorCodes.CONFLICT -> uploadAsCopy(entry, copy, e.item?.parentId ?: entry.parentId, onProgress)
                 // The file was deleted meanwhile: the content is not lost, it comes back as a new file (Spec-Klärung 9).
                 e.status == 404 && e.code == ErrorCodes.NOT_FOUND -> {
                     val fresh = queue.update(entry.id) { it.copy(tusUrl = null, tusOffset = 0, sent = 0) } ?: throw RemovedSignal()
@@ -86,6 +79,15 @@ class Uploader(
                 else -> throw e
             }
         }
+    }
+
+    private suspend fun uploadAsCopy(entry: UploadEntry, copy: File, parentId: String, onProgress: (Long) -> Unit): UploadOutcome {
+        val copyName = ConflictNaming.name(entry.name, deviceName, conflictWord, now())
+        // Persist the decision first: an interrupted copy upload must resume as the conflict copy.
+        val fresh = queue.update(entry.id) {
+            it.copy(conflictCopyName = copyName, parentId = parentId, tusUrl = null, tusOffset = 0, sent = 0)
+        } ?: throw RemovedSignal()
+        return UploadOutcome.Done(create(fresh, copy, copyName, parentId, onProgress), copyName)
     }
 
     /**
