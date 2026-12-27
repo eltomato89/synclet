@@ -14,6 +14,7 @@ import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
 import { ItemStore } from '../journal/item-store';
 import { JournalService, Tx } from '../journal/journal.service';
+import { pathBelow } from '../journal/subtree-sql';
 import { PrismaService, TX_OPTS } from '../prisma/prisma.service';
 import { SpacesRepo } from '../spaces/spaces.repo';
 import { PreparedVersion, StaleVersionError, VersionContentReplacer, VersionsService } from '../versions/versions.service';
@@ -719,7 +720,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
           await tx.$executeRaw`
             UPDATE "Item" SET "spaceId" = ${dst.id}::uuid, path = ${rel} || substring(path FROM char_length(${item.path}) + 1), "updatedAt" = now()
             WHERE "spaceId" = ${src.id}::uuid AND "deletedAt" IS NULL
-            AND left(path, char_length(${item.path}) + 1) = ${item.path} || '/'`;
+            AND ${pathBelow(item.path)}`;
         }
         let arrived = item.type === 'folder' ? [updated, ...(await this.store.liveDescendants(tx, dst.id, rel))] : [updated];
         // A copy has new inodes (and possibly coarser mtimes): without this the next write would

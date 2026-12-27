@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { Item } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import type { Tx } from './journal.service';
+import { pathBelow } from './subtree-sql';
 
 @Injectable()
 export class ItemStore {
@@ -22,14 +23,14 @@ export class ItemStore {
   liveDescendants(tx: Tx, spaceId: string, path: string): Promise<Item[]> {
     return tx.$queryRaw<Item[]>`
       SELECT * FROM "Item" WHERE "spaceId" = ${spaceId}::uuid AND "deletedAt" IS NULL
-      AND left(path, char_length(${path}) + 1) = ${path} || '/'`;
+      AND ${pathBelow(path)}`;
   }
 
   async rewritePrefix(tx: Tx, spaceId: string, oldPath: string, newPath: string): Promise<void> {
     await tx.$executeRaw`
       UPDATE "Item" SET path = ${newPath} || substring(path FROM char_length(${oldPath}) + 1), "updatedAt" = now()
       WHERE "spaceId" = ${spaceId}::uuid AND "deletedAt" IS NULL
-      AND left(path, char_length(${oldPath}) + 1) = ${oldPath} || '/'`;
+      AND ${pathBelow(oldPath)}`;
   }
 
   async tombstoneSubtree(tx: Tx, item: Item): Promise<Item[]> {
