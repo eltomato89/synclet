@@ -16,6 +16,46 @@ async function lstatOrNull(p: string) {
   return lstat(p, { bigint: true }).catch((e) => (code(e) === 'ENOENT' ? null : Promise.reject(e)));
 }
 
+/** fsync(2) answers of file systems that do not support it, and entries we may not open for reading. */
+const CANNOT_SYNC = ['EINVAL', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EACCES', 'EPERM'];
+/** Errors that mean a folder really was not written. Anything else: this file system cannot fsync folders. */
+const DIR_NOT_WRITTEN = ['EIO', 'ENOSPC', 'EDQUOT', 'ESTALE', 'ETIMEDOUT'];
+
+async function fsyncPath(abs: string): Promise<void> {
+  const fh = await open(abs, 'r');
+  try {
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
+}
+
+/** Makes the names in a folder (links, renames, removals) survive a power loss, where the file system can do that. */
+export async function syncDir(abs: string): Promise<void> {
+  await fsyncPath(abs).catch((e) => (DIR_NOT_WRITTEN.includes(code(e) ?? '') ? Promise.reject(e) : undefined));
+}
+
+/** mkdir -p whose new folders survive a power loss. */
+export async function mkdirSynced(abs: string): Promise<void> {
+  const first = await mkdir(abs, { recursive: true });
+  if (first === undefined) return;
+  for (let d = path.resolve(abs); ; d = path.dirname(d)) {
+    await syncDir(path.dirname(d));
+    if (d === path.resolve(first) || d === path.dirname(d)) return;
+  }
+}
+
+/** fsyncs every file and folder of a copied tree, contents before the folder that names them. */
+async function syncTree(abs: string): Promise<void> {
+  const st = await lstat(abs);
+  if (st.isDirectory()) {
+    for (const name of await readdir(abs)) await syncTree(path.join(abs, name));
+    await syncDir(abs);
+  } else if (st.isFile()) {
+    await fsyncPath(abs).catch((e) => (CANNOT_SYNC.includes(code(e) ?? '') ? undefined : Promise.reject(e)));
+  }
+}
+
 /**
  * Copies `src` to a new file `dst` (exclusive create), keeping the mtime, fsynced.
  * The source is opened first and `dst` is created with O_EXCL, so a failure can only ever
@@ -127,7 +167,8 @@ export async function moveNoReplace(src: string, dst: string): Promise<void> {
  * across file systems (e.g. /data -> /meta). The copy goes to an ignored temp name
  * (`.synclet-tmp-<hex>`) next to `dst` and is published only when complete – no-replace (link for
  * files, checked rename for folders) – so an existing `dst` always means "fully copied" (crash
- * recovery relies on that) and a host-created `dst` is never overwritten. The source is removed last.
+ * recovery relies on that) and a host-created `dst` is never overwritten. The source is removed last,
+ * once the copy is flushed to disk.
  * `move` replaces the same-file-system step (a test seam).
  */
 export async function moveAcrossFs(src: string, dst: string, move: (src: string, dst: string) => Promise<void> = moveNoReplace): Promise<void> {
@@ -148,10 +189,12 @@ const msSeconds = (st: { mtimeNs: bigint }) => (Number(st.mtimeNs / 1_000_000n) 
 
 /**
  * Copies a file or folder tree to the new path `dst` (refuses an existing `dst`), keeping
- * timestamps and symlinks verbatim. The caller owns `dst` and removes it on failure.
+ * timestamps and symlinks verbatim, all of it fsynced: callers remove the source afterwards.
+ * The caller owns `dst` and removes it on failure.
  */
 export async function copyTree(src: string, dst: string): Promise<void> {
   await cp(src, dst, { recursive: true, preserveTimestamps: true, errorOnExist: true, force: false, verbatimSymlinks: true });
+  await syncTree(dst);
 }
 
 const abortError = () => Object.assign(new Error('aborted'), { name: 'AbortError' });
@@ -218,11 +261,12 @@ export async function copyTreeTracked(src: string, dst: string, opts: { onBytes?
     }
     for (const name of (await readdir(from)).sort()) await walk(path.join(from, name), path.join(to, name));
     await utimes(to, st.atime, msSeconds(st));
+    await syncDir(to);
   };
   await walk(src, dst);
 }
 
-/** The cross-device half of `moveAcrossFs` (exported for tests): copy to an ignored temp, publish no-replace, remove `src`. */
+/** The cross-device half of `moveAcrossFs` (exported for tests): copy to an ignored temp, publish no-replace, flush, remove `src`. */
 export async function copyThenRemove(src: string, dst: string): Promise<void> {
   const partial = path.join(path.dirname(dst), tempName(randomBytes(8).toString('hex')));
   try {
@@ -244,5 +288,6 @@ export async function copyThenRemove(src: string, dst: string): Promise<void> {
   } finally {
     await rm(partial, { recursive: true, force: true });
   }
+  await syncDir(path.dirname(dst)); // the source must not go before the new name is on disk
   await rm(src, { recursive: true, force: true });
 }

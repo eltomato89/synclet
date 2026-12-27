@@ -4,6 +4,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile 
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { createTestApp, createTestUser, itIfCaseSensitive, personalSpace, TestContext } from '../../test/context';
+import { logFsOps } from '../../test/fs-log';
 import { SyncError } from '../common/sync-error';
 import { IndexSpace, IndexUser } from '../common/types';
 import { IndexerService } from '../indexer/indexer.service';
@@ -54,6 +55,21 @@ describe('FilesService', () => {
     const r = await files.upload(space, null, 'fresh.txt', body('mine'), { onConflict: 'rename' });
     expect(r.name).toBe('fresh (2).txt');
     expect(await readFile(path.join(root, 'fresh.txt'), 'utf8')).toBe('external');
+  });
+
+  it('an uploaded or replaced file is flushed together with its name in the folder', async () => {
+    const dir = await files.createFolder(space, null, 'Docs');
+    const abs = path.join(root, 'Docs', 'a.txt');
+    const log = logFsOps();
+    try {
+      const f = await files.upload(space, dir.id, 'a.txt', body('one'), {});
+      expect(log.slice(log.indexOf(`link ${abs}`))).toContain(`sync ${path.join(root, 'Docs')}`);
+      log.length = 0;
+      await files.replaceContent(space, f.id, body('two'), { ifMatchVersion: 1 });
+      expect(log.slice(log.indexOf(`rename ${abs}`))).toContain(`sync ${path.join(root, 'Docs')}`);
+    } finally {
+      jest.restoreAllMocks();
+    }
   });
 
   it('aborted upload leaves nothing behind (Review Focus 5)', async () => {

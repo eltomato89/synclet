@@ -55,7 +55,7 @@ export class DerivedStore {
     await mkdir(dir, { recursive: true });
     const tmp = path.join(dir, `.tmp-${randomBytes(6).toString('hex')}`);
     try {
-      await writeFile(tmp, data);
+      await writeFile(tmp, data, { flush: true }); // a crash must not leave an empty file that counts as done
       await rename(tmp, file);
     } catch (e) {
       await rm(tmp, { force: true }).catch(() => undefined);
