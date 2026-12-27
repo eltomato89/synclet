@@ -39,20 +39,17 @@ export class AuthController {
   @Post('login')
   @HttpCode(200)
   async login(@Body(new ZodPipe(LoginBody)) body: z.infer<typeof LoginBody>, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    const client = ipKey(req.ip); // IPv6 by /64: rotating addresses within one network gains nothing
-    this.limits.takeIp(client, reply);
-    // Keyed by IP too, so one attacker cannot lock a victim's login name out for everybody else.
-    const key = `${client}|${body.login.trim().toLowerCase()}`;
-    if (this.limits.login.retryAfterSec(key) > 0) throw this.limits.limited(this.limits.login, key, reply); // before argon2
+    // IPv6 by /64: rotating addresses within one network gains nothing
+    const attempt = this.limits.passwordLogin(ipKey(req.ip), body.login, reply);
     let result;
     try {
       result = await this.auth.login(body.login, body.password, req.headers['user-agent']);
     } catch (e) {
-      if (e instanceof SyncError && e.code === 'unauthorized') this.limits.login.take(key); // only failures consume
+      if (e instanceof SyncError && e.code === 'unauthorized') attempt.failed();
       throw e;
     }
     const { access, refreshToken } = result;
-    this.limits.login.reset(key);
+    attempt.succeeded();
     await replaceRefreshCookie(this.auth, req, reply, refreshToken);
     return access;
   }

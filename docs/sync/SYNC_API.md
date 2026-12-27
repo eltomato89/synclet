@@ -134,7 +134,8 @@ Other routes of the flow (used by the web page, listed for completeness):
   sessions of the user (`401`).
 
 All `/api/auth/app/*` routes are rate-limited per client IP (`429 rate_limited` with `Retry-After`);
-password attempts additionally per IP + login name.
+password attempts additionally per IP + login name and, from networks the account has not signed in
+from before, per login name.
 
 Password login (`POST /api/auth/login` `{ login, password }` → `{ accessToken, user }`, refresh token
 as httpOnly cookie) is meant for the web app. A client may offer it as a fallback; it must then

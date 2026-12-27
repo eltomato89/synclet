@@ -40,18 +40,15 @@ export class AppLoginController {
   @Post('authorize')
   @HttpCode(200)
   async authorize(@Body(new ZodPipe(AuthorizeBody)) body: z.infer<typeof AuthorizeBody>, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    const client = ipKey(req.ip);
-    this.limits.takeIp(client, reply);
-    const key = `${client}|${body.login.trim().toLowerCase()}`;
-    if (this.limits.login.retryAfterSec(key) > 0) throw this.limits.limited(this.limits.login, key, reply); // before argon2
+    const attempt = this.limits.passwordLogin(ipKey(req.ip), body.login, reply);
     let result;
     try {
       result = await this.appLogin.authorizeWithPassword(body.login, body.password, body);
     } catch (e) {
-      if (e instanceof SyncError && e.code === 'unauthorized') this.limits.login.take(key); // only failures consume
+      if (e instanceof SyncError && e.code === 'unauthorized') attempt.failed();
       throw e;
     }
-    this.limits.login.reset(key);
+    attempt.succeeded();
     return result;
   }
 
