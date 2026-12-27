@@ -16,11 +16,17 @@ class PendingLoginStore(private val file: File, private val clock: () -> Long = 
         if (!tmp.renameTo(file)) { file.delete(); tmp.renameTo(file) }
     }
 
-    /** The pending login, once; null when none, expired (10 min) or unreadable. */
-    fun consume(): PendingLogin? {
-        val login = runCatching { SyncJson.decodeFromString(PendingLogin.serializer(), file.readText()) }.getOrNull()
+    /** The pending login; null when none, expired (10 min) or unreadable. It stays until [consume]. */
+    @Synchronized fun peek(): PendingLogin? =
+        runCatching { SyncJson.decodeFromString(PendingLogin.serializer(), file.readText()) }.getOrNull()
+            ?.takeIf { clock() - it.createdAt in 0..TTL_MS }
+
+    /** The pending login, once. With [state] only that login: another one (started meanwhile) stays. */
+    @Synchronized fun consume(state: String? = null): PendingLogin? {
+        val login = peek()
+        if (state != null && login != null && login.state != state) return null
         file.delete()
-        return login?.takeIf { clock() - it.createdAt in 0..TTL_MS }
+        return login
     }
 
     companion object { const val TTL_MS = 10 * 60_000L }

@@ -26,19 +26,25 @@
             </intent-filter>
         </activity>
 
-        <!-- Server-Eingabe und Rücksprung der Browser-Anmeldung synclet://oauth?code=…&state=… -->
+        <!-- Server-Eingabe; nur aus der App selbst (Extras: Server und Login-Hinweis) -->
         <activity
             android:name=".login.LoginActivity"
-            android:exported="true"
+            android:exported="false"
             android:launchMode="singleTask"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- Rücksprung der Browser-Anmeldung synclet://oauth?code=…&state=… (von außen erreichbar) -->
+        <activity-alias
+            android:name=".login.LoginRedirect"
+            android:targetActivity=".login.LoginActivity"
+            android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="synclet" android:host="oauth" />
             </intent-filter>
-        </activity>
+        </activity-alias>
 
         <!-- „Teilen → Synclet“ -->
         <activity

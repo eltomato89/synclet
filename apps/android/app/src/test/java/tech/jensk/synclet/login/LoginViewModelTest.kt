@@ -103,14 +103,21 @@ class LoginViewModelTest {
         assertTrue(!pendingFile.exists())
     }
 
-    @Test fun foreignStateIsRejectedWithoutExchangingTheCode() = runBlocking {
+    @Test fun aForgedRedirectIsRejectedAndTheGenuineOneStillSucceeds() = runBlocking {
         PendingLoginStore(pendingFile).save(PendingLogin(server.url("/").toString(), "v".repeat(43), "st1", null, System.currentTimeMillis()))
         val vm = viewModel()
         vm.complete("synclet://oauth?code=c1&state=evil")
         val state = withTimeout(5_000) { vm.state.first { it.error != null } }
         assertTrue(state.error is LoginError.StateMismatch)
         assertEquals(0, server.requestCount)
-        assertTrue(!pendingFile.exists())                    // a forged redirect also burns the pending login
+        assertTrue(pendingFile.exists())                     // any app can send the intent: it must not cancel the login
+        json("""{"accessToken":"jwt","refreshToken":"syr_x","user":{"id":"u1","username":"jens","displayName":"Jens","role":"admin"}}""")
+        json("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}""", 201)
+        json(accountJson)
+        server.enqueue(MockResponse().setResponseCode(204))
+        vm.complete("synclet://oauth?code=c1&state=st1")
+        assertEquals("srv:u1", withTimeout(5_000) { vm.state.first { it.done != null } }.done?.key)
+        assertTrue(!pendingFile.exists())
     }
 
     @Test fun withoutPendingLoginTheRedirectIsExpired() = runBlocking {
@@ -138,5 +145,10 @@ class LoginViewModelTest {
         val state = withTimeout(5_000) { vm.state.first { it.error != null } }
         assertTrue(state.error is java.io.IOException)
         assertEquals(0, server.requestCount)                 // no login session was opened on the server
+    }
+
+    @Test fun onlyTheInternalComponentMayPrefillTheScreen() {
+        assertTrue(LoginActivity.takesExtras(LoginActivity::class.java.name))
+        for (other in listOf("tech.jensk.synclet.login.LoginRedirect", "", null)) assertTrue(!LoginActivity.takesExtras(other))
     }
 }
