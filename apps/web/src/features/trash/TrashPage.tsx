@@ -1,5 +1,5 @@
-import type { TrashEntryWire } from '@synclet/shared';
-import { RotateCcw, Trash2, X } from 'lucide-react';
+import type { SyncSpace, TrashEntryWire } from '@synclet/shared';
+import { ChevronDown, RotateCcw, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
@@ -8,19 +8,21 @@ import { useTopbar } from '@/components/app-shell/Topbar';
 import { ConfirmDialog } from '@/components/ConfirmDialog';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { SkeletonRows, StatusMessage } from '@/features/files/EmptyState';
 import { errorKey } from '@/features/files/errors';
 import { FileIcon } from '@/features/files/FileIcon';
 import { folderPath } from '@/features/files/queries';
 import { useSelection } from '@/features/files/selection';
-import { PERSONAL, useSpaceLabel } from '@/features/spaces/useSpaces';
+import { SpaceIcon } from '@/features/spaces/SpaceIcon';
+import { PERSONAL, useSpaceLabel, useSpaces } from '@/features/spaces/useSpaces';
 import { ApiError } from '@/lib/api';
 import { formatBytes, formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { expiresIn, parentSegments, retentionDays, useTrash, useTrashMutations } from './queries';
 
-type Confirm = { kind: 'delete'; entry: TrashEntryWire } | { kind: 'deleteMany'; entries: TrashEntryWire[] } | { kind: 'empty'; count: number };
+type Confirm = { kind: 'delete'; entry: TrashEntryWire } | { kind: 'deleteMany'; entries: TrashEntryWire[] } | { kind: 'empty'; space: SyncSpace; count: number };
 
 /** i18n key for a failed trash request. */
 function trashErrorKey(err: unknown): string {
@@ -30,11 +32,11 @@ function trashErrorKey(err: unknown): string {
 }
 
 /** Runs `fn` for each entry in turn (never in parallel: each changes the trash and the target folder). */
-export async function runSequential<T>(entries: T[], fn: (e: T) => Promise<unknown>): Promise<{ ok: T[]; failed: T[] }> {
+export async function runSequential<T>(entries: T[], fn: (e: T) => Promise<unknown>): Promise<{ ok: T[]; failed: { entry: T; error: unknown }[] }> {
   const ok: T[] = [];
-  const failed: T[] = [];
+  const failed: { entry: T; error: unknown }[] = [];
   for (const e of entries) {
-    try { await fn(e); ok.push(e); } catch { failed.push(e); }
+    try { await fn(e); ok.push(e); } catch (error) { failed.push({ entry: e, error }); }
   }
   return { ok, failed };
 }
@@ -63,8 +65,17 @@ export function TrashPage() {
   const spaceLabel = useSpaceLabel();
   /** Original folder, starting with "My files" or the name of the entry's space. */
   const location = (path: string, spaceId: string | undefined) => [spaceLabel(spaceId) ?? '…', ...parentSegments(path)].join(' / ');
-  // "Empty trash" empties only the personal space (the server's default); team entries stay.
-  const personal = entries.filter((e) => (e.spaceId ?? PERSONAL) === PERSONAL);
+  const { spaces } = useSpaces();
+  // The trash is emptied one space at a time: a team's trash belongs to all its members.
+  const emptiable = spaces
+    .map((space) => ({ space, count: entries.filter((e) => (e.spaceId ?? PERSONAL) === space.id).length }))
+    .filter(({ space, count }) => count > 0 && (space.id === PERSONAL || space.canWrite));
+  const askEmpty = (x: { space: SyncSpace; count: number }) => setConfirm({ kind: 'empty', ...x, open: true });
+  /** Toast for a bulk run that failed in part, with the first reason. */
+  const partialFailure = (title: string, failed: { entry: TrashEntryWire; error: unknown }[]) => toast.error(title, {
+    position: 'bottom-center',
+    description: t('trash.bulk.reason', { name: failed[0].entry.name, reason: t(trashErrorKey(failed[0].error)) }),
+  });
 
   const mark = (id: string, on: boolean) => setBusy((s) => {
     const next = new Set(s);
@@ -100,7 +111,7 @@ export function TrashPage() {
       setBulkRunning(false);
     });
     if (failed.length === 0) toast.success(t('trash.bulk.restored', { count: ok.length }), { position: 'bottom-center' });
-    else toast.error(t('trash.bulk.partialRestore', { ok: ok.length, failed: failed.length }), { position: 'bottom-center' });
+    else partialFailure(t('trash.bulk.partialRestore', { ok: ok.length, failed: failed.length }), failed);
   }
 
   useTopbar(
@@ -116,15 +127,26 @@ export function TrashPage() {
     ) : (
     <>
       <h1 className="min-w-0 flex-1 truncate text-sm font-semibold">{t('shell.trash')}</h1>
-      {personal.length > 0 && (
-        <Button
-          variant="outline"
-          size="sm"
-          className="shrink-0"
-          onClick={() => setConfirm({ kind: 'empty', count: personal.length, open: true })}
-        >
+      {emptiable.length === 1 && (
+        <Button variant="outline" size="sm" className="shrink-0" onClick={() => askEmpty(emptiable[0])}>
           <Trash2 />{t('trash.empty.action')}
         </Button>
+      )}
+      {emptiable.length > 1 && (
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button variant="outline" size="sm" className="shrink-0"><Trash2 />{t('trash.empty.action')}<ChevronDown /></Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            {emptiable.map((x) => (
+              <DropdownMenuItem key={x.space.id} onSelect={() => askEmpty(x)}>
+                <SpaceIcon kind={x.space.kind} className="text-muted-foreground" />
+                <span className="truncate">{spaceLabel(x.space.id)}</span>
+                <span className="ml-auto pl-4 text-muted-foreground tabular-nums">{x.count}</span>
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuContent>
+        </DropdownMenu>
       )}
     </>
     ),
@@ -317,7 +339,7 @@ export function TrashPage() {
             setBulkRunning(true);
             const { ok, failed } = await runSequential(c.entries, (e) => m.deleteForever.mutateAsync(e)).finally(() => setBulkRunning(false));
             if (failed.length === 0) toast.success(t('trash.bulk.deleted', { count: ok.length }), { position: 'bottom-center' });
-            else toast.error(t('trash.bulk.partialDelete', { ok: ok.length, failed: failed.length }), { position: 'bottom-center' });
+            else partialFailure(t('trash.bulk.partialDelete', { ok: ok.length, failed: failed.length }), failed);
           }}
         />
       )}
@@ -325,14 +347,14 @@ export function TrashPage() {
         <ConfirmDialog
           open={c.open}
           onOpenChange={close}
-          title={t('trash.empty.title')}
+          title={c.space.id === PERSONAL ? t('trash.empty.title') : t('trash.empty.titleSpace', { space: c.space.name })}
           body={t('trash.empty.body', { count: c.count })}
           confirmLabel={t('trash.empty.action')}
           pendingLabel={t('trash.empty.submitting')}
           destructive
           errorMessage={(err) => t(trashErrorKey(err))}
           onConfirm={async () => {
-            const { removed } = await m.empty.mutateAsync();
+            const { removed } = await m.empty.mutateAsync(c.space.id);
             toast.success(t('trash.toast.emptied', { count: removed }), { position: 'bottom-center' });
           }}
         />
