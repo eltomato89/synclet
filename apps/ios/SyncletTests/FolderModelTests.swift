@@ -98,7 +98,7 @@ final class FolderModelTests: XCTestCase {
         let model = makeModel()
         await model.load()
         let item = model.items.first { $0.name == "a.txt" }!
-        server.override = { $0.method == "PATCH" ? Items.error(412, "conflict", item: item) : nil }
+        server.changeElsewhere(item.id)
         MockURLProtocol.reset { [server] in server!.respond($0) }
         let ok = await model.rename(item, to: "c.txt")
         XCTAssertFalse(ok)
@@ -171,7 +171,6 @@ final class FolderModelTests: XCTestCase {
     func testCreateFolderNameTakenKeepsSheetOpen() async {
         let model = makeModel()
         await model.load()
-        server.override = { $0.method == "POST" ? Items.error(409, "name_conflict", item: Items.folder("A-folder")) : nil }
         MockURLProtocol.reset { [server] in server!.respond($0) }
         let ok = await model.createFolder(name: "A-folder")
         XCTAssertFalse(ok)
@@ -188,7 +187,7 @@ final class FolderModelTests: XCTestCase {
         let model = makeModel()
         await model.load()
         let item = model.items.first { $0.name == "a.txt" }!
-        server.override = { $0.method == "DELETE" ? Items.error(404, "not_found") : nil }
+        server.deleteElsewhere(item.id)
         MockURLProtocol.reset { [server] in server!.respond($0) }
         await model.delete([item])
         XCTAssertTrue(Self.noLongerExists.contains(model.notice ?? ""), "notice \(model.notice ?? "nil")")
@@ -200,12 +199,13 @@ final class FolderModelTests: XCTestCase {
         let model = makeModel()
         await model.load()
         let item = model.items.first { $0.name == "a.txt" }!
-        server.override = { $0.method == "DELETE" ? Items.error(412, "conflict") : nil }
+        server.changeElsewhere(item.id)
         MockURLProtocol.reset { [server] in server!.respond($0) }
         await model.delete([item])
         XCTAssertEqual(model.lastOutcome, .conflictReloaded)
         XCTAssertNotNil(model.notice)
         XCTAssertEqual(requests.map(\.method), ["DELETE", "GET"])
+        XCTAssertTrue(model.items.contains { $0.id == item.id }, "still there")
     }
 
     func testDeleteMultipleSignalsOnce() async {
@@ -241,13 +241,11 @@ final class FolderModelTests: XCTestCase {
         let model = makeModel()
         await model.load()
         let files = model.items.filter { !$0.isFolder }
-        let conflicting = files[0].id
-        server.override = { request in
-            request.method == "PATCH" && request.path.hasSuffix(conflicting) ? Items.error(412, "conflict") : nil
-        }
+        server.changeElsewhere(files[0].id)
         MockURLProtocol.reset { [server] in server!.respond($0) }
         await model.move(files, to: "d-A-folder")
         XCTAssertEqual(requests.filter { $0.method == "PATCH" }.count, 2)
+        XCTAssertEqual(server.children["d-A-folder"]?.map(\.id), [files[1].id])
         XCTAssertEqual(model.lastOutcome, .conflictReloaded)
         XCTAssertTrue(Self.changedInTheMeantime.contains(model.notice ?? ""))
         XCTAssertEqual(signals.keys, ["acc"])

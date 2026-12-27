@@ -773,6 +773,18 @@ final class ExtensionTests: XCTestCase {
         }
     }
 
+    func testDeleteThroughTheSystem() async throws {
+        MockURLProtocol.reset { request in
+            request.method == "DELETE" && request.header("If-Match") == "\"v3\"" ? .empty(204) : .empty(500)
+        }
+        let error = await withCheckedContinuation { continuation in
+            _ = makeExtension().deleteItem(identifier: NSFileProviderItemIdentifier("f_1"), baseVersion: base("v3"), options: .recursive,
+                                           request: NSFileProviderRequest()) { continuation.resume(returning: UncheckedBox($0)) }
+        }.value
+        XCTAssertNil(error)
+        XCTAssertEqual(MockURLProtocol.requests.map(\.path), ["/api/sync/v1/items/f_1"])
+    }
+
     func testDeleteTreatsNotFoundAsSuccess() async throws {
         MockURLProtocol.reset { _ in .error(404, "not_found") }
         try await makeExtension().delete(NSFileProviderItemIdentifier("f_1"), baseVersion: base("v3"), recursive: true, context: context)

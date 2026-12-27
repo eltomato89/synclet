@@ -191,7 +191,9 @@ if [ "$MODE" = all ] || [ "$MODE" = --ui ]; then
     return "$status"
   }
   # LaunchTests needs the fresh install (no account), so it runs before the signed-in flow
-  # (the second run only rebuilds what changed, i.e. nothing).
+  # (the second run only rebuilds what changed, i.e. nothing). The other UI test classes skip
+  # themselves here: DeviceUploadUITests needs a physical iPhone, HeroFlowUITests and
+  # StoreScreenshotsUITests are driven by hero-motion.ts and ios-store-screenshots.sh.
   run_xcodebuild launch test -only-testing:SyncletUITests/LaunchTests
   run_xcodebuild flow test -only-testing:SyncletUITests/BrowserFlowUITests
 fi

@@ -3,6 +3,43 @@ import SyncletKit
 import XCTest
 @testable import Synclet
 
+/// Time that only moves with ``advance(by:)``. A cancelled wait ends at once, so ``pending``
+/// always shows exactly the timers that can still fire.
+final class ManualClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time: Duration = .zero
+    private var sleepers: [UUID: (wait: Duration, due: Duration, continuation: CheckedContinuation<Void, Error>)] = [:]
+
+    var now: Duration { lock.withLock { time } }
+    /// Lengths of the running waits.
+    var pending: [Duration] { lock.withLock { sleepers.values.map(\.wait) } }
+
+    func sleep(_ wait: Duration) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let cancelled = lock.withLock { () -> Bool in
+                    if Task.isCancelled { return true }
+                    sleepers[id] = (wait, time + wait, continuation)
+                    return false
+                }
+                if cancelled { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            lock.withLock { sleepers.removeValue(forKey: id) }?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by duration: Duration) {
+        let due = lock.withLock { () -> [CheckedContinuation<Void, Error>] in
+            time += duration
+            let ids = sleepers.filter { $0.value.due <= time }.map(\.key)
+            return ids.compactMap { sleepers.removeValue(forKey: $0)?.continuation }
+        }
+        due.forEach { $0.resume() }
+    }
+}
+
 /// Scripted event streams, signals and account answers for a ``ChangeMonitor``.
 final class FakeMonitorWorld: @unchecked Sendable {
     private let lock = NSLock()
@@ -11,8 +48,12 @@ final class FakeMonitorWorld: @unchecked Sendable {
     private var wakeContinuation: AsyncStream<Void>.Continuation?
     var spaces: [SyncSpace] = [SyncSpace(id: "personal", kind: .personal, name: "Meine Dateien", rootId: "root", canWrite: true)]
     private(set) var accountFetches = 0
-    /// Delay of `GET /account`.
-    var fetchDelay: Duration = .zero
+    /// `GET /account` is answered only by ``releaseFetches()``.
+    var holdFetches = false
+    private var heldFetches: [CheckedContinuation<Void, Never>] = []
+    private var wakeWaits = 0
+    /// How often the monitor asked for a wake-up: one more than the wake-ups it handled.
+    var wakeRequests: Int { lock.withLock { wakeWaits } }
     private var terminated: Set<Int> = []
     /// Indices of streams the monitor dropped (cancelled or finished).
     var terminatedStreams: Set<Int> { lock.withLock { terminated } }
@@ -28,8 +69,18 @@ final class FakeMonitorWorld: @unchecked Sendable {
     }
 
     /// Sends a signal on a specific (possibly replaced) stream.
-    func send(_ signal: StreamSignal, onStream index: Int) {
-        _ = lock.withLock { streams[index] }.yield(signal)
+    /// - Returns: whether anybody still listens to it.
+    func send(_ signal: StreamSignal, onStream index: Int) -> Bool {
+        if case .terminated = lock.withLock({ streams[index] }).yield(signal) { return false }
+        return true
+    }
+
+    func releaseFetches() {
+        let held = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            defer { heldFetches = [] }
+            return heldFetches
+        }
+        held.forEach { $0.resume() }
     }
 
     /// Ends the newest stream without an error.
@@ -60,15 +111,18 @@ final class FakeMonitorWorld: @unchecked Sendable {
             signal: { container in self.lock.withLock { self.signals.append(container) } },
             fetchAccount: {
                 // Counted when the request starts, so a test can act while it is in flight.
-                let (spaces, delay) = self.lock.withLock { () -> ([SyncSpace], Duration) in
-                    self.accountFetches += 1
-                    return (self.spaces, self.fetchDelay)
+                let (spaces, hold) = self.lock.withLock { () -> ([SyncSpace], Bool) in
+                    if !self.holdFetches { self.accountFetches += 1 }
+                    return (self.spaces, self.holdFetches)
                 }
-                if delay > .zero {
+                if hold {
                     // Ignores cancellation (like a response already on its way), so only the
                     // monitor's own guard can keep a late answer from being applied.
                     await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                        DispatchQueue.global().asyncAfter(deadline: .now() + delay.timeInterval) { continuation.resume() }
+                        self.lock.withLock {
+                            self.heldFetches.append(continuation)
+                            self.accountFetches += 1
+                        }
                     }
                 }
                 return SyncAccount(userId: "u1", email: nil, displayName: "Jens", organizationId: "srv1:u1",
@@ -81,17 +135,23 @@ final class FakeMonitorWorld: @unchecked Sendable {
             },
             reportAuthFailure: { authFailures.increment() },
             wakeUps: {
-                AsyncStream { continuation in self.lock.withLock { self.wakeContinuation = continuation } }
+                let (wakes, continuation) = AsyncStream<Void>.makeStream()
+                self.lock.withLock { self.wakeContinuation = continuation }
+                let iterator = LockedIterator(wakes.makeAsyncIterator())
+                return AsyncStream(unfolding: {
+                    self.lock.withLock { self.wakeWaits += 1 }
+                    return await iterator.next()
+                })
             }
         )
     }
 }
 
-extension Duration {
-    var timeInterval: TimeInterval {
-        let (seconds, attoseconds) = components
-        return Double(seconds) + Double(attoseconds) / 1e18
-    }
+/// Lets a `@Sendable` closure use an iterator; only one consumer calls it.
+private final class LockedIterator: @unchecked Sendable {
+    private var iterator: AsyncStream<Void>.Iterator
+    init(_ iterator: AsyncStream<Void>.Iterator) { self.iterator = iterator }
+    func next() async -> Void? { await iterator.next() }
 }
 
 @MainActor
@@ -131,8 +191,12 @@ final class ChangeMonitorTests: XCTestCase {
 
     private func monitor(coalesce: Duration = .milliseconds(300), fallback: Duration = .seconds(60),
                          refresh: Duration = .seconds(3600), reconnectBase: Duration = .seconds(1),
-                         finder: FakeFinder? = nil, spacesChanged: (@MainActor () -> Void)? = nil) -> ChangeMonitor {
+                         finder: FakeFinder? = nil, clock: ManualClock? = nil, spacesChanged: (@MainActor () -> Void)? = nil) -> ChangeMonitor {
         var dependencies = world.dependencies(storedSpaces: stored, authFailures: authFailures)
+        if let clock {
+            dependencies.uptime = { clock.now }
+            dependencies.sleep = { try await clock.sleep($0) }
+        }
         if let spacesChanged { dependencies.spacesChanged = spacesChanged }
         if let finder {
             dependencies.resolveErrors = {
@@ -143,6 +207,12 @@ final class ChangeMonitorTests: XCTestCase {
         return ChangeMonitor(accountKey: "srv1:u1", dependencies: dependencies,
                              timing: ChangeMonitor.Timing(coalesce: coalesce, fallback: fallback, accountRefresh: refresh,
                                                           reconnectBase: reconnectBase))
+    }
+
+    /// Waits until the monitor has handled every signal and account request it started.
+    private func settle(_ monitor: ChangeMonitor, file: StaticString = #filePath, line: UInt = #line) async {
+        let settled = await eventually { monitor.callsInFlight == 0 }
+        XCTAssertTrue(settled, "\(monitor.callsInFlight) calls in flight", file: file, line: line)
     }
 
     // MARK: - Resolved errors (I2)
@@ -164,7 +234,8 @@ final class ChangeMonitorTests: XCTestCase {
         _ = await eventually { self.world.accountFetches == 1 }
         world.send(.changes(space: "personal", cursor: "2"))
         world.send(.connected(cursor: "2"))
-        try await Task.sleep(for: .milliseconds(100))
+        _ = await eventually { self.world.accountFetches == 2 }   // both events were handled
+        await settle(monitor)
         XCTAssertEqual(finder.resolvedTransient, ["0123456789abcdef"], "coalesced within one connection")
 
         world.fail(URLError(.networkConnectionLost))
@@ -246,7 +317,7 @@ final class ChangeMonitorTests: XCTestCase {
     }
 
     func testNoAccountRefreshAfterStop() async throws {
-        world.fetchDelay = .milliseconds(200)
+        world.holdFetches = true
         world.spaces = []   // would signal the root if applied
         let monitor = monitor(coalesce: .milliseconds(1))
         monitor.start()
@@ -254,8 +325,9 @@ final class ChangeMonitorTests: XCTestCase {
         world.send(.connected(cursor: "1"))
         let inFlight = await eventually { self.world.accountFetches == 1 }
         XCTAssertTrue(inFlight)
-        monitor.stop()   // the fetch is still sleeping (200 ms)
-        try await Task.sleep(for: .milliseconds(400))
+        monitor.stop()   // the answer is still on its way
+        world.releaseFetches()
+        await settle(monitor)
         XCTAssertEqual(world.accountFetches, 1)
         XCTAssertEqual(world.rootSignals, 0)
         XCTAssertEqual(stored.value.map(\.id), ["personal"])
@@ -275,36 +347,40 @@ final class ChangeMonitorTests: XCTestCase {
         XCTAssertTrue(connected)
         XCTAssertNotNil(monitor.lastSync)
 
-        try await Task.sleep(for: .milliseconds(20))
         world.send(.changes(space: "personal", cursor: "2"))
         let changed = await eventually { self.world.workingSetSignals == 2 }
         XCTAssertTrue(changed)
     }
 
     func testSignalsAreCoalescedToOnePer500ms() async throws {
-        let monitor = monitor(coalesce: .milliseconds(500))
+        let clock = ManualClock()
+        let monitor = monitor(coalesce: .milliseconds(500), clock: clock)
         monitor.start()
         defer { monitor.stop() }
         _ = await eventually { self.world.streamCount == 1 }
 
-        let started = ContinuousClock.now
         world.send(.connected(cursor: "1"))
         for index in 0..<10 { world.send(.changes(space: "personal", cursor: "\(index)")) }
+        world.send(.disconnected(reason: .ended))
+        _ = await eventually { monitor.state == .offline }   // everything before it was handled
+        await settle(monitor)
         // Leading signal at once …
-        let leading = await eventually { self.world.workingSetSignals == 1 }
-        XCTAssertTrue(leading)
-        try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(world.workingSetSignals, 1, "no second signal inside the window")
         // … and exactly one trailing signal when the window ends.
+        let scheduled = await eventually { clock.pending.contains(.milliseconds(500)) }
+        XCTAssertTrue(scheduled)
+        XCTAssertEqual(clock.pending.filter { $0 == .milliseconds(500) }.count, 1)
+        clock.advance(by: .milliseconds(499))
+        XCTAssertTrue(clock.pending.contains(.milliseconds(500)), "not before the window ends")
+        clock.advance(by: .milliseconds(1))
         let trailing = await eventually { self.world.workingSetSignals == 2 }
         XCTAssertTrue(trailing)
-        XCTAssertGreaterThanOrEqual(ContinuousClock.now - started, .milliseconds(450))
-        try await Task.sleep(for: .milliseconds(700))
-        XCTAssertEqual(world.workingSetSignals, 2)
+        XCTAssertFalse(clock.pending.contains(.milliseconds(500)), "no further one")
     }
 
     func testFallbackTimerRunsOnlyWhileDisconnected() async throws {
-        let monitor = monitor(coalesce: .milliseconds(1), fallback: .milliseconds(100))
+        let clock = ManualClock(), interval = Duration.seconds(60)
+        let monitor = monitor(coalesce: .zero, fallback: interval, clock: clock)
         monitor.start()
         defer { monitor.stop() }
         _ = await eventually { self.world.streamCount == 1 }
@@ -312,23 +388,32 @@ final class ChangeMonitorTests: XCTestCase {
         _ = await eventually { monitor.state == .connected }
 
         // Connected: no polling.
+        await settle(monitor)
         let afterConnect = world.workingSetSignals
-        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(clock.pending.contains(interval))
+        clock.advance(by: interval * 5)
+        await settle(monitor)
         XCTAssertEqual(world.workingSetSignals, afterConnect)
 
         // Disconnected: polls every interval.
         world.send(.disconnected(reason: .network(.notConnectedToInternet)))
         let offline = await eventually { monitor.state == .offline }
         XCTAssertTrue(offline)
-        let polled = await eventually { self.world.workingSetSignals >= afterConnect + 3 }
-        XCTAssertTrue(polled)
+        for round in 1...3 {
+            _ = await eventually { clock.pending.contains(interval) }
+            clock.advance(by: interval)
+            let polled = await eventually { self.world.workingSetSignals == afterConnect + round }
+            XCTAssertTrue(polled, "round \(round)")
+        }
 
         // Connected again: polling stops.
         world.send(.connected(cursor: "2"))
         _ = await eventually { monitor.state == .connected }
-        try await Task.sleep(for: .milliseconds(50))
+        await settle(monitor)
         let reconnected = world.workingSetSignals
-        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertFalse(clock.pending.contains(interval))
+        clock.advance(by: interval * 5)
+        await settle(monitor)
         XCTAssertEqual(world.workingSetSignals, reconnected)
     }
 
@@ -349,7 +434,7 @@ final class ChangeMonitorTests: XCTestCase {
 
         world.send(.connected(cursor: "1"))
         _ = await eventually { self.world.accountFetches == 1 }
-        try await Task.sleep(for: .milliseconds(50))
+        await settle(monitor)
         XCTAssertEqual(world.rootSignals, 0, "unchanged spaces")
 
         world.spaces.append(SyncSpace(id: "s1", kind: .shared, name: "Team", rootId: "f1", canWrite: true))
@@ -370,7 +455,7 @@ final class ChangeMonitorTests: XCTestCase {
         _ = await eventually { self.world.streamCount == 1 }
         world.send(.connected(cursor: "1", cursors: ["personal": "1"]))
         _ = await eventually { self.world.accountFetches == 1 && self.world.workingSetSignals == 1 }
-        try await Task.sleep(for: .milliseconds(20))
+        await settle(monitor)
         XCTAssertEqual(world.rootSignals, 0)
         XCTAssertEqual(changes.value, 0)
 
@@ -405,7 +490,8 @@ final class ChangeMonitorTests: XCTestCase {
     }
 
     func testAuthFailureStopsEverything() async throws {
-        let monitor = monitor(coalesce: .milliseconds(1), fallback: .milliseconds(50))
+        let clock = ManualClock(), interval = Duration.seconds(60)
+        let monitor = monitor(coalesce: .zero, fallback: interval, clock: clock)
         monitor.start()
         defer { monitor.stop() }
         _ = await eventually { self.world.streamCount == 1 }
@@ -414,13 +500,18 @@ final class ChangeMonitorTests: XCTestCase {
         let failed = await eventually { monitor.state == .authFailed }
         XCTAssertTrue(failed)
         XCTAssertEqual(authFailures.value, 1)
+        await settle(monitor)
         let signals = world.workingSetSignals
-        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(clock.pending.contains(interval))
+        clock.advance(by: interval * 5)
+        await settle(monitor)
         XCTAssertEqual(world.workingSetSignals, signals, "no polling while sign-in is required")
 
         // Waking does not reconnect a rejected token.
         world.wake()
-        try await Task.sleep(for: .milliseconds(100))
+        let handled = await eventually { self.world.wakeRequests == 2 }
+        XCTAssertTrue(handled)
+        XCTAssertEqual(monitor.state, .authFailed)
         XCTAssertEqual(world.streamCount, 1)
 
         // A new sign-in restarts it.
@@ -447,7 +538,7 @@ final class ChangeMonitorTests: XCTestCase {
         _ = await eventually { self.world.streamCount == 1 }
         world.send(.connected(cursor: "1"))
         _ = await eventually { monitor.state == .connected }
-        try await Task.sleep(for: .milliseconds(20))
+        await settle(monitor)
         let before = world.workingSetSignals
 
         world.wake()
@@ -461,24 +552,29 @@ final class ChangeMonitorTests: XCTestCase {
         let dropped = await eventually { self.world.terminatedStreams.contains(0) }
         XCTAssertTrue(dropped)
         let signals = world.workingSetSignals
-        world.send(.connected(cursor: "old"), onStream: 0)
-        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertFalse(world.send(.connected(cursor: "old"), onStream: 0), "nobody listens")
+        await settle(monitor)
         XCTAssertEqual(monitor.state, .connecting)
         XCTAssertEqual(world.workingSetSignals, signals)
 
         // The new stream's hello counts.
-        world.send(.connected(cursor: "2"), onStream: 1)
+        XCTAssertTrue(world.send(.connected(cursor: "2"), onStream: 1))
         let connected = await eventually { monitor.state == .connected }
         XCTAssertTrue(connected)
     }
 
     func testStopEndsTheStreamAndTheTimers() async throws {
-        let monitor = monitor(coalesce: .milliseconds(1), fallback: .milliseconds(50))
+        let clock = ManualClock()
+        let monitor = monitor(coalesce: .zero, clock: clock)
         monitor.start()
-        _ = await eventually { self.world.streamCount == 1 }
+        _ = await eventually { self.world.streamCount == 1 && clock.pending.count == 2 }
         monitor.stop()
+        XCTAssertEqual(clock.pending, [], "no timer left")
+        let ended = await eventually { self.world.terminatedStreams == [0] }
+        XCTAssertTrue(ended)
         let signals = world.workingSetSignals
-        try await Task.sleep(for: .milliseconds(200))
+        clock.advance(by: .seconds(7200))
+        await settle(monitor)
         XCTAssertEqual(world.workingSetSignals, signals)
     }
 }
