@@ -592,10 +592,10 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         for (var n = 1; ; n++)
         {
             var suffix = n == 1 ? $" ({tag})" : $" ({tag} {n})";
-            var max = WindowsNames.MaxComponentLength - suffix.Length - ext.Length;
-            var cut = stem.Length > max ? stem[..Math.Max(max, 0)] : stem;
-            if (cut.Length > 0 && char.IsHighSurrogate(cut[^1])) cut = cut[..^1];
-            var candidate = cut + suffix + ext;
+            var max = WindowsNames.MaxComponentLength - suffix.Length;
+            var end = WindowsNames.Cut(ext, max);
+            // Again through ToLocal: a cut extension can end with a space.
+            var candidate = WindowsNames.ToLocal(WindowsNames.Cut(stem, max - end.Length) + suffix + end);
             if (IsFree(parentPath, candidate, selfPath, batch)) return candidate;
         }
     }
