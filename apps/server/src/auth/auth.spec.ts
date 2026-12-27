@@ -12,6 +12,9 @@ describe('auth', () => {
   const setup = (body: object = {}) =>
     ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery', ...body } });
 
+  /** Moves the rotations so far out of the grace period for concurrent refreshes. */
+  const agePastGrace = () => ctx.prisma.session.updateMany({ where: { revokedReason: 'rotated' }, data: { revokedAt: new Date(Date.now() - 60_000) } });
+
   it('reports needsSetup until the first admin exists', async () => {
     expect((await ctx.app.inject({ method: 'GET', url: '/api/setup/status' })).json()).toEqual({ needsSetup: true });
     const res = await setup();
@@ -58,7 +61,8 @@ describe('auth', () => {
     const rt2 = r2.cookies.find((c) => c.name === 'synclet_refresh')!.value;
     expect(rt2).not.toBe(rt1);
 
-    // Reusing the rotated token revokes every session of the user.
+    // Reusing the rotated token (after the grace period for concurrent refreshes) revokes every session of the user.
+    await agePastGrace();
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt1 } })).statusCode).toBe(401);
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt2 } })).statusCode).toBe(401);
   });
@@ -75,6 +79,31 @@ describe('auth', () => {
     }
     expect(verify).not.toHaveBeenCalled();
     expect(take).not.toHaveBeenCalled();
+  });
+
+  it('concurrent refreshes with one cookie all succeed; logging out ends every session that came from it', async () => {
+    const rt = (await setup()).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const other = (await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'jens', password: 'correct horse battery' } }))
+      .cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = (synclet_refresh: string) => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh } });
+    const all = await Promise.all([refresh(rt), refresh(rt), refresh(rt)]);
+    expect(all.map((r) => r.statusCode)).toEqual([200, 200, 200]);
+    const tokens = all.map((r) => r.cookies.find((c) => c.name === 'synclet_refresh')!.value);
+    expect(new Set(tokens).size).toBe(3);
+    expect((await refresh(tokens[1])).statusCode).toBe(200);
+
+    await ctx.app.inject({ method: 'POST', url: '/api/auth/logout', cookies: { synclet_refresh: tokens[0] } });
+    for (const t of tokens) expect((await refresh(t)).statusCode).toBe(401);
+    expect((await refresh(other)).statusCode).toBe(200); // another browser's session is not affected
+  });
+
+  it('sessions ended by reuse detection stay ended, also right afterwards', async () => {
+    const rt = (await setup()).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = (synclet_refresh: string) => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh } });
+    const next = (await refresh(rt)).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    await agePastGrace();
+    expect((await refresh(rt)).statusCode).toBe(401);
+    expect((await refresh(next)).statusCode).toBe(401); // no grace for these
   });
 
   it('a new login ends the session of the refresh cookie the browser still sent', async () => {

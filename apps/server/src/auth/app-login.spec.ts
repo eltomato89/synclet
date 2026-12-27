@@ -83,6 +83,7 @@ describe('app login (PKCE)', () => {
     const r = await post('refresh', { refreshToken: tok.refreshToken });
     expect(r.statusCode).toBe(200);
     expect(r.json().refreshToken).not.toBe(tok.refreshToken);
+    await ctx.prisma.session.updateMany({ where: { revokedReason: 'rotated' }, data: { revokedAt: new Date(Date.now() - 60_000) } }); // past the grace period
     expect((await post('refresh', { refreshToken: tok.refreshToken })).statusCode).toBe(401); // reuse
     expect((await post('refresh', { refreshToken: r.json().refreshToken })).statusCode).toBe(401); // family revoked
   });

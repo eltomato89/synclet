@@ -8,6 +8,7 @@ import { SyncError } from '../common/sync-error';
 import { PrismaService } from '../prisma/prisma.service';
 import { SsoSettingsService } from '../sso/sso-settings.service';
 import { hashToken, randomToken } from './crypto';
+import { inRotationGrace, usableSessions } from './session-grace';
 import { ServerConfigService } from './server-config.service';
 import { UsersService } from './users.service';
 
@@ -67,7 +68,7 @@ export class AuthService {
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ttlSeconds });
   }
 
-  async issue(u: User, userAgent?: string): Promise<{ access: AuthResponse; refreshToken: string }> {
+  async issue(u: User, userAgent?: string, familyId: string | null = null): Promise<{ access: AuthResponse; refreshToken: string }> {
     const refreshToken = randomToken('syr_');
     await this.prisma.$transaction(async (tx) => {
       // The credentials were checked against `u` earlier: a password reset in between (it locks the
@@ -75,7 +76,7 @@ export class AuthService {
       const [row] = await tx.$queryRaw<{ tokenEpoch: number }[]>`SELECT "tokenEpoch" FROM "User" WHERE id = ${u.id}::uuid FOR SHARE`;
       if (row?.tokenEpoch !== u.tokenEpoch) throw new SyncError('unauthorized');
       await tx.session.create({
-        data: { userId: u.id, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+        data: { userId: u.id, familyId, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
       });
     });
     return { access: { accessToken: await this.signAccess(u), user: this.users.toPublic(u) }, refreshToken };
@@ -112,17 +113,15 @@ export class AuthService {
     if (!raw) throw new SyncError('unauthorized');
     const session = await this.prisma.session.findUnique({ where: { tokenHash: hashToken(raw) }, include: { user: true } });
     if (!session) throw new SyncError('unauthorized');
-    if (session.revokedAt) {
-      await this.rejectRevoked(session.userId, session.revokedReason);
-    }
+    if (session.revokedAt && !inRotationGrace(session)) await this.rejectRevoked(session.userId, session.revokedReason);
     if (session.expiresAt < new Date() || session.user.disabledAt) throw new SyncError('unauthorized');
-    // Atomic rotation: only one concurrent caller can flip revokedAt; the loser is treated as reuse.
+    // Atomic rotation: only one concurrent caller can flip revokedAt; the others are within the grace period.
     const rotated = await this.prisma.session.updateMany({ where: { id: session.id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
     if (rotated.count === 0) {
-      const now = await this.prisma.session.findUnique({ where: { id: session.id }, select: { revokedReason: true } });
-      await this.rejectRevoked(session.userId, now?.revokedReason ?? null);
+      const now = await this.prisma.session.findUnique({ where: { id: session.id }, select: { revokedAt: true, revokedReason: true } });
+      if (!inRotationGrace(now)) await this.rejectRevoked(session.userId, now?.revokedReason ?? null);
     }
-    return this.issue(session.user, userAgent);
+    return this.issue(session.user, userAgent, session.familyId ?? session.id);
   }
 
   /**
@@ -133,7 +132,7 @@ export class AuthService {
    */
   private async rejectRevoked(userId: string, reason: SessionRevokeReason | null): Promise<never> {
     if (reason === 'rotated' || reason === null) {
-      await this.prisma.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
+      await this.prisma.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: 'reuse' } });
       throw new SyncError('unauthorized', 'refresh token reuse detected');
     }
     throw new SyncError('unauthorized');
@@ -144,8 +143,18 @@ export class AuthService {
     await this.revokeByHash(hashToken(raw));
   }
 
-  /** Ends the session of a refresh token known only by its hash (idempotent). */
+  /** Ends the login a refresh token (known only by its hash) belongs to: its session and those rotated from it (idempotent). */
   async revokeByHash(tokenHash: string) {
-    await this.prisma.session.updateMany({ where: { tokenHash, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'logout' } });
+    const session = await this.prisma.session.findUnique({ where: { tokenHash }, select: { id: true, familyId: true } });
+    if (session) await this.revokeFamily(session, 'logout');
+  }
+
+  /** Also flips recently rotated tokens of the family, so none of them passes as a concurrent refresh any more. */
+  async revokeFamily(session: { id: string; familyId: string | null }, reason: 'logout' | 'admin') {
+    const root = session.familyId ?? session.id;
+    await this.prisma.session.updateMany({
+      where: { OR: [{ id: root }, { familyId: root }], AND: usableSessions() },
+      data: { revokedAt: new Date(), revokedReason: reason },
+    });
   }
 }

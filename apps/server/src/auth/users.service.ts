@@ -10,6 +10,7 @@ import { userRoot } from '../common/paths';
 import { SyncError } from '../common/sync-error';
 import { PrismaService } from '../prisma/prisma.service';
 import { SpacesRepo } from '../spaces/spaces.repo';
+import { usableSessions } from './session-grace';
 
 export interface CreateUserInput {
   username: string;
@@ -215,6 +216,6 @@ export async function setLocalPassword(tx: Prisma.TransactionClient, user: Pick<
  */
 export async function endSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
   await tx.user.update({ where: { id: userId }, data: { tokenEpoch: { increment: 1 } } }); // first: locks the row (see AuthService.issue)
-  await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
+  await tx.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
   await tx.appAuthCode.deleteMany({ where: { userId } });
 }
