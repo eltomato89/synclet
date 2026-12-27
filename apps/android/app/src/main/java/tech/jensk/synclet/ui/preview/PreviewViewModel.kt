@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.Call
 import tech.jensk.synclet.core.account.AccountSession
 import tech.jensk.synclet.core.api.PreviewText
 import tech.jensk.synclet.core.api.SyncItem
@@ -60,6 +61,12 @@ class PreviewViewModel(
 
     /** Streaming URL without Authorization (download token, purpose preview, 6 h) – Range is supported (§6.2). */
     suspend fun mediaUrl(item: SyncItem): String = session.api.resolve(session.api.downloadToken(item.id, "preview").url).toString()
+
+    /**
+     * Playback goes through the account's client: an accepted certificate counts here as well, and redirects are not
+     * followed, so the token in the URL stays with the server.
+     */
+    val mediaCalls = Call.Factory { session.api.client.newCall(it) }
 
     suspend fun original(item: SyncItem): File = fileCache.fetch(session.api, accountKey, item) { done, total ->
         if (total != null && total > 0) mutable.update { it.copy(progress = it.progress + (item.id to done.toFloat() / total)) }

@@ -16,6 +16,7 @@ fun Context.syncErrorMessage(error: Throwable): String = when {
     error is SyncError.Transport -> getString(R.string.error_offline)
     error.isAuthFailure -> getString(R.string.error_sign_in_required)
     error is SyncError.Http -> when {
+        error.status in 300..399 -> getString(R.string.error_redirected)
         error.status == 412 || (error.status == 409 && error.code == ErrorCodes.CONFLICT) -> getString(R.string.error_changed)
         error.status == 404 -> getString(R.string.error_gone)
         error.code == ErrorCodes.NAME_CONFLICT -> getString(R.string.error_name_taken)

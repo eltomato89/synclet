@@ -806,6 +806,7 @@ public sealed class UploadQueueTests : IAsyncDisposable
         var item = _server.AddFile("root", "Bericht.docx", "original");
         _server.Write(item.Id, "vom Server");
         var path = LocalFile("Bericht.docx", "erste Fassung");
+        var firstSaved = File.GetLastWriteTimeUtc(path);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _server.BeforeCallAsync = async c =>
@@ -829,6 +830,7 @@ public sealed class UploadQueueTests : IAsyncDisposable
         Assert.NotNull(first.ConflictCopy);
         Assert.Equal("erste Fassung", _server.ContentText(first.ConflictCopy.Id));
         Assert.Null(first.ServerVersionOf);
+        Assert.Equal(firstSaved, first.LocalModifiedAt!.Value.UtcDateTime); // which save it was
         // The second save conflicts with the server version itself (not rebased onto it) and keeps its content.
         Assert.NotNull(second.ConflictCopy);
         Assert.NotEqual(first.ConflictCopy.Id, second.ConflictCopy.Id);

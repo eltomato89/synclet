@@ -12,6 +12,7 @@
     <string name="error_space_unavailable">Dieser Bereich ist gerade nicht verfügbar.</string>
     <string name="error_too_large">Die Datei ist zu groß für diesen Server.</string>
     <string name="error_rate_limited">Zu viele Versuche. Bitte kurz warten.</string>
+    <string name="error_redirected">Der Server leitet auf eine andere Adresse um. Wenn sich seine Adresse geändert hat, melde dich unter „Konten“ erneut an.</string>
     <string name="error_server">Serverfehler (%1$s).</string>
     <string name="error_unexpected">Etwas ist schiefgegangen.</string>
     <string name="upload_error_target_gone">Zielordner gelöscht</string>
