@@ -51,7 +51,7 @@ DocumentsProvider, Linux). All clients build on this document; change it only by
 | `invalid_name` | 400 | Name violates the naming rules (§4.3) |
 | `invalid_request` | 400 | Anything else malformed: parameters, body, ids, content type. `415` for `preview-text` of an unsupported type (§9.2) |
 | `cursor_expired` | 410 | Cursor older than the journal retention or ahead of the server → full re-enumeration |
-| `conflict` | 412 | `If-Match` does not match (`item` = current server state). Status 409 on trash routes (§8.4) |
+| `conflict` | 412 | `If-Match` does not match (`item` = current server state). Status 409 on trash routes (§8.4), when an item changes during a move to another space (§8.2) and when resolving an operation that is not waiting (§8.5) |
 | `precondition_required` | 428 | `If-Match` missing on `PUT /items/:id/content` |
 | `too_large` | 413 | Body above `maxUploadBytes` (a 413 from a reverse proxy with the same limit may have no JSON body; treat any 413 as too large) |
 | `range_not_satisfiable` | 416 | `Range` outside the file (`Content-Range: bytes */<size>`) |
@@ -65,7 +65,7 @@ DocumentsProvider, Linux). All clients build on this document; change it only by
 ### Insufficient storage (`507`)
 
 Every route that writes file content (upload, replace, tus completion, version restore, trash
-restore, office save) answers `507 { code: "insufficient_storage", message }` when the server's file
+restore, office save, a move to a space on another file system) answers `507 { code: "insufficient_storage", message }` when the server's file
 system reports a full disk or an exceeded disk quota (`ENOSPC` / `EDQUOT`). Nothing was changed: no
 item, version or journal entry exists for the failed write and no temporary file is left behind. A
 tus upload whose completion hits `507` stays resumable: the uploaded bytes are kept, and an empty
@@ -686,7 +686,10 @@ covered by this contract). Authentication: `Authorization: Bearer`
   server moves the entry on disk (a rename, or copy + delete when the spaces are on different file
   systems); the item and every descendant **keep their ids**, versions and share links move along.
   The response carries the new `spaceId`. `/changes` reports `delete` for the subtree in the old
-  space and `upsert` for it in the new one (§5). Copying is not offered by the API.
+  space and `upsert` for it in the new one (§5). Between file systems two more answers are possible,
+  both without any change: `409 conflict` (not `412`; `item` = current state) when the item or its
+  subtree changed while it was being copied – send the request again – and `507
+  insufficient_storage` when the target's file system is full. Copying is not offered by the API.
 - `If-Match` is compared with the item's `etag` as served (§4.4); mismatch → `412 conflict` with
   `item`.
 - Name collision at the target (name key equal to a sibling other than the item itself) →

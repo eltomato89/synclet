@@ -24,7 +24,10 @@ function close(node: unknown): void {
   Object.values(obj).forEach(close);
 }
 
-const doc = parse(readFileSync(fileURLToPath(new URL('../openapi.yaml', import.meta.url)), 'utf8')) as { components: { schemas: Json } };
+export const doc = parse(readFileSync(fileURLToPath(new URL('../openapi.yaml', import.meta.url)), 'utf8')) as {
+  paths: Record<string, Record<string, { responses: Record<string, { $ref?: string; description?: string }> }>>;
+  components: { schemas: Json; responses: Record<string, { description: string }> };
+};
 const schemas = structuredClone(doc.components.schemas);
 /** True when SYNCLET_CONTRACT_LENIENT=1: additional response properties are allowed. */
 export const lenient = process.env.SYNCLET_CONTRACT_LENIENT === '1';

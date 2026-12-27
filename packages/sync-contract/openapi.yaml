@@ -471,9 +471,10 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
-        '409': { $ref: '#/components/responses/NameConflict' }
+        '409': { $ref: '#/components/responses/MoveConflict' }
         '412': { $ref: '#/components/responses/Conflict' }
         '503': { $ref: '#/components/responses/SpaceUnavailable' }
+        '507': { $ref: '#/components/responses/InsufficientStorage' }
     delete:
       tags: [items]
       operationId: deleteItem
@@ -1298,6 +1299,11 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
     NameConflict:
       description: '`name_conflict`; `item` = the existing sibling (when it is indexed).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    MoveConflict:
+      description: '`name_conflict` (`item` = the existing sibling, when it is indexed), or `conflict` with status 409 – the item changed while it was being copied to a space on another file system; nothing was moved, `item` = the current state, send the request again.'
       content:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
