@@ -5,7 +5,7 @@ import { formatBytes, formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { ItemMenuButton } from './FileActions';
 import { FileIcon, fileKind, FolderBadge, kindStyle } from './FileIcon';
-import { itemClick, itemTabIndex, SelectBox, useItemPointer, type ViewProps } from './FileList';
+import { itemClick, itemTabIndex, SelectBox, useItemPointer, useItemWindow, type ViewProps } from './FileList';
 
 /** Marks a video thumbnail as playable. */
 function PlayBadge() {
@@ -20,16 +20,18 @@ export function FileGrid({ items, label, selectedId, onSelect, onOpen, actions, 
   const { i18n } = useTranslation();
   const locale = i18n.language;
   const pointer = useItemPointer();
+  const view = useItemWindow<HTMLUListElement>({ items, selectedId, dnd });
 
   return (
     <ul
+      ref={view.ref}
       role="listbox"
       aria-label={label}
       aria-multiselectable={multi ? true : undefined}
       data-view="grid"
       className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-3 px-4 pt-4 md:px-6 md:pt-5"
     >
-      {items.map((item, i) => {
+      {view.render((item, i) => {
         const selected = multi ? multi.isSelected(item.id) : item.id === selectedId;
         return (
           <li
@@ -37,15 +39,14 @@ export function FileGrid({ items, label, selectedId, onSelect, onOpen, actions, 
             role="option"
             data-item-id={item.id}
             aria-selected={selected}
+            aria-setsize={items.length}
+            aria-posinset={i + 1}
             tabIndex={itemTabIndex(item, i, selectedId)}
             onFocus={() => onSelect(item.id)}
             onPointerDown={pointer.onPointerDown}
             onClick={(e) => itemClick(item, e, pointer.isTouch(), onOpen, multi)}
             onDoubleClick={() => onOpen(item)}
-            draggable={!!dnd}
-            onDragStart={dnd ? (e) => dnd.onDragStart(item, e) : undefined}
-            onDragEnd={dnd?.onDragEnd}
-            {...(dnd && item.type === 'folder' ? dnd.target(item) : {})}
+            {...view.drag(item)}
             className={cn(
               'group/card relative flex cursor-default flex-col rounded-xl border p-1.5 outline-none select-none transition-colors duration-100',
               'focus-visible:ring-3 focus-visible:ring-ring/50',
@@ -86,7 +87,7 @@ export function FileGrid({ items, label, selectedId, onSelect, onOpen, actions, 
             />
           </li>
         );
-      })}
+      }, (key, height) => <li key={key} role="presentation" aria-hidden className="col-span-full" style={{ height }} />)}
     </ul>
   );
 }
