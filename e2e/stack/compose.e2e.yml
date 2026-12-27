@@ -21,7 +21,7 @@ services:
       SERVER_PORT: ${E2E_OIDC_PORT:?}
       JSON_CONFIG: '{"interactiveLogin":true}'
     ports:
-      - "${E2E_OIDC_PORT:?}:${E2E_OIDC_PORT:?}"
+      - "127.0.0.1:${E2E_OIDC_PORT:?}:${E2E_OIDC_PORT:?}"
     networks:
       default:
         aliases: [oidc.localhost]
@@ -35,5 +35,5 @@ services:
     volumes:
       - ../e2e/stack/authproxy.caddy:/etc/caddy/authproxy.caddy:ro
     ports:
-      - "${E2E_FORWARD_PORT:?}:80"
+      - "127.0.0.1:${E2E_FORWARD_PORT:?}:80" # signs everyone in who reaches it
     depends_on: [caddy]

@@ -98,7 +98,7 @@ test('admin area: users, adopted folder, disable, last admin, sessions, status, 
 
   await test.step('status page shows the numbers', async () => {
     await page.goto('/admin/status');
-    const reading = (label: string) => page.locator('dl > div').filter({ has: page.locator('dt', { hasText: label }) }).locator('dd').first();
+    const reading = (label: string) => page.locator('dl > div').filter({ has: page.locator('dt', { hasText: new RegExp(`^${label}$`) }) }).locator('dd').first();
     const users = (await (await adminApi.get('/api/admin/users')).json()) as { disabled: boolean }[];
     await expect(reading('Active users')).toHaveText(String(users.filter((u) => !u.disabled).length));
     await expect(reading('File versions')).toHaveText('On');

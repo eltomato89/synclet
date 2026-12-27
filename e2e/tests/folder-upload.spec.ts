@@ -35,7 +35,7 @@ let user: TestUser;
 let page: Page;
 test.beforeAll(async ({ browser }) => {
   page = await browser.newPage({ locale: 'en-US' });
-  user = await signIn(page, 'folders');
+  user = await signIn(page, 'folderupload');
 });
 test.afterAll(async () => { await page.close(); });
 

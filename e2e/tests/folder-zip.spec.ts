@@ -14,7 +14,7 @@ async function downloadZip(page: Page) {
 }
 
 test('a single folder downloads as a ZIP with its subfolders (right-click and "⋯", list and grid)', async ({ page }) => {
-  const { api } = await signIn(page, 'folders');
+  const { api } = await signIn(page, 'folderzip');
   const top = await mkdir(api, 'root', 'Urlaub Köln');
   const sub = await mkdir(api, top, 'Bilder');
   await mkdir(api, top, 'Leer');

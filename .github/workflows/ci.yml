@@ -2,7 +2,7 @@ name: Server and web
 
 # Pull requests and pushes touching the server, the web app or the shared packages: typecheck of all TypeScript
 # packages, web tests and build, OpenAPI lint, and the full server suite on Linux (which fails on skipped tests).
-# Not covered: the Playwright (e2e) and sync contract tests, which need a running server.
+# The Playwright (e2e) and sync contract tests, which need a running server, are in e2e.yml.
 
 on:
   push:
