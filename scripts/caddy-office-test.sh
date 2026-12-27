@@ -53,6 +53,19 @@ check() { # <expected status> <expected body substring or -> <path> [curl args..
   fi
 }
 
+echo "# CSP: the origin of SYNCLET_OFFICE_PUBLIC_URL only (a source with a path would match that exact path)"
+csp() { # <SYNCLET_OFFICE_PUBLIC_URL> <expected origin> <expected websocket origin>
+  local got want
+  start "SYNCLET_OFFICE_PUBLIC_URL=$1"
+  got=$(curl -s -o /dev/null -D - "http://127.0.0.1:$PORT/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p' | tr -s ' ' | sed 's/ ;/;/g')
+  want="default-src 'self'; script-src 'self'${2:+ $2}; connect-src 'self'${2:+ $2}${3:+ $3}; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:${2:+ $2}; style-src"
+  if [[ "$got" == "$want"* ]]; then echo "ok   CSP with '$1'"; else echo "FAIL CSP with '$1': got '$got', want '$want...'"; FAILS=$((FAILS + 1)); fi
+}
+csp '' '' ''
+csp https://office.example.com https://office.example.com wss://office.example.com
+csp https://office.example.com/ds https://office.example.com wss://office.example.com
+csp http://office.example.com:8081/ds/ http://office.example.com:8081 ws://office.example.com:8081
+
 echo "# forward-auth headers: untrusted peers are stripped and marked, whatever they send"
 SPOOF=(-H 'Remote-User: admin' -H 'X-Custom-User: admin' -H 'X-Synclet-Forward-Auth-Peer: trusted')
 start SYNCLET_FORWARD_AUTH_PROXIES=
