@@ -22,6 +22,15 @@ public sealed class FakeServerHttp : HttpMessageHandler
     private sealed record Upload(long Length, IReadOnlyDictionary<string, string> Metadata)
     {
         public MemoryStream Received { get; } = new();
+
+        private int _finishing;
+
+        /// <summary>Is it being published right now? Then it can neither be appended to nor terminated.</summary>
+        public bool Finishing => Volatile.Read(ref _finishing) != 0;
+
+        public bool TryFinish() => Interlocked.Exchange(ref _finishing, 1) == 0;
+
+        public void StopFinishing() => Volatile.Write(ref _finishing, 0);
     }
 
     private readonly FakeSyncServer _server;
@@ -136,8 +145,13 @@ public sealed class FakeServerHttp : HttpMessageHandler
             .ToDictionary(p => p[0], p => Encoding.UTF8.GetString(Convert.FromBase64String(p[1])), StringComparer.Ordinal);
         if (metadata.ContainsKey("itemId") == metadata.ContainsKey("name"))
             return Error(HttpStatusCode.BadRequest, SyncErrorCodes.InvalidRequest);
+        if (metadata.ContainsKey("itemId") && !metadata.ContainsKey("ifMatch"))
+            return Error(HttpStatusCode.PreconditionRequired, SyncErrorCodes.PreconditionRequired);
+        var length = long.Parse(Header(request, "Upload-Length")!, CultureInfo.InvariantCulture);
+        if (length > _server.MaxUploadBytes) return Plain(HttpStatusCode.RequestEntityTooLarge, "Maximum size exceeded\n"); // by the tus library
+        if (length > _server.FreeBytes) return Error(HttpStatusCode.InsufficientStorage, SyncErrorCodes.InsufficientStorage);
         var id = "u" + Interlocked.Increment(ref _nextUpload);
-        _uploads[id] = new Upload(long.Parse(Header(request, "Upload-Length")!, CultureInfo.InvariantCulture), metadata);
+        _uploads[id] = new Upload(length, metadata);
         var res = new HttpResponseMessage(HttpStatusCode.Created);
         res.Headers.Location = new Uri($"{Prefix}uploads/{id}", UriKind.Relative);
         return res;
@@ -146,6 +160,7 @@ public sealed class FakeServerHttp : HttpMessageHandler
     private async Task<HttpResponseMessage> UploadAsync(HttpRequestMessage request, string id, CancellationToken ct)
     {
         if (!_uploads.TryGetValue(id, out var upload)) return new HttpResponseMessage(HttpStatusCode.NotFound);
+        if (request.Method != HttpMethod.Head && upload.Finishing) return Plain(HttpStatusCode.Locked, "Upload is being finished\n");
         if (request.Method == HttpMethod.Delete)
         {
             _uploads.TryRemove(id, out _);
@@ -154,24 +169,44 @@ public sealed class FakeServerHttp : HttpMessageHandler
         if (request.Method == HttpMethod.Patch)
         {
             if (Header(request, "Upload-Offset") != upload.Received.Length.ToString(CultureInfo.InvariantCulture))
-                return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("Upload-Offset conflict") };
+                return Plain(HttpStatusCode.Conflict, "Upload-Offset conflict");
             await request.Content!.CopyToAsync(upload.Received, ct);
-            if (upload.Received.Length == upload.Length)
-            {
-                _uploads.TryRemove(id, out _);
-                upload.Received.Position = 0;
-                var m = upload.Metadata;
-                var modifiedAt = ModifiedAt(m.GetValueOrDefault("modifiedAt"));
-                return Ok(m.TryGetValue("itemId", out var target)
-                    ? await _server.ReplaceContentAsync(target, m["ifMatch"], upload.Received, upload.Length, modifiedAt, null, ct)
-                    : await _server.UploadNewAsync(m["parentId"], m["name"], upload.Received, upload.Length, modifiedAt,
-                        m.GetValueOrDefault("onConflict", OnConflict.Rename), null, ct));
-            }
+            if (upload.Received.Length == upload.Length) return await FinishAsync(id, upload, ct);
         }
         var res = new HttpResponseMessage(request.Method == HttpMethod.Patch ? HttpStatusCode.NoContent : HttpStatusCode.OK);
         res.Headers.Add("Upload-Offset", upload.Received.Length.ToString(CultureInfo.InvariantCulture));
         res.Headers.Add("Upload-Length", upload.Length.ToString(CultureInfo.InvariantCulture));
         return res;
+    }
+
+    /// <summary>
+    /// Publishes a complete upload. A client error drops it; without free storage it stays, and an empty PATCH at the final
+    /// offset tries again.
+    /// </summary>
+    private async Task<HttpResponseMessage> FinishAsync(string id, Upload upload, CancellationToken ct)
+    {
+        if (!upload.TryFinish()) return Plain(HttpStatusCode.Locked, "Upload is being finished\n");
+        try
+        {
+            var m = upload.Metadata;
+            var modifiedAt = ModifiedAt(m.GetValueOrDefault("modifiedAt"));
+            using var content = new MemoryStream(upload.Received.ToArray());
+            var item = m.TryGetValue("itemId", out var target)
+                ? await _server.ReplaceContentAsync(target, m["ifMatch"], content, upload.Length, modifiedAt, null, ct)
+                : await _server.UploadNewAsync(m["parentId"], m["name"], content, upload.Length, modifiedAt,
+                    m.GetValueOrDefault("onConflict", OnConflict.Rename), null, ct);
+            _uploads.TryRemove(id, out _);
+            return Ok(item);
+        }
+        catch (SyncApiException e) when (e.Status != HttpStatusCode.InsufficientStorage)
+        {
+            _uploads.TryRemove(id, out _);
+            throw;
+        }
+        finally
+        {
+            upload.StopFinishing();
+        }
     }
 
     // ---- events ----
@@ -202,6 +237,8 @@ public sealed class FakeServerHttp : HttpMessageHandler
 
     public static HttpResponseMessage Error(HttpStatusCode status, string? code, SyncItem? item = null) =>
         Ok(new { statusCode = (int)status, message = $"{(int)status} {code}", code, item }, status);
+
+    private static HttpResponseMessage Plain(HttpStatusCode status, string text) => new(status) { Content = new StringContent(text) };
 
     private static string? Header(HttpRequestMessage request, string name) =>
         request.Headers.TryGetValues(name, out var values) || request.Content?.Headers.TryGetValues(name, out values) == true

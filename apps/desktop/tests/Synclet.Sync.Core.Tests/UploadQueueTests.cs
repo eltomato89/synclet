@@ -438,17 +438,13 @@ public sealed class UploadQueueTests : IAsyncDisposable
     [Fact]
     public async Task Too_large_fails_immediately()
     {
-        _server.BeforeCall = c =>
-        {
-            if (c.StartsWith("upload", StringComparison.Ordinal))
-                throw Error(HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge);
-        };
+        _server.MaxUploadBytes = 4;
         Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
 
         Run();
         var (_, error) = await NextFailureAsync();
 
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, error.Status);
+        Assert.Equal((HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge), (error.Status, error.Code));
         Assert.Equal(1, Uploads("upload"));
         await WaitEmptyAsync();
     }
@@ -508,6 +504,30 @@ public sealed class UploadQueueTests : IAsyncDisposable
         lock (blocked) Assert.Equal(Enumerable.Repeat($"k1 {(int)status} {code}", MaxAttemptsPlus2), blocked);
         Assert.False(_failed.Reader.TryRead(out _));
         await WaitEmptyAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Upload_waits_until_the_server_has_space_again(bool replace)
+    {
+        var item = _server.AddFile("root", "a.txt", "old");
+        _server.FreeBytes = 4;
+        var path = LocalFile("a.txt", "local");
+        Queue.Enqueue(replace ? Replace("k1", item, path) : New("k1", "root", "new.txt", path));
+
+        Run();
+        await _clock.WaitForTimerAsync(UploadQueue.BlockedRetry, Ct);
+        Assert.Equal(SyncErrorCodes.InsufficientStorage, _db.GetUploadByKey("k1")!.LastError);
+        Assert.Equal("old", _server.ContentText(item.Id));
+
+        _server.FreeBytes = 5;
+        _clock.Advance(UploadQueue.BlockedRetry);
+        var result = await NextResultAsync();
+
+        Assert.Equal("local", _server.ContentText(result.Item.Id));
+        Assert.Equal(0, _server.FreeBytes);
+        Assert.False(_failed.Reader.TryRead(out _));
     }
 
     private const int MaxAttemptsPlus2 = UploadQueue.MaxAttempts + 2;
