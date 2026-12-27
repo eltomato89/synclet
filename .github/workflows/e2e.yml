@@ -1,0 +1,67 @@
+name: End-to-end
+
+# Builds the images from the checkout, starts a throwaway stack (scripts/e2e-fresh.sh) and runs the Playwright suite
+# in Chromium and the Sync API conformance suite (packages/sync-contract) against it. The nightly run (and a manual one
+# with "office") adds the Euro-Office Document Server, which is too big for every pull request.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/server/**
+      - apps/web/**
+      - packages/**
+      - e2e/**
+      - deploy/**
+      - scripts/e2e-fresh.sh
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.base.json
+      - .github/workflows/e2e.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      office:
+        description: Also run the office test (Document Server, big image)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    name: Playwright and sync contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4 # version from packageManager in package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm --filter @synclet/e2e exec playwright install --with-deps chromium
+      - name: Playwright and contract suites
+        run: bash scripts/e2e-fresh.sh
+        env:
+          E2E_LOGS: '1' # server log when it fails
+          E2E_OFFICE: ${{ (github.event_name == 'schedule' || inputs.office) && '1' || '0' }}
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-traces
+          path: e2e/test-results
+          if-no-files-found: ignore
+          retention-days: 7

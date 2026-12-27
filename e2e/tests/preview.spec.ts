@@ -69,6 +69,9 @@ test('QuickLook shows images, PDFs, sanitized markdown and video; thumbnails app
   const video = dialog.locator('video');
   await expect(video).toBeAttached();
   expect(await video.getAttribute('src')).toMatch(/\/content\?/);
+  const clip = await page.request.get((await video.getAttribute('src'))!);
+  expect(clip.status()).toBe(200);
+  expect(clip.headers()['content-type']).toBe('video/mp4');
   await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
 });

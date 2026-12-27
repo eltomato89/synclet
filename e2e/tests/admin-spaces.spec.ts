@@ -3,7 +3,7 @@ import { signInAdmin } from './helpers';
 
 test.use({ locale: 'en-US' });
 
-// Group and team folder lifecycle in the admin UI. Not run in the first pass (R-par).
+// Group and team folder lifecycle in the admin UI.
 test('admin spaces: create a group and a team folder, assign, rename, remove', async ({ page }) => {
   test.setTimeout(120_000);
   const api = await signInAdmin(page);
