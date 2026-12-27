@@ -124,11 +124,13 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
 
     /// <summary>
     /// Applies the runtime's current spaces (call once at startup; later updates arrive as callbacks) and schedules the
-    /// retries of applies that failed before the last stop.
+    /// retries of applies that failed before the last stop. After the sync root was registered again
+    /// (<see cref="LocalState.RebuildPending"/>) the local items are brought back first.
     /// </summary>
     public void RefreshSpaces()
     {
         Run(RecoverAside); // before anything compares disk and state (the processor's scan)
+        if (_state.RebuildPending) Run(Rebuild);
         OnSpacesChanged(_runtime.GetSpaceViews());
         lock (_lock)
         {
@@ -176,6 +178,37 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 _state.Upsert(_state.Get(aside.Path)! with { LocalName = RelPath.Name(aside.Path) });
             });
         }
+    }
+
+    /// <summary>
+    /// The sync root was unregistered and registered again with the state kept: online-only items were removed from disk
+    /// (not by the user) and the rest became regular items. Missing items get their placeholders again, clean items
+    /// become placeholders again; changed files stay as they are (the scan uploads them).
+    /// </summary>
+    private void Rebuild(Batch batch)
+    {
+        var readOnlyRoots = _runtime.GetSpaceViews().Where(v => !v.Space.CanWrite).Select(v => v.Space.RootId).ToHashSet(StringComparer.Ordinal);
+        foreach (var top in _state.Children(""))
+            foreach (var entry in _state.Subtree(top.Path)) // parents first
+            {
+                // Gone or brought back together with a folder above it; behind a link: the scan handles it.
+                if (entry.ItemId is not { } id || _state.Get(entry.Path)?.ItemId != id || _fs.IsLink(entry.Path)) continue;
+                Guard(id, batch, () =>
+                {
+                    if (_fs.GetEntry(entry.Path) is not { } local)
+                    {
+                        _state.RemovePendingMove(id);
+                        RestoreMissing(entry.Path, id, batch);
+                        return;
+                    }
+                    if (local.IsFolder != entry.IsFolder || IsDirty(entry, local)) return;
+                    var modified = local.IsFolder ? _time.GetUtcNow() : new DateTimeOffset(local.ModifiedTicksUtc, TimeSpan.Zero);
+                    _ph.ConvertToPlaceholder(entry.Path, new PlaceholderInfo(id, entry.LocalName, entry.IsFolder, local.Size,
+                        modified, modified, top.ItemId is { } root && readOnlyRoots.Contains(root)));
+                    if (entry is { IsFolder: true, Populated: false }) _ph.MarkNotPopulated(entry.Path);
+                });
+            }
+        _state.RebuildPending = false; // what failed is remembered for a retry
     }
 
     /// <summary>Stops the pending retries (they stay remembered for the next start); safe to call more than once.</summary>
@@ -872,12 +905,14 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// read-only space, or the server refused): as a placeholder from the mirror (folders: dehydrated, not populated).
     /// </summary>
     internal void RestoreDeleted(string path, string itemId) => Run(batch =>
-        Guard(itemId, batch, () =>
-        {
-            _state.RemoveSubtree(path);
-            if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
-            else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
-        }));
+        Guard(itemId, batch, () => RestoreMissing(path, itemId, batch)));
+
+    private void RestoreMissing(string path, string itemId, Batch batch)
+    {
+        _state.RemoveSubtree(path);
+        if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
+        else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
+    }
 
     /// <summary>Undoes a local rename/move on disk only: <paramref name="diskPath"/> goes back to <paramref name="originalPath"/>.</summary>
     internal void RevertMove(string diskPath, string originalPath)
