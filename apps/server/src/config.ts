@@ -79,9 +79,9 @@ const bool = (v: string | undefined, dflt: boolean) => {
 };
 const int = (v: string | undefined, dflt: number) => (v === undefined || v === '' ? dflt : Number.parseInt(v, 10));
 /**
- * A plain byte count (digits only). The bundled Caddy uses the same variable as a number in its
- * config and cannot parse anything else, so suffixes such as `50G` are refused here as well
- * instead of being read as 50 bytes.
+ * A plain byte count (digits only). Suffixes such as `50G` are refused instead of being read as
+ * 50 bytes; the bundled Caddy, which uses SYNCLET_MAX_UPLOAD_BYTES in its config, cannot parse
+ * them either.
  */
 const byteCount = (name: string, v: string | undefined, dflt: number) => {
   if (v === undefined || v === '') return dflt;
@@ -143,9 +143,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     trashRetentionDays: int(env.SYNCLET_TRASH_RETENTION_DAYS, 30),
     searchLanguage: env.SYNCLET_SEARCH_LANGUAGE || 'simple',
     workerConcurrency: int(env.SYNCLET_WORKER_CONCURRENCY, 2),
-    previewMaxBytes: int(env.SYNCLET_PREVIEW_MAX_BYTES, 2 * 1024 ** 3),
+    previewMaxBytes: byteCount('SYNCLET_PREVIEW_MAX_BYTES', env.SYNCLET_PREVIEW_MAX_BYTES, 2 * 1024 ** 3),
     versions: bool(env.SYNCLET_VERSIONS, false),
-    versionsMaxBytes: int(env.SYNCLET_VERSIONS_MAX_BYTES, 0),
+    versionsMaxBytes: byteCount('SYNCLET_VERSIONS_MAX_BYTES', env.SYNCLET_VERSIONS_MAX_BYTES, 0),
     officeUrl: officeUrl(env.OFFICE_URL, env.OFFICE_JWT_SECRET),
     officeJwtSecret: longSecret('OFFICE_JWT_SECRET', env.OFFICE_JWT_SECRET),
     officeApiUrl: env.OFFICE_API_URL || 'http://server:3000/api',
