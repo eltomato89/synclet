@@ -34,7 +34,7 @@ export interface AppConfig {
   previewMaxBytes: number;
   /** Keep superseded file contents as versions (off by default). */
   versions: boolean;
-  /** Per-user cap for stored version bytes (0 = unlimited). */
+  /** Cap for the stored version bytes of each space (0 = unlimited). */
   versionsMaxBytes: number;
   /**
    * Browser-facing Document Server URL, e.g. https://files.example.com/documentserver or

@@ -44,8 +44,9 @@ export async function openNoFollow(abs: string): Promise<FileHandle> {
 /**
  * Streams the file at `abs` (already resolved and scope-checked by the caller) for indexed `item`
  * with Range, ETag, If-None-Match and If-Range support and the sandbox headers for user content.
+ * `contentType` replaces the type given by the file name.
  */
-export async function sendFile(req: FastifyRequest, reply: FastifyReply, item: Item, abs: string, opts: { download: boolean }) {
+export async function sendFile(req: FastifyRequest, reply: FastifyReply, item: Item, abs: string, opts: { download: boolean; contentType?: string }) {
   const fh = await openNoFollow(abs);
   let handedOver = false;
   try {
@@ -75,7 +76,7 @@ export async function sendFile(req: FastifyRequest, reply: FastifyReply, item: I
       return reply.status(416).header('Content-Range', `bytes */${size}`).type('application/json')
         .send({ statusCode: 416, message: 'range not satisfiable', code: 'range_not_satisfiable' });
     }
-    const mime = mimeFor(item.name);
+    const mime = opts.contentType ?? mimeFor(item.name);
     reply.header('Content-Type', mime).header('X-Content-Type-Options', 'nosniff');
     if (mime !== 'application/pdf') reply.header('Content-Security-Policy', SANDBOX_CSP);
     if (opts.download) reply.header('Content-Disposition', attachmentDisposition(item.name));

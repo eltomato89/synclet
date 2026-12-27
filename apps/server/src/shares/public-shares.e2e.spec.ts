@@ -481,6 +481,38 @@ describe('Share links', () => {
       expect((await pub('GET', s.token)).json().allowDownload).toBe(false);
     });
 
+    it('allowDownload=false shows text, markdown and code as plain text; nothing the browser would run or download', async () => {
+      const t = await tree();
+      const s = await share(t.A.id, { allowDownload: false });
+      const get = async (name: string, body: string) => pub('GET', `${s.token}/items/${(await upload(t.A.id, name, body)).id}/content`);
+      // Several of these have a type browsers download (application/json, application/x-sh, text/csv, video/mp2t …).
+      for (const name of ['c.json', 'c.xml', 'c.toml', 'c.sql', 'c.sh', 'c.php', 'c.py', 'c.go', 'c.rs', 'c.kt', 'c.swift', 'c.cs', 'c.rb', 'c.tsx', 'c.ts', 'c.js', 'c.yml', 'c.csv', 'c.md', 'c.txt', 'c.ics']) {
+        const res = await get(name, `body of ${name}`);
+        expect([name, res.statusCode, res.headers['content-type']]).toEqual([name, 200, 'text/plain; charset=utf-8']);
+        expect(res.body).toBe(`body of ${name}`);
+        expect(res.headers['x-content-type-options']).toBe('nosniff');
+        expect(res.headers['content-security-policy']).toMatch(/default-src 'none'.*; sandbox$/);
+        expect(res.headers['content-disposition']).toBeUndefined();
+      }
+      // HTML is source text, never a page; there is no viewer for XHTML and binaries.
+      for (const name of ['p.html', 'p.htm']) {
+        const res = await get(name, '<script>alert(1)</script>');
+        expect([res.statusCode, res.headers['content-type'], res.headers['x-content-type-options']]).toEqual([200, 'text/plain; charset=utf-8', 'nosniff']);
+      }
+      expect((await get('p.xhtml', '<html/>')).statusCode).toBe(403);
+      expect((await get('p.exe', 'MZ')).statusCode).toBe(403);
+      // SVG stays an image; the sandbox without allow-scripts keeps its scripts from running.
+      const svg = await get('p.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+      expect([svg.statusCode, svg.headers['content-type'], svg.headers['x-content-type-options']]).toEqual([200, 'image/svg+xml', 'nosniff']);
+      expect(svg.headers['content-security-policy']).toMatch(/default-src 'none'.*; sandbox$/);
+      expect(svg.headers['content-disposition']).toBeUndefined();
+      const json = await upload(t.A.id, 'd.json', '{}');
+      expect((await pub('GET', `${s.token}/items/${json.id}/content?download=1`)).statusCode).toBe(403);
+      // With downloads allowed the real type is kept.
+      const open = await share(t.A.id);
+      expect((await pub('GET', `${open.token}/items/${json.id}/content`)).headers['content-type']).toBe('application/json');
+    });
+
     it('zip contains exactly the shared subtree with relative names', async () => {
       const t = await tree();
       const s = await share(t.A.id);
