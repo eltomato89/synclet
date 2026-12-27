@@ -8,7 +8,7 @@ import { Transform, type Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { APP_CONFIG, AppConfig } from '../config';
 import { freeName, nameKey, tempName, TRASH_STAGING_PREFIX, trashStagingName, validateName } from '../common/names';
-import { absPath, joinRel, parentRel as parentOf, realpathInside } from '../common/paths';
+import { absPath, isRealDirChain, joinRel, parentRel as parentOf, realpathInside } from '../common/paths';
 import { UUID } from '../common/ids';
 import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
@@ -125,26 +125,15 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   private root(space: IndexSpace) { return space.rootPath; }
 
   /**
-   * Asserts that folder `rel` is a chain of real directories below the space root: no symlinked
-   * ancestor (e.g. `Docs -> ../bob` swapped in after indexing), nothing resolving outside the root.
-   * Called under the space lock right before every disk mutation, so nothing is touched otherwise.
+   * Asserts that folder `rel` is a chain of real directories below the space root (see
+   * `isRealDirChain`). Called under the space lock right before every disk mutation, so nothing is
+   * touched otherwise, and before a tree is copied without the lock.
    */
   async assertRealDir(space: IndexSpace, rel: string): Promise<void> {
-    const root = this.root(space);
-    let cur = root;
-    for (const seg of rel === '' ? [] : rel.split('/')) {
-      cur = path.join(cur, seg);
-      const st = await lstat(cur).catch(() => null);
-      if (!st?.isDirectory()) throw new SyncError('not_found', 'folder missing on disk or not a real folder');
-    }
-    try {
-      await realpathInside(cur, root);
-    } catch {
-      throw new SyncError('not_found', 'path escapes the space root');
-    }
+    if (!(await isRealDirChain(this.root(space), rel))) throw new SyncError('not_found', 'folder missing on disk or not a real folder');
   }
 
-  /** Checks an indexed entry before mutating it: real parent chain, and still the indexed type. */
+  /** Checks an indexed entry before mutating or copying it: real parent chain, and still the indexed type. */
   private async entryOnDisk(space: IndexSpace, item: Item): Promise<'ok' | 'missing'> {
     await this.assertRealDir(space, parentOf(item.path));
     const st = await lstat(this.abs(space, item.path)).catch((e) => (errno(e) === 'ENOENT' ? null : Promise.reject(e)));
@@ -620,6 +609,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     const pre = await this.prisma.$transaction(async (tx) => {
       const item = await this.store.getLive(tx, src.id, itemId);
       if (!item) throw new SyncError('not_found');
+      if ((await this.entryOnDisk(src, item)) === 'missing') throw new SyncError('not_found', 'entry missing on disk');
       return { item, snap: await this.subtreeSnapshot(tx, src, item) };
     }, TX_OPTS);
     const tmp = path.join(dst.rootPath, tempName(randomBytes(8).toString('hex')));
@@ -751,6 +741,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       const item = await this.store.getLive(tx, src.id, itemId);
       if (!item) throw new SyncError('not_found');
       await this.parentPath(tx, dst, targetParent); // fail fast before copying
+      if ((await this.entryOnDisk(src, item)) === 'missing') throw new SyncError('not_found', 'entry missing on disk');
       return { item, snap: await this.subtreeSnapshot(tx, src, item) };
     }, TX_OPTS);
     const tmp = path.join(dst.rootPath, tempName(randomBytes(8).toString('hex')));
@@ -775,6 +766,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         if ((await this.subtreeSnapshot(tx, src, item)) !== pre.snap) {
           throw new SyncError('conflict', 'changed while being copied, try again', item, 409);
         }
+        if ((await this.entryOnDisk(src, item)) === 'missing') throw new SyncError('not_found', 'entry missing on disk');
         const parentRel = await this.parentPath(tx, dst, targetParent);
         const { sibs, keys } = await this.takenKeys(tx, dst, targetParent);
         await this.assertRealDir(dst, parentRel);

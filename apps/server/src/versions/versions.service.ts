@@ -9,7 +9,7 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { APP_CONFIG, AppConfig } from '../config';
 import { splitExt } from '../common/names';
-import { absPath } from '../common/paths';
+import { absPath, isRealDirChain, parentRel } from '../common/paths';
 import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
 import { rethrowStorageError } from '../common/storage-errors';
@@ -132,6 +132,7 @@ export class VersionsService {
     if (!this.config.versions) return null;
     const item = await this.prisma.item.findFirst({ where: { id: itemId, spaceId: space.id, deletedAt: null } });
     if (!item || item.type !== 'file') return null;
+    if (!(await isRealDirChain(space.rootPath, parentRel(item.path)))) return null; // the caller's locked check refuses it
     return this.prepareFile(absPath(space.rootPath, item.path), item.contentHash);
   }
 
