@@ -1,9 +1,12 @@
 import { act, cleanup, render, screen } from '@testing-library/react';
 import { createMemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { closeChannelsAfterEach } from '@/test/channels';
 import '@/lib/i18n';
 import { testQueryClient } from '@/test/query';
 import { AUTH, json, methods, routeFetch, unauthorized } from '@/test/fetch';
+
+closeChannelsAfterEach();
 
 let authMod: typeof import('./auth');
 
@@ -87,13 +90,16 @@ describe('forward-auth bootstrap', () => {
     expect(f.count('POST /api/auth/forward')).toBe(1);
   });
 
-  it('adopts the session another tab just obtained instead of creating another one', async () => {
+  it('uses the session another tab just created instead of creating another one', async () => {
     const otherTab = new BroadcastChannel('synclet-auth');
+    let signedIn = false;
     const f = routeFetch({
       ...base,
       'POST /api/auth/refresh': async () => {
+        if (signedIn) return json(200, AUTH); // the cookie the other tab's login has set
+        signedIn = true;
         // Another tab finishes its forward-auth login while ours is still in its refresh.
-        otherTab.postMessage({ type: 'session', at: Date.now(), auth: AUTH });
+        otherTab.postMessage({ type: 'login' });
         await new Promise((r) => setTimeout(r, 30));
         return unauthorized();
       },

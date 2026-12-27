@@ -1,7 +1,7 @@
 import type { AuthResponse, LoginMethods, PublicUser, SetupStatus } from '@synclet/shared';
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useState } from 'react';
 import {
-  api, broadcastLogout, broadcastSession, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setAccessToken,
+  api, broadcastLogin, broadcastLogout, forwardLogin, getSession, isTransientError, onAuthChange, refreshSession, setAccessToken,
 } from './api';
 import { clearUploadFingerprints } from '@/features/files/uploads';
 
@@ -81,7 +81,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => { alive = false; };
   }, [accept, attempt]);
 
-  const establish = (r: AuthResponse) => { accept(r); broadcastSession(r); };
+  const establish = (r: AuthResponse) => { accept(r); broadcastLogin(); };
 
   const value: AuthCtx = {
     user, status,
