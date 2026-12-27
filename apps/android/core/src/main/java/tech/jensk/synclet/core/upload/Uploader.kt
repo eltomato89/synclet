@@ -14,12 +14,15 @@ import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.core.api.sha256Hex
+import tech.jensk.synclet.core.tls.refusedCertificate
 
 sealed interface UploadOutcome {
     data class Done(val item: SyncItem, val conflictCopyName: String?) : UploadOutcome
     data class Failed(val failure: UploadFailure, val message: String?) : UploadOutcome
     /** [accountWide]: the server or the network is the problem, so the account's other uploads would fail as well. */
     data class Retry(val message: String?, val accountWide: Boolean = false) : UploadOutcome
+    /** The server's certificate is not accepted: nothing was sent; the entry waits for the user, no attempt is counted. */
+    data object CertificateRefused : UploadOutcome
     data object Removed : UploadOutcome
 }
 
@@ -186,7 +189,9 @@ class Uploader(
 
     private fun map(e: SyncError): UploadOutcome = when (e) {
         is SyncError.SignInRequired -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, null)
-        is SyncError.Transport -> UploadOutcome.Retry(e.message, accountWide = true)
+        is SyncError.Transport ->
+            if (e.refusedCertificate()?.isOf(api.origin) == true) UploadOutcome.CertificateRefused
+            else UploadOutcome.Retry(e.message, accountWide = true)
         is SyncError.InvalidResponse -> UploadOutcome.Failed(UploadFailure.OTHER, e.message)
         is SyncError.Http -> when {
             e.status == 401 -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, e.serverMessage)

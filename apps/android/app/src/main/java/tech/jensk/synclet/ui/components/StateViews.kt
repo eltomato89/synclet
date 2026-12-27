@@ -21,12 +21,12 @@ import androidx.compose.ui.unit.dp
 import tech.jensk.synclet.R
 
 @Composable
-fun OfflineBanner(onRetry: () -> Unit, modifier: Modifier = Modifier) {
+fun OfflineBanner(message: String, onRetry: () -> Unit, modifier: Modifier = Modifier) {
     Surface(modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer) {
         Row(Modifier.padding(start = 16.dp, end = 8.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(stringResource(R.string.error_offline), Modifier.weight(1f).padding(vertical = 8.dp),
+            Text(message, Modifier.weight(1f).padding(vertical = 8.dp),
                 style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = onRetry) { Text(stringResource(R.string.action_retry)) }
         }

@@ -15,4 +15,5 @@ object TestTags {
     const val SHARE_CREATE = "share.create"; const val SHARE_URL = "share.url"
     fun uploadRow(name: String) = "uploads.row.$name"
     const val LOGIN_SERVER = "login.server"; const val LOGIN_CONTINUE = "login.continue"
+    const val CERTIFICATE_ACCEPT = "certificate.accept"; const val CERTIFICATE_REVIEW = "certificate.review"
 }

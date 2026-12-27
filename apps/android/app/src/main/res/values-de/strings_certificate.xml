@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="certificate_title">Unbekanntes Zertifikat</string>
+    <string name="certificate_changed_title">Das Zertifikat des Servers hat sich geändert</string>
+    <string name="certificate_host">Dieses Gerät vertraut dem Zertifikat von %1$s nicht:</string>
+    <string name="certificate_self_signed">• Es ist selbst signiert: Keine Zertifizierungsstelle bürgt dafür.</string>
+    <string name="certificate_unknown_issuer">• Sein Aussteller ist diesem Gerät nicht bekannt.</string>
+    <string name="certificate_wrong_name">• Es wurde für einen anderen Servernamen ausgestellt.</string>
+    <string name="certificate_expired">• Es ist abgelaufen.</string>
+    <string name="certificate_not_yet_valid">• Es ist noch nicht gültig. Bitte das Datum auf diesem Gerät prüfen.</string>
+    <string name="certificate_fingerprint">SHA-256-Fingerabdruck</string>
+    <string name="certificate_previous">Bisher akzeptiert (SHA-256)</string>
+    <string name="certificate_new">Neues Zertifikat (SHA-256)</string>
+    <string name="certificate_valid_until">Gültig bis %1$s</string>
+    <string name="certificate_compare">Vergleiche den Fingerabdruck mit dem auf deinem Server. Wenn du unsicher bist, brich ab: Jemand könnte die Verbindung abfangen.</string>
+    <string name="certificate_changed_hint">Bis du dich entscheidest, wird nichts übertragen. Deine Dateien und wartende Uploads bleiben erhalten. Auch ein öffentliches WLAN mit Anmeldeseite kann die Ursache sein.</string>
+    <string name="certificate_browser_hint">Die Anmeldung geht im Browser weiter. Er zeigt eine eigene Warnung zu diesem Zertifikat.</string>
+    <string name="certificate_accept">Zertifikat akzeptieren</string>
+    <string name="certificate_banner">Das Zertifikat von %1$s hat sich geändert. Die Synchronisierung ist angehalten.</string>
+    <string name="certificate_review">Prüfen</string>
+    <string name="account_check_certificate">Zertifikat prüfen</string>
+    <string name="account_not_encrypted">Verbindung nicht verschlüsselt. Richte auf dem Server https ein und melde dich neu an.</string>
+    <string name="error_certificate">Dem Zertifikat des Servers wird nicht vertraut. Öffne Synclet, um es zu prüfen.</string>
+    <string name="login_error_certificate">Das Zertifikat des Servers hat sich während der Anmeldung geändert. Bitte neu beginnen.</string>
+</resources>

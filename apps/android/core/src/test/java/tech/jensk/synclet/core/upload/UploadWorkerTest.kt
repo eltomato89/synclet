@@ -1,5 +1,12 @@
 package tech.jensk.synclet.core.upload
 
+import tech.jensk.synclet.core.testing.sha256
+import tech.jensk.synclet.core.testing.origin
+import tech.jensk.synclet.core.testing.tlsServer
+import tech.jensk.synclet.core.testing.testClients
+import tech.jensk.synclet.core.testing.TestCertificates
+import tech.jensk.synclet.core.testing.RecordingTokens
+import tech.jensk.synclet.core.api.SyncApi
 import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
@@ -205,5 +212,28 @@ class UploadWorkerTest {
         assertEquals(UploadStatus.WAITING, r.status)
         assertEquals(1, r.attempts)
         assertEquals(0, server.requestCount)
+    }
+
+    @Test fun aRefusedCertificatePausesWithoutUsingUpAttempts() = runBlocking {
+        val certificate = TestCertificates.selfSigned()
+        val tls = tlsServer(certificate)
+        try {
+            var pin: String? = null
+            val api = SyncApi(tls.origin(), RecordingTokens()) { testClients().client(tls.origin(), pin) }
+            env.uploaders = { Uploader(api, env.uploadQueue, "Pixel 9", "Konflikt") }
+            val a = enqueue("a.txt"); val b = enqueue("b.txt")
+            repeat(UploadWorker.MAX_ATTEMPTS + 2) { assertEquals(ListenableWorker.Result.retry(), worker().doWork()) }
+            for (e in listOf(a, b)) {
+                assertEquals(e, queue.entry(e.id))
+                assertTrue(queue.copyFile(e.id).exists())
+            }
+            assertEquals(0, tls.requestCount)
+            pin = certificate.sha256                              // the user accepted it in the app
+            tls.json(itemJson(F1, "a.txt"), 201); tls.json(itemJson(F2, "b.txt"), 201)
+            assertEquals(ListenableWorker.Result.success(), worker().doWork())
+            assertEquals(UploadStatus.DONE, queue.entry(b.id)!!.status)
+        } finally {
+            tls.shutdown()
+        }
     }
 }

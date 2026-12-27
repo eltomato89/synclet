@@ -13,6 +13,8 @@ import tech.jensk.synclet.R
 import tech.jensk.synclet.core.api.ErrorCodes
 import tech.jensk.synclet.core.api.NameRules
 import tech.jensk.synclet.core.api.SyncError
+import tech.jensk.synclet.core.tls.CertificateRefusedException
+import tech.jensk.synclet.core.tls.ServerCertificate
 import tech.jensk.synclet.core.upload.UploadFailure
 
 @RunWith(RobolectricTestRunner::class)
@@ -32,6 +34,11 @@ class ErrorMessagesTest {
         assertEquals(c.getString(R.string.error_sign_in_required), c.syncErrorMessage(SyncError.SignInRequired()))
         assertEquals(c.getString(R.string.error_sign_in_required), c.syncErrorMessage(http(401)))
         assertTrue(c.syncErrorMessage(SyncError.Http(500, null, "boom")).contains("500"))
+    }
+
+    @Test fun aRefusedCertificateIsNotCalledOffline() {
+        val refusal = CertificateRefusedException(ServerCertificate("h", 443, "00", 0, emptyList()), null)
+        assertEquals(context.getString(R.string.error_certificate), context.syncErrorMessage(SyncError.Transport(IOException(refusal))))
     }
 
     @Test fun offline() {

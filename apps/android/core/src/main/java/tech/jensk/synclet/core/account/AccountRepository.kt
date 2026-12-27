@@ -14,7 +14,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
-import okhttp3.OkHttpClient
 import tech.jensk.synclet.core.api.AppTokens
 import tech.jensk.synclet.core.api.FixedTokenSource
 import tech.jensk.synclet.core.api.SyncAccount
@@ -22,12 +21,15 @@ import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.isAuthFailure
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
+import tech.jensk.synclet.core.tls.AccountTrust
+import tech.jensk.synclet.core.tls.ServerCertificate
+import tech.jensk.synclet.core.tls.ServerClients
 
 /** The signed-in accounts: stored metadata (AccountStore), device tokens (TokenVault) and one live session each. */
 class AccountRepository(
     private val store: AccountStore,
     private val vault: TokenVault,
-    private val http: OkHttpClient,
+    private val clients: ServerClients,
     private val browserLogin: BrowserLogin,
     private val registrar: DeviceRegistrar,
     private val deviceName: String,
@@ -40,6 +42,10 @@ class AccountRepository(
     private val onSignedOut: suspend (String) -> Unit = {},
     /** The server could not be told about a sign-out: call [revokePending] once there is a network. */
     private val onRevokePending: () -> Unit = {},
+    /** The account's server showed a certificate that is not accepted ([Account.certificateProblem]): tell the user. */
+    private val onCertificateRefused: (String, ServerCertificate) -> Unit = { _, _ -> },
+    /** The account can connect again; `accepted`: because the user accepted the certificate or signed in again. */
+    private val onCertificateResolved: suspend (key: String, accepted: Boolean) -> Unit = { _, _ -> },
 ) {
     private val sessions = ConcurrentHashMap<String, AccountSession>()
     private val signInMutex = Mutex()
@@ -50,7 +56,7 @@ class AccountRepository(
         store.load()
         for (account in store.accounts.value) {
             val token = vault.load(account.key)
-            sessions[account.key] = newSession(account.key, account.origin, token)
+            sessions[account.key] = newSession(account.key, account.origin, token, account.pinnedCertificate, account.certificateProblem)
             if (token == null && !account.needsSignIn) store.update(account.key) { it.copy(needsSignIn = true) }
         }
     }
@@ -61,24 +67,25 @@ class AccountRepository(
      * Browser login finished: register this device, store its token, end the login session (SYNC_API §2.1 step 5).
      * Once the device is registered the rest runs to completion even if the caller is cancelled (screen left):
      * the new device token is not lost, and the login session is always ended.
+     * [pin]: the certificate the user accepted for [origin] during this sign-in; it is stored with the account.
      */
-    suspend fun completeBrowserLogin(origin: HttpUrl, tokens: AppTokens): Account {
+    suspend fun completeBrowserLogin(origin: HttpUrl, tokens: AppTokens, pin: String? = null): Account {
         try {
-            val registration = registrar.register(origin, tokens.accessToken, deviceName, installationId, appVersion)
+            val registration = registrar.register(origin, tokens.accessToken, deviceName, installationId, appVersion, pin)
             return withContext(NonCancellable) {
                 val account = try {
-                    SyncApi(origin, http, FixedTokenSource(registration.token)).account()
+                    SyncApi(origin, clients.client(origin, pin), FixedTokenSource(registration.token)).account()
                 } catch (e: CancellationException) { throw e } catch (e: Exception) { registration.account }
-                activate(origin, registration.token, account)
+                activate(origin, registration.token, account, pin)
             }
         } finally {
-            withContext(NonCancellable) { browserLogin.endSession(origin, tokens.refreshToken) }
+            withContext(NonCancellable) { browserLogin.endSession(origin, tokens.refreshToken, pin) }
         }
     }
 
     /** Debug sign-in and instrumented tests: an already registered device token. */
     suspend fun addWithDeviceToken(origin: HttpUrl, deviceToken: String): Account =
-        activate(origin, deviceToken, SyncApi(origin, http, FixedTokenSource(deviceToken)).account())
+        activate(origin, deviceToken, SyncApi(origin, clients.client(origin, null), FixedTokenSource(deviceToken)).account(), pin = null)
 
     suspend fun refreshAccount(key: String): Account? {
         val session = sessions[key] ?: return null
@@ -89,11 +96,27 @@ class AccountRepository(
         }
     }
 
+    /**
+     * The user compared [certificate] and accepts it for this account's server. Ignored when it is not (any more) the
+     * one the account reports: only what was shown can be accepted.
+     */
+    suspend fun acceptCertificate(key: String, certificate: ServerCertificate) {
+        signInMutex.withLock {
+            val session = sessions[key] ?: return
+            if (!certificate.isOf(session.api.origin) || store.get(key)?.certificateProblem != certificate) return
+            // Stored first: when that fails nothing has changed.
+            store.update(key) { it.copy(pinnedCertificate = certificate.sha256, certificateProblem = null) }
+            session.trust?.replace(certificate.sha256)
+        }
+        onAccountsChanged()
+        onCertificateResolved(key, true)
+    }
+
     /** Signs out at once, also offline; the device is revoked on the server now or later ([revokePending]). */
     suspend fun signOut(key: String) {
         sessions[key]?.let { session ->
             session.tokens.token()?.let { token ->
-                val revoke = PendingRevoke(session.api.origin.toString(), token, clock())
+                val revoke = PendingRevoke(session.api.origin.toString(), token, clock(), session.trust?.pin)
                 // Recorded first: the token must not get lost with the process while the server still accepts it.
                 val id = try { vault.addPendingRevoke(revoke) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
                 if (withTimeoutOrNull(5_000) { revoked(revoke) } == true) id?.let { vault.dropPendingRevoke(it) }
@@ -120,7 +143,8 @@ class AccountRepository(
 
     /** True when the server does not accept the token (any more). */
     private suspend fun revoked(revoke: PendingRevoke): Boolean = try {
-        SyncApi(revoke.origin.toHttpUrl(), http, FixedTokenSource(revoke.token)).revokeCurrentDevice()
+        val origin = revoke.origin.toHttpUrl()
+        SyncApi(origin, clients.client(origin, revoke.certificate), FixedTokenSource(revoke.token)).revokeCurrentDevice()
         true
     } catch (e: CancellationException) {
         throw e
@@ -128,21 +152,27 @@ class AccountRepository(
         e.isAuthFailure
     }
 
-    private suspend fun activate(origin: HttpUrl, token: String, remote: SyncAccount): Account {
+    private suspend fun activate(origin: HttpUrl, token: String, remote: SyncAccount, pin: String?): Account {
         val key = remote.organizationId
+        var hadProblem = false
         val account = signInMutex.withLock {
             vault.save(key, token)
             // Session first: whoever sees the account in the store must find its session.
             val existing = sessions[key]
-            if (existing != null && SyncApi.sameOrigin(existing.api.origin, origin)) existing.tokens.replace(token)
-            else sessions[key] = newSession(key, origin, token)
+            if (existing != null && SyncApi.sameOrigin(existing.api.origin, origin)) {
+                existing.trust?.replace(pin)
+                existing.tokens.replace(token)
+            } else sessions[key] = newSession(key, origin, token, pin, null)
             val previous = store.get(key)
-            val account = Account.from(origin, remote, clock()).copy(needsSignIn = false, addedAt = previous?.addedAt ?: clock())
+            hadProblem = previous?.certificateProblem != null
+            val account = Account.from(origin, remote, clock())
+                .copy(needsSignIn = false, addedAt = previous?.addedAt ?: clock(), pinnedCertificate = pin)
             store.upsert(account)
             account
         }
         onSignedIn(key)
         onAccountsChanged()
+        if (hadProblem) onCertificateResolved(key, true)
         return account
     }
 
@@ -150,7 +180,7 @@ class AccountRepository(
      * The 401 callback and a re-login both write `needsSignIn` under [signInMutex]; the callback re-checks the
      * token state inside the lock, so a late callback can never flag an account that was signed in again meanwhile.
      */
-    private fun newSession(key: String, origin: HttpUrl, token: String?): AccountSession {
+    private fun newSession(key: String, origin: HttpUrl, token: String?, pin: String?, problem: ServerCertificate?): AccountSession {
         lateinit var tokens: AccountTokens
         tokens = AccountTokens(key, token) { accountKey, _ ->
             scope.launch {
@@ -165,7 +195,29 @@ class AccountRepository(
                 onAccountsChanged()
             }
         }
-        return AccountSession(key, SyncApi(origin, http, tokens), tokens, store::get)
+        val trust = AccountTrust(clients, origin, pin, problem) { certificateProblemChanged(key, it) }
+        return AccountSession(key, SyncApi(origin, tokens) { trust.client }, tokens, trust, store::get)
+    }
+
+    /** Stores what [trust] knows by then, so the last of several quick changes wins. */
+    private fun certificateProblemChanged(key: String, trust: AccountTrust) {
+        scope.launch {
+            var problem: ServerCertificate? = null
+            try {
+                signInMutex.withLock {
+                    if (sessions[key]?.trust !== trust) return@launch
+                    problem = trust.problem
+                    val account = store.get(key)
+                    if (account == null || account.certificateProblem == problem) return@launch
+                    store.update(key) { it.copy(certificateProblem = problem) }
+                }
+            } catch (e: IOException) {
+                Log.w("SyncletAccounts", "could not store that a certificate was refused or is fine again")
+                return@launch
+            }
+            onAccountsChanged()
+            problem?.let { onCertificateRefused(key, it) } ?: onCertificateResolved(key, false)
+        }
     }
 
     private companion object { const val REVOKE_RETENTION_MS = 30 * 24 * 3_600_000L }

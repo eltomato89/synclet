@@ -25,6 +25,7 @@ interface ProviderEnvironment {
     suspend fun thumbnailFile(accountKey: String, item: SyncItem, size: Int): File?
     fun personalSpaceName(): String
     fun signInRequiredSummary(): String
+    fun certificateSummary(): String
 
     interface Owner { val providerEnvironment: ProviderEnvironment }
 }

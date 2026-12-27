@@ -16,6 +16,7 @@ object UploadNotifications {
     const val NOTIFICATION_PROGRESS = 1001
     private const val NOTIFICATION_CONFLICT = 2001
     private const val NOTIFICATION_FAILED = 3001
+    private const val NOTIFICATION_CERTIFICATE = 4001
 
     fun foregroundInfo(context: Context, entry: UploadEntry?, sent: Long): ForegroundInfo {
         createChannels(context)
@@ -44,6 +45,14 @@ object UploadNotifications {
     /** "Upload failed" with the file name. */
     fun failed(context: Context, name: String) =
         notice(context, NOTIFICATION_FAILED + name.hashCode(), context.getString(R.string.upload_failed_title), name)
+
+    /** "The server's certificate has changed": tapping opens the app, which asks. */
+    fun certificateRefused(context: Context, host: String) =
+        notice(context, NOTIFICATION_CERTIFICATE + host.hashCode(), context.getString(R.string.certificate_refused_title),
+            context.getString(R.string.certificate_refused_text, host))
+
+    fun certificateResolved(context: Context, host: String) =
+        NotificationManagerCompat.from(context).cancel(NOTIFICATION_CERTIFICATE + host.hashCode())
 
     private fun notice(context: Context, id: Int, title: String, text: String) {
         createChannels(context)

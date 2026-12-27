@@ -20,15 +20,17 @@ import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncJson
 import tech.jensk.synclet.core.api.await
+import tech.jensk.synclet.core.tls.ServerClients
 
 /** OAuth 2.0 authorization code + PKCE against `<origin>/app-login` (SYNC_API §2.1). */
 class BrowserLogin(
-    private val client: OkHttpClient,
+    private val clients: ServerClients,
     val clientId: String = CLIENT_ID,
     val redirectUri: String = REDIRECT_URI,
 ) {
     /** Never follow redirects: the code, verifier and refresh cookie must not leave the origin. */
-    private val noRedirects: OkHttpClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
+    private fun noRedirects(origin: HttpUrl, pin: String?): OkHttpClient =
+        clients.client(origin, pin).newBuilder().followRedirects(false).followSslRedirects(false).build()
 
     fun authorizeUrl(origin: HttpUrl, challenge: String, state: String, loginHint: String? = null): HttpUrl =
         origin.newBuilder().encodedPath("/app-login").query(null).fragment(null)
@@ -40,13 +42,13 @@ class BrowserLogin(
             .apply { if (!loginHint.isNullOrBlank()) addQueryParameter("login_hint", loginHint) }
             .build()
 
-    suspend fun exchangeCode(origin: HttpUrl, code: String, verifier: String): AppTokens = withContext(Dispatchers.IO) {
+    suspend fun exchangeCode(origin: HttpUrl, code: String, verifier: String, pin: String? = null): AppTokens = withContext(Dispatchers.IO) {
         val body = SyncJson.encodeToString(AppTokenRequest.serializer(), AppTokenRequest(code, verifier, clientId, redirectUri))
             .toRequestBody(JSON)
         val request = Request.Builder().url(origin.newBuilder().encodedPath("/api/auth/app/token").build())
             .header("Accept", "application/json").post(body).build()
         val response = try {
-            noRedirects.newCall(request).await()
+            noRedirects(origin, pin).newCall(request).await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
@@ -63,13 +65,13 @@ class BrowserLogin(
     }
 
     /** Ends the login session that is not needed after the device registration (SYNC_API §2.1 step 5). */
-    suspend fun endSession(origin: HttpUrl, refreshToken: String) {
+    suspend fun endSession(origin: HttpUrl, refreshToken: String, pin: String? = null) {
         withContext(Dispatchers.IO) {
             val request = Request.Builder().url(origin.newBuilder().encodedPath("/api/auth/logout").build())
                 .header("Cookie", "synclet_refresh=$refreshToken")
                 .post(ByteArray(0).toRequestBody(null)).build()
             try {
-                noRedirects.newBuilder().callTimeout(5, TimeUnit.SECONDS).build().newCall(request).await().close()
+                noRedirects(origin, pin).newBuilder().callTimeout(5, TimeUnit.SECONDS).build().newCall(request).await().close()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

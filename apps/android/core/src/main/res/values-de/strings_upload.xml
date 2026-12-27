@@ -8,4 +8,6 @@
     <string name="upload_failed_title">Upload fehlgeschlagen</string>
     <string name="upload_conflict_word">Konflikt</string>
     <string name="upload_fallback_name">Upload</string>
+    <string name="certificate_refused_title">Das Zertifikat des Servers hat sich geändert</string>
+    <string name="certificate_refused_text">%1$s: Uploads und Synchronisierung sind angehalten. Öffne Synclet, um es zu prüfen.</string>
 </resources>
