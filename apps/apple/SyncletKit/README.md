@@ -50,8 +50,8 @@ Key rules:
 cd apps/apple/SyncletKit && swift test
 ```
 
-Live transfer checks (200 MB tus upload and 100 MB tus replace, optionally interrupted) run against a real server:
-`SYNCLET_LIVE_URL=… SYNCLET_LIVE_USER=… SYNCLET_LIVE_PASSWORD=… SYNCLET_LIVE_INTERRUPT='docker restart <container>' swift test --filter LiveTransferTests`.
+Live transfer checks (200 MB tus upload and 100 MB tus replace, each interrupted once; skipped without `SYNCLET_LIVE_INTERRUPT`) run against a real server:
+`SYNCLET_LIVE_URL=… SYNCLET_LIVE_USER=… SYNCLET_LIVE_PASSWORD=… SYNCLET_LIVE_INTERRUPT='docker kill <container>; (sleep 5; docker start <container>) &' swift test --filter LiveTransferTests`.
 
 The iOS build can be checked with
 `xcodebuild -scheme SyncletKit -destination 'generic/platform=iOS Simulator' build`.

@@ -79,9 +79,9 @@ The live tests are opt-in through env: `SYNCLET_LIVE_URL`, `SYNCLET_LIVE_USER`, 
 | Class | Covers |
 | --- | --- |
 | `LiveAPITests` | Sign-in via `/api/auth/app/authorize` with PKCE plus code exchange and device registration. `/account` has the personal space. Small upload, and a 40 MiB tus upload with sha256 and re-download check. Stale-etag replace → 412, then the extension's conflict path uploads "… (Konflikt <device> <date>).ext". SSE `hello` and `changes` within 3 s. A PNG thumbnail. Sign-out revokes the device (next call 401). |
-| `LiveTransferTests` | Interrupted tus upload and tus replace. `SYNCLET_LIVE_INTERRUPT='docker kill …; sleep 8; docker start …'` resumes at the server offset. The size comes from `SYNCLET_LIVE_SIZE_MB` (the script uses 48). |
+| `LiveTransferTests` | Interrupted tus upload and tus replace. The script kills the server during the transfer and starts it again (`SYNCLET_LIVE_INTERRUPT`); the transfer resumes at the server offset. Skipped without that variable. The size comes from `SYNCLET_LIVE_SIZE_MB` (the script uses 48). |
 | `LiveThumbnailTests` | The extension's `fetchThumbnails` for PNG and PDF, cache, 304 revalidation, size buckets. With `SYNCLET_LIVE_MAX_UPLOAD_BYTES` matching a small server limit, it also tests the 413 problem entry. |
-| `EventStreamLiveTests` | `hello`, then `changes` ≤ 3 s. With `SYNCLET_LIVE_RESTART_WAIT=<s>`, it also tests reconnect after a server restart that you trigger yourself. |
+| `EventStreamLiveTests` | `hello`, then `changes` ≤ 3 s. Reconnect after a server restart, triggered by `SYNCLET_LIVE_INTERRUPT` (the script sets it) or, with only `SYNCLET_LIVE_RESTART_WAIT=<s>`, by you. |
 
 Only the test code signs in with a password. The app always uses the browser login.
 

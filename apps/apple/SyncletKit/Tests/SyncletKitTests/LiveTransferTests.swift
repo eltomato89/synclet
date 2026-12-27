@@ -7,9 +7,8 @@ import XCTest
 ///
 /// - `SYNCLET_LIVE_URL`, `SYNCLET_LIVE_USER`, `SYNCLET_LIVE_PASSWORD`: server and account.
 /// - `SYNCLET_LIVE_SIZE_MB`: transfer size (default 200 for the upload, 100 for the replace).
-/// - `SYNCLET_LIVE_INTERRUPT`: shell command run once when ~40 % are transferred, e.g.
-///   `docker kill <your server container>; sleep 8; docker start <container>`; the transfer
-///   must survive it.
+/// - `SYNCLET_LIVE_INTERRUPT`: shell command run once when ~40 % are transferred
+///   (``LiveInterruption``); the transfer must survive it. Skipped without it.
 /// - `SYNCLET_LIVE_KEEP`: keep the uploaded file.
 ///
 /// Transfers go through ``TransferEngine`` (tus), retried with a new engine like the File
@@ -18,7 +17,7 @@ import XCTest
 final class LiveTransferTests: XCTestCase {
     /// New 200 MB file via tus, interrupted.
     func testLargeUploadSurvivesInterruption() async throws {
-        try await withLiveAccount { api, env in
+        try await withLiveAccount { api, env, interrupt in
             let sizeMB = Int(env["SYNCLET_LIVE_SIZE_MB"] ?? "") ?? 200
             let file = TransferFixtures.patternFile(size: sizeMB * 1_000_000, seed: UInt8.random(in: 0...255))
             defer { try? FileManager.default.removeItem(at: file) }
@@ -28,7 +27,7 @@ final class LiveTransferTests: XCTestCase {
             let name = "live-\(UUID().uuidString.prefix(8)).bin"
             let modifiedAt = Date() // the same local file version on every attempt
 
-            let uploaded = try await self.retrying(env: env, interrupt: env["SYNCLET_LIVE_INTERRUPT"]) { engine, progress in
+            let uploaded = try await self.retrying(env: env, interrupt: interrupt) { engine, progress in
                 try await engine.upload(file: file, newIn: SyncItem.rootID, name: name, modifiedAt: modifiedAt,
                                         progress: progress, resumeKey: "live-\(name)")
             }(api, stateDir)
@@ -48,7 +47,7 @@ final class LiveTransferTests: XCTestCase {
     /// Replacing a 100 MB file via tus (`itemId` + `ifMatch`), interrupted: same id,
     /// version + 1, sha256 of the new content.
     func testLargeReplaceSurvivesInterruption() async throws {
-        try await withLiveAccount { api, env in
+        try await withLiveAccount { api, env, interrupt in
             let sizeMB = Int(env["SYNCLET_LIVE_SIZE_MB"] ?? "") ?? 100
             let stateDir = Fixtures.tempDirectory()
             defer { try? FileManager.default.removeItem(at: stateDir) }
@@ -67,7 +66,7 @@ final class LiveTransferTests: XCTestCase {
             defer { try? FileManager.default.removeItem(at: changed) }
             let changedSHA = try TransferEngine.sha256(of: changed)
             let modifiedAt = Date()
-            let replaced = try await self.retrying(env: env, interrupt: env["SYNCLET_LIVE_INTERRUPT"]) { engine, progress in
+            let replaced = try await self.retrying(env: env, interrupt: interrupt) { engine, progress in
                 try await engine.replace(file: changed, itemId: first.id, baseEtag: baseEtag, modifiedAt: modifiedAt,
                                          progress: progress)
             }(api, stateDir)
@@ -86,13 +85,15 @@ final class LiveTransferTests: XCTestCase {
 
     // MARK: - Helpers
 
-    /// Signs in with a password, registers a throwaway device, runs `body`, revokes the device.
-    private func withLiveAccount(_ body: (SyncAPIClient, [String: String]) async throws -> Void) async throws {
+    /// Skips without an interruption; signs in with a password, registers a throwaway device, runs `body`, revokes the device.
+    private func withLiveAccount(_ body: (SyncAPIClient, [String: String], String) async throws -> Void) async throws {
         let env = ProcessInfo.processInfo.environment
         guard let urlString = env["SYNCLET_LIVE_URL"], let server = URL(string: urlString),
               let user = env["SYNCLET_LIVE_USER"], let password = env["SYNCLET_LIVE_PASSWORD"] else {
             throw XCTSkip("SYNCLET_LIVE_URL / _USER / _PASSWORD not set")
         }
+        // Without it these would be plain transfers that report a survived interruption.
+        guard let interrupt = LiveInterruption.command(env) else { throw XCTSkip("SYNCLET_LIVE_INTERRUPT not set") }
         var login = URLRequest(url: server.appending(path: "api/auth/login"))
         login.httpMethod = "POST"
         login.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -103,7 +104,7 @@ final class LiveTransferTests: XCTestCase {
             .registerDevice(name: "SyncletKit live transfer test", platform: .macos, appVersion: "0.1.0")
         let api = SyncAPIClient(baseURL: server, token: registration.token)
         do {
-            try await body(api, env)
+            try await body(api, env, interrupt)
         } catch {
             try? await api.revokeCurrentDevice()
             throw error
@@ -113,7 +114,7 @@ final class LiveTransferTests: XCTestCase {
 
     /// Runs `operation` until it succeeds, with a new engine per attempt, interrupting once at
     /// ~40 % with the `interrupt` shell command.
-    private func retrying(env: [String: String], interrupt: String?,
+    private func retrying(env: [String: String], interrupt: String,
                           _ operation: @escaping (TransferEngine, Progress) async throws -> SyncItem)
         -> (SyncAPIClient, URL) async throws -> SyncItem {
         { api, stateDir in
@@ -122,13 +123,10 @@ final class LiveTransferTests: XCTestCase {
             let progress = Progress(totalUnitCount: 0)
             let observation = progress.observe(\.completedUnitCount) { progress, _ in
                 if resumeLog.take() { print("LIVE: next attempt starts at \(progress.completedUnitCount) bytes") }
-                guard let interrupt, progress.totalUnitCount > 0,
+                guard progress.totalUnitCount > 0,
                       progress.completedUnitCount * 10 >= progress.totalUnitCount * 4, interrupted.setOnce() else { return }
                 print("LIVE: interrupting at \(progress.completedUnitCount) bytes: \(interrupt)")
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", interrupt]
-                try? process.run()
+                do { try LiveInterruption.run(interrupt) } catch { XCTFail("interruption failed: \(error)") }
             }
             defer { observation.invalidate() }
             var failures: [String] = []
@@ -137,7 +135,7 @@ final class LiveTransferTests: XCTestCase {
                 do {
                     let item = try await operation(TransferEngine(api: api, stateDir: stateDir), progress)
                     print("LIVE: completed in attempt \(attempt) after \(Int(Date().timeIntervalSince(started))) s, failures \(failures.count)")
-                    if interrupt != nil { XCTAssertFalse(failures.isEmpty, "the interruption should have broken the transfer") }
+                    XCTAssertFalse(failures.isEmpty, "the interruption should have broken the transfer")
                     return item
                 } catch let error as SyncAPIError where error.isTransient {
                     failures.append("attempt \(attempt) at \(progress.completedUnitCount): \(error)")

@@ -19,7 +19,8 @@
 #                                        # token (debug sign-in, device checklist) until Ctrl-C
 #
 # Env: SYNCLET_IOSLIVE_PORT / _TLS_PORT (default: the first free port from 18281 / 18644 up),
-# SYNCLET_LIVE_SIZE_MB (interrupted-transfer tests, default 48), IOS_DEVICE (simulator device
+# SYNCLET_LIVE_SIZE_MB (interrupted-transfer tests, default 48),
+# SYNCLET_LIVE_INTERRUPT (default: kills and restarts this run's server), IOS_DEVICE (simulator device
 # type, default "iPhone 18 Pro"; the UI flow expects the compact iPhone layout), IOSLIVE_LOGS=1
 # prints the server log on failure.
 set -euo pipefail
@@ -148,6 +149,8 @@ INFO
 fi
 
 if [ "$MODE" = all ] || [ "$MODE" = --kit ]; then
+  # Takes the server down and returns; it starts again in the background (LiveInterruption.swift).
+  INTERRUPT="docker compose -p $PROJECT kill server && { (sleep 5; docker compose -p $PROJECT start server) >/dev/null 2>&1 & }"
   echo "== swift test --filter Live against http://localhost:$PORT (user $USER_NAME)"
   (cd "$ROOT/apps/apple/SyncletKit" &&
     SYNCLET_LIVE_URL="http://localhost:$PORT" \
@@ -155,6 +158,8 @@ if [ "$MODE" = all ] || [ "$MODE" = --kit ]; then
     SYNCLET_LIVE_PASSWORD="$PASSWORD" \
     SYNCLET_LIVE_TOKEN="$KIT_TOKEN" \
     SYNCLET_LIVE_SIZE_MB="${SYNCLET_LIVE_SIZE_MB:-48}" \
+    SYNCLET_LIVE_INTERRUPT="${SYNCLET_LIVE_INTERRUPT:-$INTERRUPT}" \
+    SYNCLET_LIVE_RESTART_WAIT="${SYNCLET_LIVE_RESTART_WAIT:-60}" \
     swift test --filter Live)
 fi
 
