@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Outlet, useLocation } from 'react-router';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { ClipboardProvider } from '@/features/files/clipboard';
+import { UploadDock } from '@/features/files/UploadDock';
 import { OperationsPanel } from '@/features/operations/OperationsPanel';
 import { OperationsProvider } from '@/features/operations/OperationsProvider';
 import { PanelDock } from './PanelDock';
@@ -51,6 +52,7 @@ export function AppShell() {
               </div>
             </div>
             <OperationsPanel />
+            <UploadDock />
           </PanelDock>
         </ClipboardProvider>
       </OperationsProvider>

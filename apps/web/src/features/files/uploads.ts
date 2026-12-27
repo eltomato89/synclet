@@ -492,9 +492,18 @@ export class UploadQueue {
 }
 
 let queue: UploadQueue | null = null;
-export function getUploadQueue(onDone: (parentId: string) => void): UploadQueue {
-  queue ??= new UploadQueue(getAccessToken, onDone, refreshSession);
+const doneListeners = new Set<(parentId: string) => void>();
+
+/** The upload queue of this tab; it outlives the pages that add to it. */
+export function getUploadQueue(): UploadQueue {
+  queue ??= new UploadQueue(getAccessToken, (parentId) => doneListeners.forEach((l) => l(parentId)), refreshSession);
   return queue;
+}
+
+/** Calls `fn` with the target folder of every finished upload; returns the unsubscribe function. */
+export function onUploadDone(fn: (parentId: string) => void): () => void {
+  doneListeners.add(fn);
+  return () => { doneListeners.delete(fn); };
 }
 
 /** Cancels and forgets all uploads of this tab (the session ended). */
