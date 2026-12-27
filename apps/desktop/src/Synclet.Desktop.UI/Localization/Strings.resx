@@ -90,4 +90,26 @@
   <data name="Tray_Open" xml:space="preserve"><value>Synclet öffnen</value></data>
   <data name="Tray_SyncNow" xml:space="preserve"><value>Jetzt synchronisieren</value></data>
   <data name="Tray_Quit" xml:space="preserve"><value>Beenden</value></data>
+  <data name="Status_CertificateRefused" xml:space="preserve"><value>Zertifikat des Servers prüfen</value></data>
+  <data name="Account_Unencrypted" xml:space="preserve"><value>Verbindung nicht verschlüsselt: Andere im Netzwerk können mitlesen. Melde dich mit der https://-Adresse des Servers erneut an.</value></data>
+  <data name="Account_CheckCertificate" xml:space="preserve"><value>Zertifikat prüfen …</value></data>
+  <data name="Error_AcceptCertificate" xml:space="preserve"><value>Das Zertifikat konnte nicht gespeichert werden: {0}</value></data>
+  <data name="AddAccount_HttpsOnly" xml:space="preserve"><value>Nur https://-Adressen sind erlaubt. Selbstsignierte Zertifikate funktionieren auch: Synclet zeigt dann den Fingerabdruck zum Vergleichen.</value></data>
+  <data name="AddAccount_Checking" xml:space="preserve"><value>Server wird geprüft …</value></data>
+  <data name="AddAccount_CertificateRejected" xml:space="preserve"><value>Das Zertifikat wurde nicht akzeptiert. Es wurden keine Anmeldedaten gesendet.</value></data>
+  <data name="AddAccount_CertificateChanged" xml:space="preserve"><value>{0} hat während der Anmeldung ein anderes Zertifikat gezeigt. Bitte versuche es erneut.</value></data>
+  <data name="Certificate_Title" xml:space="preserve"><value>Diesem Zertifikat wird nicht vertraut</value></data>
+  <data name="Certificate_TitleChanged" xml:space="preserve"><value>Das Zertifikat des Servers hat sich geändert</value></data>
+  <data name="Certificate_SelfSigned" xml:space="preserve"><value>Das Zertifikat ist selbstsigniert.</value></data>
+  <data name="Certificate_UnknownIssuer" xml:space="preserve"><value>Der Aussteller des Zertifikats ist diesem Gerät nicht bekannt.</value></data>
+  <data name="Certificate_WrongName" xml:space="preserve"><value>Das Zertifikat gilt nicht für diese Adresse.</value></data>
+  <data name="Certificate_Expired" xml:space="preserve"><value>Das Zertifikat ist abgelaufen.</value></data>
+  <data name="Certificate_NotYetValid" xml:space="preserve"><value>Das Zertifikat ist noch nicht gültig.</value></data>
+  <data name="Certificate_Other" xml:space="preserve"><value>Dieses Gerät konnte das Zertifikat nicht bestätigen.</value></data>
+  <data name="Certificate_Fingerprint" xml:space="preserve"><value>SHA-256-Fingerabdruck</value></data>
+  <data name="Certificate_KnownFingerprint" xml:space="preserve"><value>Bisher akzeptierter Fingerabdruck</value></data>
+  <data name="Certificate_ValidUntil" xml:space="preserve"><value>Gültig bis</value></data>
+  <data name="Certificate_Compare" xml:space="preserve"><value>Vergleiche den Fingerabdruck mit dem auf deinem Server. Brich ab, wenn du unsicher bist: Jemand könnte sich als dein Server ausgeben.</value></data>
+  <data name="Certificate_BrowserHint" xml:space="preserve"><value>Der Browser kennt deine Entscheidung nicht und zeigt eine eigene Warnung. Vergleiche das Zertifikat auch dort, bevor du fortfährst und dein Passwort eingibst.</value></data>
+  <data name="Certificate_Accept" xml:space="preserve"><value>Zertifikat akzeptieren</value></data>
 </root>

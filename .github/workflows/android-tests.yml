@@ -28,6 +28,13 @@ jobs:
           distribution: temurin
           java-version: 21
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      # Robolectric downloads its Android jars (about 130 MB) from Maven Central while the tests run, past Gradle's
+      # cache. Without this cache a rate limit there (HTTP 429) fails the tests.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ hashFiles('apps/android/gradle/libs.versions.toml') }}
+          restore-keys: robolectric-
       - name: Unit tests, lint, debug and unsigned release build
         run: >-
           ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest
