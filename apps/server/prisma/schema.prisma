@@ -51,6 +51,8 @@ model User {
   disabledAt       DateTime?
   /// Last successful login (password, OIDC, forward-auth, app login).
   lastLoginAt      DateTime?
+  /// Part of every access and download token; increasing it ends all tokens handed out before.
+  tokenEpoch       Int           @default(0)
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
   identities       Identity[]

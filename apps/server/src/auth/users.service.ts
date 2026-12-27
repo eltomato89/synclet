@@ -190,6 +190,11 @@ export class UsersService {
     return setLocalPassword(tx, user, passwordHash);
   }
 
+  /** See the function `endSessions`. */
+  endSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+    return endSessions(tx, userId);
+  }
+
   toPublic(u: User): PublicUser {
     return { id: u.id, username: u.username, displayName: u.displayName, email: u.email, role: u.role };
   }
@@ -201,4 +206,15 @@ export async function setLocalPassword(tx: Prisma.TransactionClient, user: Pick<
   if (updated.count === 0) {
     await tx.identity.create({ data: { userId: user.id, provider: 'local', subject: user.username.toLowerCase(), passwordHash } });
   }
+}
+
+/**
+ * Signs the user out everywhere (password reset, disabling, "revoke all sessions"): refresh sessions,
+ * access and download tokens already handed out, and pending app sign-in codes. Sync devices keep
+ * their own tokens; they are revoked explicitly.
+ */
+export async function endSessions(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+  await tx.user.update({ where: { id: userId }, data: { tokenEpoch: { increment: 1 } } }); // first: locks the row (see AuthService.issue)
+  await tx.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
+  await tx.appAuthCode.deleteMany({ where: { userId } });
 }

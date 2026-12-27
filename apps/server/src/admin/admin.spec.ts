@@ -2,6 +2,8 @@ import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promise
 import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import { pkceChallenge } from '../auth/app-login.service';
+import { AuthService } from '../auth/auth.service';
 import { hashToken } from '../auth/crypto';
 import { DevicesService } from '../auth/devices.service';
 import { SharesService } from '../shares/shares.service';
@@ -205,6 +207,36 @@ describe('admin backend', () => {
     expect((await call('DELETE', `/admin/users/${user.id}/devices/${device.id}`)).statusCode).toBe(204);
     expect((await call('GET', '/auth/me', dtoken)).json().code).toBe('device_revoked');
     expect((await call('GET', `/admin/users/${user.id}/devices`)).json()).toEqual([]);
+  });
+
+  it.each([
+    ['a password reset', (id: string) => call('PATCH', `/admin/users/${id}`, adminToken, { password: 'yet another password' })],
+    ['revoking all sessions', (id: string) => call('DELETE', `/admin/users/${id}/sessions`)],
+  ])('%s also ends access tokens, preview tokens and app sign-in codes already handed out', async (_what, end) => {
+    const { user, token } = await mkUser('anna');
+    const auth = ctx.app.get(AuthService);
+    const item = await ctx.prisma.item.create({ data: { spaceId: user.id, type: 'file', name: 'a.txt', nameKey: 'a.txt', path: 'a.txt', size: 1n, mtime: new Date() } });
+    await writeFile(path.join(ctx.config.dataRoot, 'anna', 'a.txt'), 'x');
+    const dt = await auth.signDownloadToken(user.id, `f_${item.id}`, 3600, user.id);
+    const content = () => ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/f_${item.id}/content?dt=${dt}` });
+    const verifier = 'v'.repeat(43);
+    const pkce = { clientId: 'ios', redirectUri: 'synclet://oauth', codeChallenge: pkceChallenge(verifier), codeChallengeMethod: 'S256' };
+    const authorize = () => call('POST', '/auth/app/authorize/session', token, pkce);
+    const code = (await authorize()).json().code as string;
+    expect(code).toBeTruthy();
+    expect((await content()).statusCode).toBe(200);
+
+    expect((await end(user.id)).statusCode).toBeLessThan(300);
+    expect((await call('GET', '/auth/me', token)).statusCode).toBe(401);
+    expect((await call('POST', '/sync/v1/devices', token, { name: 'x', platform: 'linux', appVersion: '1' })).statusCode).toBe(401);
+    expect((await authorize()).statusCode).toBe(401);
+    expect((await content()).statusCode).toBe(401);
+    const exchanged = await ctx.app.inject({ method: 'POST', url: '/api/auth/app/token', payload: { code, codeVerifier: verifier, clientId: pkce.clientId, redirectUri: pkce.redirectUri } });
+    expect(exchanged.statusCode).toBe(400);
+    // Signing in again works; a login that verified the old state cannot slip a session in afterwards.
+    const stale = await ctx.prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect((await call('GET', '/auth/me', (await auth.issue(stale)).access.accessToken)).statusCode).toBe(200);
+    await expect(auth.issue({ ...stale, tokenEpoch: stale.tokenEpoch - 1 })).rejects.toMatchObject({ code: 'unauthorized' });
   });
 
   it('revoking one session does not trigger reuse detection: the user stays signed in elsewhere', async () => {

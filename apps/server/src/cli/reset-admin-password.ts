@@ -10,7 +10,7 @@
 import { PrismaClient } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { randomBytes } from 'node:crypto';
-import { setLocalPassword } from '../auth/users.service';
+import { endSessions, setLocalPassword } from '../auth/users.service';
 
 export interface ResetAdminResult { username: string; password: string; generated: boolean }
 
@@ -23,7 +23,7 @@ export async function resetAdminPassword(prisma: PrismaClient, username: string,
     const u = await tx.user.findFirst({ where: { username: { equals: username.trim(), mode: 'insensitive' } } });
     if (!u) throw new Error(`no user named "${username}"`);
     await setLocalPassword(tx, u, passwordHash);
-    await tx.session.updateMany({ where: { userId: u.id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
+    await endSessions(tx, u.id);
     return tx.user.update({ where: { id: u.id }, data: { role: 'admin', disabledAt: null } });
   });
   return { username: user.username, password: pw, generated };
