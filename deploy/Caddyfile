@@ -70,7 +70,7 @@
 	}
 
 	# Euro-Office Document Server under /documentserver on this site (the default office setup, see
-	# README "Office"). Active with SYNCLET_OFFICE_ENABLED=on (compose.yml sets it when
+	# docs/office.md). Active with SYNCLET_OFFICE_ENABLED=on (compose.yml sets it when
 	# OFFICE_JWT_SECRET is set), unless the Document Server has its own subdomain instead
 	# (compose.office.yml sets SYNCLET_CADDY_OFFICE=on). Otherwise everything below /documentserver
 	# is answered 404 here, never by the web app. The prefix must not be a web app route (/office/:id).

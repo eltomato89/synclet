@@ -46,6 +46,18 @@ fi
 echo "macOS app unchanged since $SRC: carrying over its $ASSET"
 [ $DRY = 1 ] && exit 0
 dir=$(mktemp -d); trap 'rm -rf "$dir"' EXIT
+# GitHub records a SHA-256 for every asset ("sha256:<hex>"): the copy must be the DMG that was notarized.
+digest() { gh release view "$1" --json assets -q ".assets[] | select(.name == \"$ASSET\") | .digest"; }
+want=$(digest "$SRC")
+[[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no SHA-256 recorded for $ASSET of $SRC" >&2; exit 1; }
 gh release download "$SRC" -p "$ASSET" -D "$dir"
+got="sha256:$(shasum -a 256 "$dir/$ASSET" | cut -d' ' -f1)"
+[ "$got" = "$want" ] || { echo "::error::$ASSET downloaded from $SRC has $got, expected $want" >&2; exit 1; }
 gh release upload "$TAG" "$dir/$ASSET"
+for _ in 1 2 3 4 5; do got=$(digest "$TAG"); [ -n "$got" ] && break; sleep 2; done
+if [ "$got" != "$want" ]; then
+  gh release delete-asset "$TAG" "$ASSET" --yes || true
+  echo "::error::$ASSET attached to $TAG has $got, expected $want; removed it again" >&2; exit 1
+fi
+echo "$ASSET $want"
 echo "attached $ASSET to $TAG"

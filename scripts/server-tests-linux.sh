@@ -12,13 +12,15 @@ else
   NET=(--network host); DB_HOST=localhost
 fi
 URL=${TEST_DATABASE_URL_LINUX:-postgresql://synclet:synclet@$DB_HOST:5434/synclet_test_linux}
+# The tools the worker uses: the packages of the runtime stage of deploy/Dockerfile.server, so no itIfTool test skips.
+PACKAGES=$(awk '/^FROM /{p=""; on=0} /apt-get install/{on=1} on{p=p" "$0} on&&!/\\$/{on=0} END{print p}' "$ROOT/deploy/Dockerfile.server" \
+  | sed -e 's/.*--no-install-recommends//' -e 's/&&.*//' | tr -d '\\')
+[[ "$PACKAGES" == *ffmpeg* ]] || { echo "FAIL: no package list found in deploy/Dockerfile.server" >&2; exit 1; }
 LOG=$(mktemp)
 trap 'rm -f "$LOG"' EXIT
-docker run --rm ${NET[@]+"${NET[@]}"} -e TEST_DATABASE_URL="$URL" -e CI=true -v "$ROOT":/repo:ro node:24-bookworm bash -c '
+docker run --rm ${NET[@]+"${NET[@]}"} -e TEST_DATABASE_URL="$URL" -e CI=true -e PACKAGES="$PACKAGES" -v "$ROOT":/repo:ro node:24-bookworm bash -c '
   set -euo pipefail
-  # The tools the worker uses (same packages as deploy/Dockerfile.server), so no itIfTool test skips.
-  apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-    ffmpeg poppler-utils libheif-examples unzip >/dev/null
+  apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $PACKAGES >/dev/null
   for t in ffmpeg ffprobe pdftoppm pdftotext heif-convert unzip; do command -v "$t" >/dev/null || { echo "missing tool: $t"; exit 1; }; done
   V4=$(getent ahostsv4 host.docker.internal | awk "NR==1{print \$1}" || true)
   if [ -n "$V4" ]; then export TEST_DATABASE_URL=${TEST_DATABASE_URL//host.docker.internal/$V4}; fi
