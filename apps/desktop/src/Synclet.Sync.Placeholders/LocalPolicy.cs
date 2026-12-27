@@ -19,7 +19,8 @@ public sealed record LocalActionDecision(bool Allowed, string? Reason)
 /// <remarks>
 /// Pure and fast (Cloud Files NOTIFY_DELETE/NOTIFY_RENAME call it on their callback thread): it only reads
 /// <see cref="LocalState"/> and the write access of the spaces, read once at construction and then kept current
-/// through <see cref="SetSpaces"/> (<see cref="PlaceholderEngine.SpacesApplied"/>). Paths are <see cref="RelPath"/> paths.
+/// through <see cref="SetSpaces"/> (<see cref="PlaceholderEngine.SpacesApplied"/>). Paths are <see cref="RelPath"/> paths
+/// as Windows reports them: they may differ from the stored ones in case (<see cref="LocalState.Find"/>).
 /// </remarks>
 public sealed class LocalPolicy
 {
@@ -48,7 +49,7 @@ public sealed class LocalPolicy
     {
         path = RelPath.Normalize(path);
         if (path.Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
-        if (_state.Get(path) is not { ItemId: not null }) return LocalActionDecision.Allow;
+        if (_state.Find(path) is not { ItemId: not null }) return LocalActionDecision.Allow;
         if (RelPath.Parent(path).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
         return IsWritable(path) == true ? LocalActionDecision.Allow : LocalActionDecision.Deny(LocalProblemCodes.ReadOnly);
     }
@@ -63,7 +64,7 @@ public sealed class LocalPolicy
         if (newPath is null) return CanDelete(oldPath);
         newPath = RelPath.Normalize(newPath);
         if (oldPath.Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
-        var tracked = _state.Get(oldPath) is { ItemId: not null };
+        var tracked = _state.Find(oldPath) is { ItemId: not null };
         if (tracked && RelPath.Parent(oldPath).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.SpaceFolder);
         if (RelPath.Parent(newPath).Length == 0) return LocalActionDecision.Deny(LocalProblemCodes.AccountLevel);
         if (tracked && IsWritable(oldPath) != true) return LocalActionDecision.Deny(LocalProblemCodes.ReadOnly);
@@ -87,7 +88,7 @@ public sealed class LocalPolicy
     {
         if (RelPath.Parent(path).Length == 0) return null;
         var top = path[..path.IndexOf('/')];
-        if (_state.Get(top) is not { ItemId: { } rootId, IsFolder: true }) return null;
+        if (_state.Find(top) is not { ItemId: { } rootId, IsFolder: true }) return null;
         return _writable.TryGetValue(rootId, out var writable) ? writable : null;
     }
 }
