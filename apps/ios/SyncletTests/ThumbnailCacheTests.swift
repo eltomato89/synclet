@@ -102,6 +102,20 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertNotNil(storedC)
     }
 
+    /// A sign-out clears the cache while a thumbnail is still loading.
+    func testClearWhileLoadingStoresNothing() async {
+        let cache = ThumbnailCache(directory: directory)
+        MockURLProtocol.reset { _ in
+            let cleared = DispatchSemaphore(value: 0)
+            Task { await cache.clear(); cleared.signal() }
+            cleared.wait()
+            return .data(200, Self.png, contentType: "image/webp", headers: ["ETag": "\"t1\""])
+        }
+        let image = await cache.image(for: Items.file("photo.jpg", thumbnail: true), api: client())
+        XCTAssertNil(image)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
     func testClear() async {
         serveThumbnails()
         let item = Items.file("photo.jpg", thumbnail: true)

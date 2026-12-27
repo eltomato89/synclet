@@ -261,31 +261,22 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         for attempt in 0..<3 {
             try Task.checkCancellation()
             let destination = directory.appending(path: "synclet-\(UUID().uuidString)")
-            let result: SyncDownloadResult
-            do {
-                result = try await downloader.download(itemID: id, to: destination, progress: progress)
-            } catch {
-                try? FileManager.default.removeItem(at: destination)
-                throw error
-            }
+            var handedOver = false
+            defer { if !handedOver { try? FileManager.default.removeItem(at: destination) } }
+            let result = try await downloader.download(itemID: id, to: destination, progress: progress)
             var item = try await client.item(id: id)
-            guard !item.isFolder else {
-                try? FileManager.default.removeItem(at: destination)
-                throw CocoaError(.fileReadUnknown)
-            }
+            guard !item.isFolder else { throw CocoaError(.fileReadUnknown) }
             let sameVersion = result.etag == nil || item.contentEtag == nil || result.etag == item.contentEtag
             let complete = try result.isComplete(for: item)
-            if sameVersion, complete { return (destination, item) }
-            if attempt == 2, !complete {
-                try? FileManager.default.removeItem(at: destination)
-                throw SyncDownloadResult.incompleteError
-            }
-            if attempt == 2 {
+            if attempt == 2, !complete { throw SyncDownloadResult.incompleteError }
+            guard complete, sameVersion || attempt == 2 else { continue }
+            if !sameVersion {
                 // Report the state of the file – the newer version arrives with the changes.
                 item.contentEtag = result.etag
-                return (destination, item)
+                item.size = try TransferEngine.fileInfo(destination).size
             }
-            try? FileManager.default.removeItem(at: destination)
+            handedOver = true
+            return (destination, item)
         }
         throw NSFileProviderError(.cannotSynchronize)
     }
