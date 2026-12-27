@@ -173,8 +173,9 @@ describe('SSO', () => {
       expect((await ctx.prisma.authSettings.findUnique({ where: { id: 1 } }))?.oidcEnabled ?? false).toBe(false);
 
       const bad = await ctx.app.inject({ method: 'POST', url: '/api/admin/sso/test', headers: auth(), payload: { issuer: dead } });
-      expect(bad.json()).toMatchObject({ ok: false });
-      expect(bad.json().error).toBeTruthy();
+      // No connection details: they would tell which internal hosts and ports answer.
+      expect(bad.json()).toEqual({ ok: false, error: 'no valid OpenID configuration found at this issuer (details in the server log)' });
+      expect(res.json().message).not.toMatch(/ECONN|fetch|127\.0\.0\.1/);
       const good = await ctx.app.inject({ method: 'POST', url: '/api/admin/sso/test', headers: auth(), payload: { issuer: idp.issuer } });
       expect(good.json()).toEqual({ ok: true, issuer: idp.issuer });
       // Nothing saved by the test.

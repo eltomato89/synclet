@@ -93,6 +93,13 @@ const repoSlug = (v: string | undefined) => {
   return v;
 };
 
+/** Users receive tokens signed with it, so a short secret could be guessed offline. */
+const officeSecret = (raw: string | undefined): string | null => {
+  if (!raw) return null;
+  if (raw.length < 32) throw new Error('OFFICE_JWT_SECRET must have at least 32 characters (openssl rand -hex 32)');
+  return raw;
+};
+
 /**
  * OFFICE_URL, only together with OFFICE_JWT_SECRET (compose always passes a default URL below
  * SYNCLET_PUBLIC_URL; without the secret office editing is off). It must be an absolute http(s)
@@ -137,7 +144,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     versions: bool(env.SYNCLET_VERSIONS, false),
     versionsMaxBytes: int(env.SYNCLET_VERSIONS_MAX_BYTES, 0),
     officeUrl: officeUrl(env.OFFICE_URL, env.OFFICE_JWT_SECRET),
-    officeJwtSecret: env.OFFICE_JWT_SECRET || null,
+    officeJwtSecret: officeSecret(env.OFFICE_JWT_SECRET),
     officeApiUrl: env.OFFICE_API_URL || 'http://server:3000/api',
     officeInternalUrl: env.OFFICE_INTERNAL_URL || 'http://office',
     ssoEmergency: bool(env.SYNCLET_SSO_EMERGENCY, false),

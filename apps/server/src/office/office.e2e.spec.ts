@@ -1,4 +1,5 @@
 import { JwtService } from '@nestjs/jwt';
+import { hkdfSync } from 'node:crypto';
 import { readdir, readFile, rename, stat, writeFile, utimes } from 'node:fs/promises';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -14,6 +15,9 @@ const PUBLIC = 'https://office.example.test';
 const jwt = new JwtService({});
 const sign = (payload: object, opts: { secret?: string; expiresIn?: number } = {}) =>
   jwt.sign(payload, { secret: opts.secret ?? SECRET, ...(opts.expiresIn !== undefined ? { expiresIn: opts.expiresIn } : {}) });
+
+/** Key of Synclet's own file tokens, derived from the shared secret (the Document Server signs with the secret itself). */
+const FILE_KEY = Buffer.from(hkdfSync('sha256', SECRET, '', 'synclet:office-file-token', 32)).toString('hex');
 
 /** A tiny stand-in for the Document Server: serves the "edited" bytes and counts fetches. */
 async function fakeServer() {
@@ -100,11 +104,12 @@ describe('Office (Euro-Office) integration', () => {
       const verified = jwt.verify(cfgToken, { secret: SECRET });
       expect(verified).toMatchObject(cfg);
       expect(() => jwt.verify(cfgToken, { secret: 'other' })).toThrow();
+      expect(verified.exp - verified.iat).toBe(86400);
       // File tokens: item, owner, purpose; 1 d for content, 7 d for the callback.
-      const ct = jwt.verify(new URL(cfg.document.url).searchParams.get('t')!, { secret: SECRET });
+      const ct = jwt.verify(new URL(cfg.document.url).searchParams.get('t')!, { secret: FILE_KEY });
       expect(ct).toMatchObject({ i: uuid, u: userId, p: 'content' });
       expect(ct.exp - ct.iat).toBe(86400);
-      const cb = jwt.verify(new URL(cfg.editorConfig.callbackUrl).searchParams.get('t')!, { secret: SECRET });
+      const cb = jwt.verify(new URL(cfg.editorConfig.callbackUrl).searchParams.get('t')!, { secret: FILE_KEY });
       expect(cb).toMatchObject({ i: uuid, u: userId, p: 'callback' });
       expect(cb.exp - cb.iat).toBe(7 * 86400);
       expect((await api('GET', `/items/${item.id}/office`)).json().config.editorConfig.lang).toBe('en');
@@ -134,7 +139,7 @@ describe('Office (Euro-Office) integration', () => {
       expect(ok.body).toBe('original');
       expect(ok.headers['content-disposition']).toBeUndefined();
       const uuid = item.id.slice(2);
-      const t = (p: object, o?: { secret?: string; expiresIn?: number }) => `/api/office/files/${item.id}/content?t=${sign(p, o)}`;
+      const t = (p: object, o?: { secret?: string; expiresIn?: number }) => `/api/office/files/${item.id}/content?t=${sign(p, { secret: FILE_KEY, ...o })}`;
       // wrong purpose (the callback token), expired, other item, foreign secret, none
       expect((await anon('GET', `/api/office/files/${item.id}/content?${new URL(callbackPath, 'http://x').searchParams}`)).statusCode).toBe(403);
       expect((await anon('GET', t({ i: uuid, u: userId, p: 'content', exp: Math.floor(Date.now() / 1000) - 10 }))).statusCode).toBe(403);
@@ -147,6 +152,20 @@ describe('Office (Euro-Office) integration', () => {
       // Trashed: gone.
       await api('DELETE', `/items/${item.id}`);
       expect((await anon('GET', contentPath)).statusCode).toBe(404);
+    });
+
+    it('a token Synclet issued itself never counts as signed by the Document Server', async () => {
+      const item = await upload('Offer.docx', 'original');
+      const { cfg, key, contentPath, callbackPath } = await open(item.id);
+      const own = [cfg.token, ...[contentPath, callbackPath].map((u) => new URL(u, 'http://x').searchParams.get('t')!)];
+      for (const token of own) {
+        expect((await anon('POST', callbackPath, { ...saveData(key), token })).statusCode).toBe(403);
+        expect((await anon('POST', callbackPath, saveData(key), { authorization: `Bearer ${token}` })).statusCode).toBe(403);
+      }
+      // The shared secret itself does not open files.
+      const t = sign({ i: item.id.slice(2), u: userId, p: 'content' });
+      expect((await anon('GET', `/api/office/files/${item.id}/content?t=${t}`)).statusCode).toBe(403);
+      expect(ds.state.hits).toEqual([]);
     });
 
     it('rejects callbacks without a valid Document Server signature or file token, writing nothing', async () => {
@@ -465,7 +484,7 @@ describe('Office (Euro-Office) integration', () => {
       const res = (await api('GET', `/items/${item.id}/office`)).json();
       expect(res).toMatchObject({ editable: true, config: { editorConfig: { mode: 'edit' } } });
       const { key, contentPath, callbackPath } = await open(item.id);
-      const ct = jwt.verify(new URL(contentPath, 'http://x').searchParams.get('t')!, { secret: SECRET });
+      const ct = jwt.verify(new URL(contentPath, 'http://x').searchParams.get('t')!, { secret: FILE_KEY });
       expect(ct).toMatchObject({ i: item.id.slice(2), s: team.id, u: userId, p: 'content' });
       expect((await anon('GET', contentPath)).body).toBe('original');
       ds.state.body = Buffer.from('team edit');

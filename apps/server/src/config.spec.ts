@@ -1,5 +1,7 @@
 import { loadConfig } from './config';
 
+const SECRET = 'config-test-secret-0123456789abcdef';
+
 describe('loadConfig', () => {
   it('phase 4: teams and storage roots default to /teams and /storage', () => {
     expect(loadConfig({})).toMatchObject({ teamsRoot: '/teams', storageRoot: '/storage' });
@@ -46,21 +48,27 @@ describe('loadConfig', () => {
   it('reads phase 1c variables; empty means default', () => {
     const c = loadConfig({
       SYNCLET_VERSIONS: 'on', SYNCLET_VERSIONS_MAX_BYTES: '1000', OFFICE_URL: 'https://office.example.com',
-      OFFICE_JWT_SECRET: 's', OFFICE_API_URL: 'http://srv/api', OFFICE_INTERNAL_URL: 'http://ds', SYNCLET_SSO_EMERGENCY: '1',
+      OFFICE_JWT_SECRET: SECRET, OFFICE_API_URL: 'http://srv/api', OFFICE_INTERNAL_URL: 'http://ds', SYNCLET_SSO_EMERGENCY: '1',
     });
     expect(c).toMatchObject({
-      versions: true, versionsMaxBytes: 1000, officeUrl: 'https://office.example.com', officeJwtSecret: 's',
+      versions: true, versionsMaxBytes: 1000, officeUrl: 'https://office.example.com', officeJwtSecret: SECRET,
       officeApiUrl: 'http://srv/api', officeInternalUrl: 'http://ds', ssoEmergency: true,
     });
     const e = loadConfig({ SYNCLET_VERSIONS: '', OFFICE_URL: '', OFFICE_API_URL: '', SYNCLET_SSO_EMERGENCY: '' });
     expect(e).toMatchObject({ versions: false, officeUrl: null, officeApiUrl: 'http://server:3000/api', ssoEmergency: false });
   });
 
+  it('refuses an OFFICE_JWT_SECRET that could be guessed offline', () => {
+    expect(() => loadConfig({ OFFICE_JWT_SECRET: '12345678' })).toThrow(/OFFICE_JWT_SECRET must have at least 32 characters/);
+    expect(() => loadConfig({ OFFICE_JWT_SECRET: 'x'.repeat(31) })).toThrow();
+    expect(loadConfig({ OFFICE_JWT_SECRET: 'x'.repeat(32) }).officeJwtSecret).toHaveLength(32);
+  });
+
   it('OFFICE_URL: only with OFFICE_JWT_SECRET, normalized, absolute http(s) required', () => {
     // compose always passes a default URL below SYNCLET_PUBLIC_URL; without the secret office stays off.
     expect(loadConfig({ OFFICE_URL: 'https://files.example.com/documentserver' }).officeUrl).toBeNull();
     expect(loadConfig({ OFFICE_URL: '/documentserver', OFFICE_JWT_SECRET: '' }).officeUrl).toBeNull();
-    const url = (v: string) => loadConfig({ OFFICE_URL: v, OFFICE_JWT_SECRET: 's' }).officeUrl;
+    const url = (v: string) => loadConfig({ OFFICE_URL: v, OFFICE_JWT_SECRET: SECRET }).officeUrl;
     expect(url('https://files.example.com/documentserver')).toBe('https://files.example.com/documentserver');
     expect(url('https://files.example.com//documentserver/')).toBe('https://files.example.com/documentserver');
     expect(url('http://localhost:8080/documentserver')).toBe('http://localhost:8080/documentserver');
