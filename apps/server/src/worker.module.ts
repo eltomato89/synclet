@@ -6,18 +6,20 @@ import { HashBackfill } from './derivatives/hash';
 import { JobsService } from './derivatives/jobs.service';
 import { TextIndexer } from './derivatives/text-index';
 import { Thumbnailer } from './derivatives/thumbnails';
-import { SpacesModule } from './spaces/spaces.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { SearchLanguage } from './search/search-language';
 import { WorkerRunner } from './worker/worker-runner';
 
-/** Module graph of the worker process: no HTTP, no journal, no indexer. */
+/**
+ * Module graph of the worker process: no HTTP, no journal, no indexer, and no SpacesModule, which sets
+ * the personal roots at start; the worker reads the roots the server stored.
+ */
 @Module({})
 export class WorkerModule {
   static forRoot(config: AppConfig): DynamicModule {
     return {
       module: WorkerModule,
-      imports: [CoreModule.forRoot(config), PrismaModule, SpacesModule, DerivativesModule],
+      imports: [CoreModule.forRoot(config), PrismaModule, DerivativesModule],
       providers: [JobsService, HashBackfill, Thumbnailer, SearchLanguage, TextIndexer, WorkerRunner],
       exports: [WorkerRunner, JobsService, HashBackfill, Thumbnailer],
     };
