@@ -139,7 +139,7 @@ describe('admin API: spaces', () => {
       expect(dup.json()).toMatchObject({ statusCode: 409, code: 'name_conflict' });
       for (const name of ['a/b', 'con', '.hidden', 'trailing.', '']) {
         const res = await call('POST', '/admin/spaces', { name });
-        expect(res.statusCode).toBe(400);
+        expect([name, res.statusCode, res.json().code]).toEqual([name, 400, 'invalid_name']);
       }
       expect(await readdir(ctx.config.teamsRoot)).toEqual(['Familie']);
     });
