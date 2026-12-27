@@ -2,7 +2,7 @@ import type { PreviewInfo } from '@synclet/shared';
 
 export type PreviewKind = PreviewInfo['kind'];
 
-/** Raster formats sharp decodes directly (plus HEIC/HEIF via heif-convert, SVG via librsvg). */
+/** Raster images: decoded by sharp directly, HEIC/HEIF via heif-convert; BMP by neither (see THUMB_EXTS). */
 export const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'bmp'];
 /** SVG is previewed only as a rasterized thumbnail, never served inline (it can carry script). */
 export const SVG_EXTS = ['svg'];
@@ -23,8 +23,8 @@ const CODE_LANGUAGES: Record<string, string> = {
 };
 export const CODE_EXTS = Object.keys(CODE_LANGUAGES);
 
-/** Extensions whose files get a `thumb` derivative job. */
-export const THUMB_EXTS = [...IMAGE_EXTS, ...SVG_EXTS, ...PDF_EXTS, ...VIDEO_EXTS];
+/** Extensions whose files get a `thumb` derivative job. Not BMP: the bundled libvips cannot read it. */
+export const THUMB_EXTS = [...IMAGE_EXTS.filter((e) => e !== 'bmp'), ...SVG_EXTS, ...PDF_EXTS, ...VIDEO_EXTS];
 /** Extensions whose files get a `text` derivative job. */
 export const TEXT_JOB_EXTS = [...TEXT_EXTS, ...MARKDOWN_EXTS, ...CODE_EXTS, ...PDF_EXTS, ...OFFICE_EXTS];
 
