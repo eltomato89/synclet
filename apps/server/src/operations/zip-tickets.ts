@@ -22,6 +22,12 @@ export class ZipTickets {
     return { token, expiresAt: new Date(expiresAt) };
   }
 
+  /** User of a valid ticket, without using it up. */
+  userOf(token: string): string | null {
+    const t = this.tickets.get(token);
+    return t && t.expiresAt > Date.now() ? t.userId : null;
+  }
+
   /** The ticket's content, removed on first use; null when unknown or expired. */
   take(token: string): { userId: string; itemIds: string[] } | null {
     const t = this.tickets.get(token);

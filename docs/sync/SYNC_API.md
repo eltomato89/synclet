@@ -656,6 +656,8 @@ covered by this contract). Authentication: `Authorization: Bearer`
 - `DELETE <Location>` → `204` terminates an unfinished upload.
 - `PATCH` and `DELETE` answer `423` while the upload is being published (by a concurrent
   completing request): wait and check with `HEAD` (which is not blocked).
+- Creation answers `507 insufficient_storage` when the user has too many unfinished uploads (500, or
+  twice the maximum upload size in total) or the server's staging disk is nearly full.
 - Unfinished uploads expire after 24 h (`410`). Uploads of other users are indistinguishable from
   unknown ones (`404`). Upload ids are opaque.
 
