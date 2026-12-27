@@ -157,7 +157,7 @@ final class UploadRequestBuilderTests: XCTestCase {
     }
 
     func testStepCodableRoundTrip() throws {
-        for step in [UploadStep.single, .tusCreate, .tusHead, .tusPatch(offset: 16 << 20, length: 8 << 20)] {
+        for step in [UploadStep.single, .tusCreate, .tusHead, .tusPatch(offset: 16 << 20, length: 8 << 20), .lookup(pageToken: "p2"), .lookup(pageToken: nil)] {
             let data = try JSONEncoder().encode(step)
             XCTAssertEqual(try JSONDecoder().decode(UploadStep.self, from: data), step)
         }

@@ -21,6 +21,9 @@ import Synchronization
 ///   suspended, the task waits offline). After a launch only abandoned `uploading` entries go
 ///   back to `waiting`: our own without a live task, or any whose lease expired – never one
 ///   whose owner's task may still be running.
+/// - Before a request that publishes the file (single `POST`, last `PATCH`) the entry is marked
+///   ``UploadEntry/maybePublished``. When such an upload would start over, the target folder is
+///   searched first (size, sha256 and name), so a lost answer never produces `"<name> (2)"`.
 /// - Chunk files carry the session identifier, so the two processes never share one.
 /// - `drainOnly` (the app's uploader for the Share extension's session): it receives that
 ///   session's completions and records final results, but starts nothing – a step that needs
@@ -333,13 +336,22 @@ public final class BackgroundUploader: NSObject, Sendable {
             return
         }
         onChange(entry)
-        let step: UploadStep
-        if entry.tusURL != nil {
-            step = .tusHead
-        } else {
-            step = UploadRequestBuilder.plan(size: entry.size) == .tus ? .tusCreate : .single
+        start(entry, entry.tusURL != nil ? .tusHead : Self.firstStep(entry))
+    }
+
+    /// The step that starts an upload from the beginning.
+    private static func firstStep(_ entry: UploadEntry) -> UploadStep {
+        if entry.maybePublished == true { return .lookup(pageToken: nil) }
+        return UploadRequestBuilder.plan(size: entry.size) == .tus ? .tusCreate : .single
+    }
+
+    /// Whether the request of `step` publishes the file when it succeeds.
+    private static func publishes(_ step: UploadStep, _ entry: UploadEntry) -> Bool {
+        switch step {
+        case .single: true
+        case .tusPatch(let offset, let length): offset + length >= entry.size
+        case .tusCreate, .tusHead, .lookup: false
         }
-        start(entry, step)
     }
 
     /// Creates and resumes the task of `step` (or applies the result that makes it unnecessary).
@@ -370,6 +382,9 @@ public final class BackgroundUploader: NSObject, Sendable {
                                           fromFile: copy)
             case .tusCreate:
                 task = session.downloadTask(with: try UploadRequestBuilder.tusCreate(api: api, entry: entry, token: token))
+            case .lookup(let pageToken):
+                task = session.downloadTask(with: try UploadRequestBuilder.lookup(api: api, entry: entry, pageToken: pageToken,
+                                                                                  token: token))
             case .tusHead:
                 // A stored URL must not carry the token to another host.
                 guard let url = entry.tusURL, UploadRequestBuilder.isSameOrigin(url, account.serverURL) else {
@@ -403,6 +418,9 @@ public final class BackgroundUploader: NSObject, Sendable {
             release(entry.id)
             return
         }
+        if Self.publishes(step, entry), entry.maybePublished != true {
+            queue.update(id: entry.id) { $0.maybePublished = true }
+        }
         task.resume()
     }
 
@@ -421,14 +439,20 @@ public final class BackgroundUploader: NSObject, Sendable {
         if case .tusPatch(let offset, _) = tag.step {
             try? FileManager.default.removeItem(at: chunkURL(of: tag.entryId, offset: offset))
         }
-        // Another task of this entry is current (a stale event of an earlier launch): drop it.
-        let current = state.withLock { s -> Bool in
-            if let known = s.tasks[tag.entryId], known !== task { return false }
+        let answer = error == nil ? interpret(task, tag.step, body) : nil
+        // Another task of this entry is current (this is a stale event of an earlier launch):
+        // drop it, unless it published the file; then the current one is pointless.
+        let (current, superseded) = state.withLock { s -> (Bool, URLSessionTask?) in
+            let known = s.tasks[tag.entryId]
+            if let known, known !== task {
+                guard case .finished = answer else { return (false, nil) }
+            }
             s.tasks.removeValue(forKey: tag.entryId)
             s.inFlight.insert(tag.entryId)
-            return true
+            return (true, known === task ? nil : known)
         }
         guard current else { return }
+        superseded?.cancel()
 
         let result: UploadStepResult
         if let error {
@@ -452,13 +476,8 @@ public final class BackgroundUploader: NSObject, Sendable {
             }
             Log.upload.info("upload request failed: \(error.localizedDescription, privacy: .public)")
             result = .retry
-        } else if let http = task.response as? HTTPURLResponse {
-            var headers: [String: String] = [:]
-            for (key, value) in http.allHeaderFields {
-                if let key = key as? String { headers[key] = "\(value)" }
-            }
-            result = UploadRequestBuilder.interpret(status: http.statusCode, headers: headers, body: body,
-                                                    for: tag.step, requestURL: task.originalRequest?.url)
+        } else if let answer {
+            result = answer
             if case .tusPatch(_, 0) = tag.step, case .tusOffset = result {
                 // An empty PATCH (publish retry) that did not publish: back off instead of looping.
                 return apply(.retry, entryId: tag.entryId, step: tag.step)
@@ -477,6 +496,16 @@ public final class BackgroundUploader: NSObject, Sendable {
             return
         }
         apply(result, entryId: tag.entryId, step: tag.step)
+    }
+
+    private func interpret(_ task: URLSessionTask, _ step: UploadStep, _ body: Data) -> UploadStepResult? {
+        guard let http = task.response as? HTTPURLResponse else { return nil }
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            if let key = key as? String { headers[key] = "\(value)" }
+        }
+        return UploadRequestBuilder.interpret(status: http.statusCode, headers: headers, body: body,
+                                              for: step, requestURL: task.originalRequest?.url)
     }
 
     /// Records `result` and either starts the entry's next step or frees its slot.
@@ -550,7 +579,23 @@ public final class BackgroundUploader: NSObject, Sendable {
                 e.tusOffset = 0
                 e.leaseUntil = lease
             }
-            next = .tusCreate
+            next = updated.map(Self.firstStep)
+        case .listed(let page):
+            let entries = queue.all()
+            if let entry = entries.first(where: { $0.id == entryId }),
+               let item = UploadRequestBuilder.published(
+                   entry, in: page.items, excluding: Set(entries.compactMap { $0.id == entryId ? nil : $0.itemId }),
+                   hash: { try? TransferEngine.sha256(of: self.queue.fileURL(for: entryId)) }) {
+                Log.upload.info("an earlier attempt had published the file")
+                return apply(.finished(itemId: item.id, name: item.name), entryId: entryId, step: step)
+            }
+            updated = queue.update(id: entryId) { e in
+                guard e.status == .uploading, e.owner == identifier else { return }
+                mine = true
+                e.leaseUntil = lease
+                if page.nextPageToken == nil { e.maybePublished = nil }
+            }
+            next = page.nextPageToken.map { .lookup(pageToken: $0) } ?? updated.map(Self.firstStep)
         case .retry:
             updated = queue.update(id: entryId) { e in
                 guard e.status == .uploading, e.owner == identifier else { return }
@@ -711,7 +756,7 @@ extension BackgroundUploader: URLSessionDataDelegate, URLSessionDownloadDelegate
         switch tag.step {
         case .single: onProgress(tag.entryId, totalBytesSent)
         case .tusPatch(let offset, _): onProgress(tag.entryId, offset + totalBytesSent)
-        case .tusCreate, .tusHead: break
+        case .tusCreate, .tusHead, .lookup: break
         }
     }
 

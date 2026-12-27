@@ -46,6 +46,9 @@ public struct UploadEntry: Codable, Sendable, Hashable, Identifiable {
     /// Until when the owner's claim holds; it renews it while the upload makes progress.
     /// An `uploading` entry with an expired lease may be taken over (its process died).
     public var leaseUntil: Date?
+    /// A request that publishes the file was sent and its answer is not known (yet): before the
+    /// upload starts over, the target folder is searched for the published file.
+    public var maybePublished: Bool?
 
     public init(id: String = UUID().uuidString, accountKey: String, parentId: String, parentName: String,
                 name: String, size: Int64, status: UploadStatus = .waiting, failure: UploadFailure? = nil,
