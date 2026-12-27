@@ -4,7 +4,8 @@ import Foundation
 /// Control of the File Provider domains (replaceable in tests).
 public protocol FileProviderDomainControlling: Sendable {
     func addDomain(identifier: String, displayName: String) async throws
-    func removeDomain(identifier: String) async throws
+    /// Returns where preserved changes are, if there were any. Throws when the domain was not removed.
+    func removeDomain(identifier: String, _ removal: DomainRemoval) async throws -> URL?
     func domainIdentifiers() async throws -> [String]
     /// Lets the system re-enumerate a container (`.workingSet`, `.rootContainer`, …).
     func signalEnumerator(domainIdentifier: String, container: NSFileProviderItemIdentifier) async
@@ -22,10 +23,33 @@ public struct SystemFileProviderDomains: FileProviderDomainControlling {
         try await NSFileProviderManager.add(domain(identifier, displayName: displayName))
     }
 
-    public func removeDomain(identifier: String) async throws {
-        let existing = try await NSFileProviderManager.domains()
-        guard let match = existing.first(where: { $0.identifier.rawValue == identifier }) else { return }
-        try await NSFileProviderManager.remove(match)
+    public func removeDomain(identifier: String, _ removal: DomainRemoval) async throws -> URL? {
+        let existing: [NSFileProviderDomain]
+        do {
+            existing = try await NSFileProviderManager.domains()
+        } catch let error as NSFileProviderError where error.code == .providerNotFound {
+            return nil // no extension, no domains
+        }
+        guard let match = existing.first(where: { $0.identifier.rawValue == identifier }) else { return nil }
+        guard case .preservingChanges(let folder) = removal else {
+            try await NSFileProviderManager.remove(match, mode: .removeAll)
+            return nil
+        }
+        #if os(macOS)
+        _ = folder
+        return try await NSFileProviderManager.remove(match, mode: .preserveDirtyUserData)
+        #else
+        // `.preserveDirtyUserData` does not exist on iOS.
+        guard let manager = NSFileProviderManager(for: match) else { throw PendingChangesUnreadable() }
+        let enumerator = manager.enumeratorForPendingItems()
+        guard let pending = await PendingItems.read(enumerator, timeout: .seconds(10)),
+              !enumerator.isMaximumSizeReached else { throw PendingChangesUnreadable() }
+        let root = pending.isEmpty ? nil : try? await manager.getUserVisibleURL(for: .rootContainer)
+        try await PendingChangesExporter(root: root) { try await manager.getUserVisibleURL(for: $0) }
+            .export(pending, into: folder)
+        try await NSFileProviderManager.remove(match, mode: .removeAll)
+        return folder.exists ? folder.url : nil
+        #endif
     }
 
     public func domainIdentifiers() async throws -> [String] {
@@ -39,7 +63,7 @@ public struct SystemFileProviderDomains: FileProviderDomainControlling {
 }
 
 /// Adds and removes Synclet accounts: device registration, token, metadata and the
-/// File Provider domain (one per account). Shared by the macOS app and, later, iOS.
+/// File Provider domain (one per account). Shared by the macOS and iOS apps.
 ///
 /// - Account key = `SyncAccount.organizationId` (`<serverId>:<userId>`).
 /// - Domain identifier = ``AccountStore/key16(for:)`` of the key, display name
@@ -165,16 +189,49 @@ public final class AccountManager: Sendable {
         }
     }
 
-    /// Signs an account out: `DELETE /devices/current` (best effort, at most `timeout`),
-    /// removes the domain, the token and the account's state directory (spaces, pins).
-    public func remove(key: String, timeout: Duration = .seconds(3)) async {
+    /// Signs an account out: removes the domain, then `DELETE /devices/current` (best effort,
+    /// at most `timeout`), the token and the account's state directory (spaces, pins).
+    ///
+    /// Returns where changes that were not uploaded yet were kept (`nil`: there were none).
+    /// Throws when the domain could not be removed; the account then stays signed in.
+    @discardableResult
+    public func remove(key: String, _ removal: DomainRemoval = .preservingChanges(PreservedFolder()),
+                       timeout: Duration = .seconds(3)) async throws -> URL? {
+        let preserved: URL?
+        do {
+            preserved = try await domains.removeDomain(identifier: AccountStore.key16(for: key), removal)
+        } catch {
+            Log.account.error("domain not removed; account kept: \(String(describing: error), privacy: .public)")
+            throw error
+        }
         if let account = accounts.account(key: key), let token = credentials.token(for: key) {
             let client = SyncAPIClient(baseURL: account.serverURL, token: token, session: session)
             await Self.bestEffort(timeout: timeout) { try? await client.revokeCurrentDevice() }
         }
-        try? await domains.removeDomain(identifier: AccountStore.key16(for: key))
         credentials.delete(for: key)
         try? accounts.remove(key: key)
+        return preserved
+    }
+
+    /// Removes domains without a stored account (left behind by a sign-out whose domain
+    /// removal failed). Changes in them are preserved; returns where. A domain that cannot be
+    /// removed is tried again with the next call.
+    @discardableResult
+    public func removeOrphanDomains() async throws -> [URL] {
+        var preserved: [URL] = []
+        for identifier in try await domains.domainIdentifiers() where accounts.hasNoAccount(key16: identifier) {
+            let folder = PreservedFolder()
+            do {
+                if let url = try await domains.removeDomain(identifier: identifier, .preservingChanges(folder)) {
+                    preserved.append(url)
+                }
+                Log.account.info("removed a domain without an account")
+            } catch {
+                folder.discard()
+                Log.account.error("orphan domain not removed: \(String(describing: error), privacy: .public)")
+            }
+        }
+        return preserved
     }
 
     /// Runs `operation`, giving up after `timeout`.

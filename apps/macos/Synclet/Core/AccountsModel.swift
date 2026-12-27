@@ -29,11 +29,11 @@ struct AccountEntry: Identifiable, Equatable, Sendable {
     var title: String { "\(account.username)@\(ServerURL.displayHost(account.serverURL))" }
 }
 
-/// What a sign-out would lose (for the confirmation).
+/// Changes a sign-out would keep in a separate folder (for the confirmation).
 enum PendingChanges: Equatable, Sendable {
     case none
     case some(Int)
-    /// The pending set could not be read – always warn.
+    /// The pending set could not be read – always mention them.
     case unknown
 }
 
@@ -171,14 +171,26 @@ final class AccountsModel {
         return count == 0 ? .none : .some(count)
     }
 
-    /// Signs out: revokes the device (best effort), removes the domain, token and state.
-    func signOut(key: String) async {
+    /// Signs out: removes the domain, revokes the device (best effort), removes token and state.
+    /// Returns where changes that were not uploaded are kept. Throws when the domain could not
+    /// be removed; the account then stays.
+    @discardableResult
+    func signOut(key: String, _ removal: DomainRemoval = .preservingChanges(PreservedFolder())) async throws -> URL? {
         let key16 = AccountStore.key16(for: key)
         monitors[key]?.stop()
-        await manager.remove(key: key)
+        let preserved: URL?
+        do {
+            preserved = try await manager.remove(key: key, removal)
+        } catch {
+            // The account goes on: `reload()` starts a new monitor.
+            monitors[key] = nil
+            reload()
+            throw error
+        }
         AuthFailureSignal.clear(container: container, key16: key16)
         ErrorLog(container: container).remove(accountKey: key)
         reload()
+        return preserved
     }
 
     // MARK: - Finder / web

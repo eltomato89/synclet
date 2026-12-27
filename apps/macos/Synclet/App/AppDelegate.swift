@@ -63,8 +63,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !Self.isRunningTests else { return }
         observeExtensionSignals()
         let restore = Task {
-            // Domains the system lost (e.g. after an update) are added again.
+            // Domains without an account go, domains the system lost (e.g. after an update) are added again.
+            var preserved: [URL] = []
             do {
+                preserved = try await accounts.manager.removeOrphanDomains()
                 try await accounts.manager.restoreMissingDomains()
             } catch {
                 Logger.app.error("restoring domains failed: \(String(describing: error), privacy: .public)")
@@ -75,6 +77,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             pinning.start()
             // One event stream per account: the extension drains `/changes` on every wake-up.
             accounts.startMonitoring()
+            for url in preserved { presentPreserved(url) }
         }
         #if DEBUG
         if runDebugArguments(after: restore) { return }
@@ -112,7 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 for entry in accounts.entries {
                     let pending = await accounts.pendingChanges(key: entry.id)
                     Logger.app.notice("debug sign-out \(entry.title, privacy: .public): pending \(String(describing: pending), privacy: .public)")
-                    await accounts.signOut(key: entry.id)
+                    do {
+                        let preserved = try await accounts.signOut(key: entry.id)
+                        if let preserved { Logger.app.notice("debug sign-out: changes kept in \(preserved.path, privacy: .public)") }
+                    } catch {
+                        Logger.app.error("debug sign-out failed: \(String(describing: error), privacy: .public)")
+                    }
                 }
                 NSApp.terminate(nil)
             }
@@ -209,18 +217,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .none:
             break
         case .some(let count):
-            info += "\n\n" + String(localized: "\(count) local changes have not been uploaded yet and will be lost.")
-            alert.alertStyle = .critical
-        case .unknown:
-            info += "\n\n" + String(localized: "Changes that have not been uploaded will be lost.")
+            info += "\n\n" + String(localized: "\(count) local changes have not been uploaded yet. They are kept in a separate folder.")
             alert.alertStyle = .warning
+        case .unknown:
+            info += "\n\n" + String(localized: "Changes that have not been uploaded are kept in a separate folder.")
         }
         alert.informativeText = info
         alert.addButton(withTitle: String(localized: "Sign Out"))
         alert.addButton(withTitle: String(localized: "Cancel"))
         NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        await accounts.signOut(key: key)
+        do {
+            if let preserved = try await accounts.signOut(key: key) { presentPreserved(preserved) }
+        } catch {
+            await presentSignOutFailure(entry, error)
+        }
+    }
+
+    /// The account is still signed in; as a last resort it can go without its changes.
+    private func presentSignOutFailure(_ entry: AccountEntry, _ error: Error) async {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = String(localized: "\(entry.title) could not be signed out.")
+        alert.informativeText = error.localizedDescription + "\n\n"
+            + String(localized: "You can try again later. If you discard the changes, everything that has not been uploaded is lost.")
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let discard = alert.addButton(withTitle: String(localized: "Discard Changes and Sign Out"))
+        discard.hasDestructiveAction = true
+        NSApp.activate()
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        do {
+            try await accounts.signOut(key: entry.id, .discardingChanges)
+        } catch {
+            accounts.lastActionError = String(localized: "\(entry.title) could not be signed out.") + "\n" + error.localizedDescription
+            presentActionError()
+        }
+    }
+
+    /// Where the changes of a removed account are.
+    private func presentPreserved(_ url: URL) {
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Changes that have not been uploaded were kept.")
+        alert.informativeText = String(localized: "You will find them in the folder “\(url.path)”.")
+        alert.addButton(withTitle: String(localized: "Show in Finder"))
+        alert.addButton(withTitle: String(localized: "OK"))
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.activateFileViewerSelecting([url]) }
     }
 
     private func presentActionError() {

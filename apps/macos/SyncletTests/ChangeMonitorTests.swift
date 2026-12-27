@@ -524,7 +524,7 @@ final class AccountsMonitoringTests: XCTestCase {
         let streams = await eventually { self.world.streamCount == 2 }
         XCTAssertTrue(streams)
 
-        await harness.accounts.signOut(key: "srvA:u1")
+        try await harness.accounts.signOut(key: "srvA:u1")
         XCTAssertEqual(Set(harness.accounts.monitors.keys), ["srvB:u1"])
         // srvA's stream (the first one opened) was ended; srvB's keeps running.
         let ended = await eventually { self.world.terminatedStreams == [0] }

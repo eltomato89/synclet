@@ -441,7 +441,7 @@ final class PinningModelTests: XCTestCase {
         model.handle(notification: PinStore.pinnedContentNotificationName(key16: account.key16))
         try await Task.sleep(for: .milliseconds(50))   // the walk is running
 
-        await harness.accounts.signOut(key: account.key)
+        try await harness.accounts.signOut(key: account.key)
         model.reload()
 
         let deadline = Date().addingTimeInterval(5)

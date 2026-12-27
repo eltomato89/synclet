@@ -212,9 +212,10 @@ final class UploadCenter {
         await foregroundUploader?.pump()
     }
 
-    /// Removes an account's uploads when it signs out.
+    /// Removes an account's uploads when it signs out; unfinished ones are copied away before.
     func bind(to accounts: AccountsModel) {
         accounts.onSignOut = { [weak self] key in await self?.accountSignedOut(key) }
+        accounts.preserveChanges = { [queue] key, folder in try queue.copyUnfinished(accountKey: key, into: folder) }
     }
 
     /// `application(_:handleEventsForBackgroundURLSession:completionHandler:)`. The Share

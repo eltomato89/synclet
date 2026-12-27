@@ -29,3 +29,7 @@
 "problem.invalidName" = "The name is not allowed on the server.";
 "problem.permission" = "Not allowed here – the change was not synced.";
 "problem.conflictCopy" = "Changed elsewhere – your version was saved as “%@”.";
+
+/* Changes kept at a sign-out (PreservedFolder). */
+"preserved.folder" = "Synclet – Saved";
+"preserved.unreadable" = "The changes that have not been uploaded could not be read.";

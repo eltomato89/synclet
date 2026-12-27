@@ -69,7 +69,7 @@ final class AccountsModelTests: XCTestCase {
         harness.accounts.selectedKey = first.key
         AuthFailureSignal.report(container: harness.accounts.container, key16: first.key16, post: false)
 
-        await harness.accounts.signOut(key: first.key)
+        try await harness.accounts.signOut(key: first.key)
 
         XCTAssertEqual(harness.accounts.entries.map(\.id), [second.key])
         XCTAssertEqual(harness.domains.removeCalls, [first.key16])
@@ -81,7 +81,7 @@ final class AccountsModelTests: XCTestCase {
         XCTAssertEqual(harness.defaults.string(forKey: "selectedAccount"), second.key)
         XCTAssertEqual(harness.cacheClears.count, 1, "opened files and thumbnails are cleared on sign-out")
 
-        await harness.accounts.signOut(key: second.key)
+        try await harness.accounts.signOut(key: second.key)
         XCTAssertTrue(harness.accounts.entries.isEmpty)
         XCTAssertNil(harness.accounts.selectedKey)
         XCTAssertNil(harness.defaults.string(forKey: "selectedAccount"))
@@ -90,14 +90,14 @@ final class AccountsModelTests: XCTestCase {
     func testSigningOutTheLastAccountInTheListSelectsThePreviousOne() async throws {
         let (first, second) = try await addTwo()
         XCTAssertEqual(harness.accounts.selectedKey, second.key)
-        await harness.accounts.signOut(key: second.key)
+        try await harness.accounts.signOut(key: second.key)
         XCTAssertEqual(harness.accounts.selectedKey, first.key)
     }
 
     func testSigningOutAnotherAccountKeepsTheSelection() async throws {
         let (first, second) = try await addTwo()
         XCTAssertEqual(harness.accounts.selectedKey, second.key)
-        await harness.accounts.signOut(key: first.key)
+        try await harness.accounts.signOut(key: first.key)
         XCTAssertEqual(harness.accounts.selectedKey, second.key)
     }
 

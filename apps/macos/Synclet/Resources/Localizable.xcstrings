@@ -11,7 +11,17 @@
         }
       }
     },
-    "%lld local changes have not been uploaded yet and will be lost.": {
+    "%@ could not be signed out.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ konnte nicht abgemeldet werden."
+          }
+        }
+      }
+    },
+    "%lld local changes have not been uploaded yet. They are kept in a separate folder.": {
       "localizations": {
         "en": {
           "variations": {
@@ -19,13 +29,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld local change has not been uploaded yet and will be lost."
+                  "value": "%lld local change has not been uploaded yet. It is kept in a separate folder."
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld local changes have not been uploaded yet and will be lost."
+                  "value": "%lld local changes have not been uploaded yet. They are kept in a separate folder."
                 }
               }
             }
@@ -37,13 +47,13 @@
               "one": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld lokale Änderung wurde noch nicht hochgeladen und geht verloren."
+                  "value": "%lld lokale Änderung wurde noch nicht hochgeladen. Sie bleibt in einem eigenen Ordner erhalten."
                 }
               },
               "other": {
                 "stringUnit": {
                   "state": "translated",
-                  "value": "%lld lokale Änderungen wurden noch nicht hochgeladen und gehen verloren."
+                  "value": "%lld lokale Änderungen wurden noch nicht hochgeladen. Sie bleiben in einem eigenen Ordner erhalten."
                 }
               }
             }
@@ -111,12 +121,22 @@
         }
       }
     },
-    "Changes that have not been uploaded will be lost.": {
+    "Changes that have not been uploaded are kept in a separate folder.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nicht hochgeladene Änderungen gehen verloren."
+            "value": "Noch nicht hochgeladene Änderungen bleiben in einem eigenen Ordner erhalten."
+          }
+        }
+      }
+    },
+    "Changes that have not been uploaded were kept.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Noch nicht hochgeladene Änderungen wurden aufbewahrt."
           }
         }
       }
@@ -177,6 +197,16 @@
           "stringUnit": {
             "state": "translated",
             "value": "Verbinde…"
+          }
+        }
+      }
+    },
+    "Discard Changes and Sign Out": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Änderungen verwerfen und abmelden"
           }
         }
       }
@@ -441,6 +471,16 @@
         }
       }
     },
+    "Show in Finder": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Im Finder zeigen"
+          }
+        }
+      }
+    },
     "Sign In": {
       "localizations": {
         "de": {
@@ -661,12 +701,32 @@
         }
       }
     },
+    "You can try again later. If you discard the changes, everything that has not been uploaded is lost.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Du kannst es später erneut versuchen. Wenn du die Änderungen verwirfst, geht alles verloren, was noch nicht hochgeladen wurde."
+          }
+        }
+      }
+    },
     "You sign in in the browser window that opens next.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
             "value": "Die Anmeldung erfolgt im Browserfenster, das sich danach öffnet."
+          }
+        }
+      }
+    },
+    "You will find them in the folder “%@”.": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Du findest sie im Ordner „%@“."
           }
         }
       }

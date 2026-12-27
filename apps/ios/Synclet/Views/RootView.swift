@@ -32,6 +32,9 @@ struct RootView: View {
         } description: {
             Text("Sign in to your Synclet server to see your files here and in the Files app.")
         } actions: {
+            if let saved = accounts.savedChanges {
+                SavedChangesView(url: saved) { accounts.savedChanges = nil }
+            }
             Button("Add Account") { showsLogin = true }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("root.addAccount")

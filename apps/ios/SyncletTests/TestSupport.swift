@@ -182,11 +182,15 @@ final class FakeDomains: FileProviderDomainControlling, @unchecked Sendable {
         }
     }
 
-    func removeDomain(identifier: String) async throws {
+    var failRemove = false
+
+    func removeDomain(identifier: String, _ removal: DomainRemoval) async throws -> URL? {
+        if failRemove { throw CocoaError(.fileWriteUnknown) }
         lock.withLock {
             removes.append(identifier)
             identifiers.removeAll { $0 == identifier }
         }
+        return nil
     }
 
     func domainIdentifiers() async throws -> [String] { current }

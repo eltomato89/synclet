@@ -1,6 +1,16 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "%@ You can try again later. If you discard the changes, everything that has not been uploaded is lost." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ Du kannst es später erneut versuchen. Wenn du die Änderungen verwirfst, geht alles verloren, was noch nicht hochgeladen wurde."
+          }
+        }
+      }
+    },
     "%@ cannot be reached. Check the address and your connection." : {
       "localizations" : {
         "de" : {
@@ -161,6 +171,16 @@
         }
       }
     },
+    "Changes that had not been uploaded were saved" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Noch nicht hochgeladene Änderungen wurden gesichert"
+          }
+        }
+      }
+    },
     "Choose a Place" : {
       "localizations" : {
         "de" : {
@@ -281,6 +301,16 @@
         }
       }
     },
+    "Discard Changes and Sign Out" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Änderungen verwerfen und abmelden"
+          }
+        }
+      }
+    },
     "Done" : {
       "localizations" : {
         "de" : {
@@ -397,6 +427,16 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "Dateien"
+          }
+        }
+      }
+    },
+    "Files app → “On My iPhone” or “On My iPad” → “Synclet” → “%@”" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dateien-App → „Auf meinem iPhone“ bzw. „Auf meinem iPad“ → „Synclet“ → „%@“"
           }
         }
       }
@@ -1061,6 +1101,16 @@
         }
       }
     },
+    "Sign-out failed" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Abmelden fehlgeschlagen"
+          }
+        }
+      }
+    },
     "Signed in" : {
       "localizations" : {
         "de" : {
@@ -1331,12 +1381,12 @@
         }
       }
     },
-    "Your files stay on the server. The copies on this device and changes that have not been uploaded are removed." : {
+    "Your files stay on the server. The copies on this device are removed. Changes that have not been uploaded are saved in the Files app under “On My iPhone” or “On My iPad” → “Synclet”." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Deine Dateien bleiben auf dem Server. Die Kopien auf diesem Gerät und noch nicht hochgeladene Änderungen werden entfernt."
+            "value" : "Deine Dateien bleiben auf dem Server. Die Kopien auf diesem Gerät werden entfernt. Noch nicht hochgeladene Änderungen werden in der Dateien-App unter „Auf meinem iPhone“ bzw. „Auf meinem iPad“ → „Synclet“ gesichert."
           }
         }
       }

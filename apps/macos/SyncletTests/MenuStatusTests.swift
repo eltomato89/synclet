@@ -129,7 +129,7 @@ final class MenuStatusTests: XCTestCase {
         let log = ErrorLog(container: harness.accounts.container)
         log.append(problem(minutesAgo: 1, account: stored.key), post: false)
         log.append(problem(minutesAgo: 1, account: "other:u1"), post: false)
-        await harness.accounts.signOut(key: stored.key)
+        try await harness.accounts.signOut(key: stored.key)
         XCTAssertEqual(log.entries().map(\.accountKey), ["other:u1"])
     }
 

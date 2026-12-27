@@ -24,8 +24,8 @@ Sources/SyncletKit/
                  PinWorkQueue: persistent, bounded re-reports), PinningState (flock,
                  PinnedContentLedger, PinnedDownloadQueue for the app)
   Credentials/   CredentialStore (device tokens in the shared keychain), SecureStorage
-  Account/       AccountManager (add/remove accounts and domains), AccountStore (JSON in the
-                 app group), InstallationID, ServerURL
+  Account/       AccountManager (add/remove accounts and domains), PreservedFolder (changes kept at a
+                 sign-out), AccountStore (JSON in the app group), InstallationID, ServerURL
   Resources/     en + de strings
 Tests/SyncletKitTests/   XCTest suite with a URLProtocol stub (no server needed)
 ```

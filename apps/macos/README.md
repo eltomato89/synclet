@@ -378,12 +378,13 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
    2. Create a file in its "My Files".
    3. Choose Settings → Konten → "Abmelden…".
    - **Expected:**
-     - The confirmation warns: "1 local changes … will be lost", or the generic "Changes that have not been uploaded will be lost."
+     - The confirmation says: "1 local change has not been uploaded yet. It is kept in a separate folder.", or the generic "Changes that have not been uploaded are kept in a separate folder."
      - After you confirm:
+       - The app shows the folder macOS kept the file in (`preserveDirtyUserData`); "Show in Finder" opens it and the file is complete.
        - The domain disappears from the sidebar, and the menu section and its problem entries are gone.
        - `~/Library/Group Containers/JC32M95WLZ.group.tech.jensk.synclet/accounts/` no longer has the account's folder, and the keychain item is gone.
        - After you start the server again, the web device list no longer shows the device (revoke is best effort while the server is down: then it stays listed; report which).
-   - **Report:** the confirmation text, and anything left in the sidebar, in `~/Library/CloudStorage` or in the app group.
+   - **Report:** the confirmation text, the folder shown, and anything left in the sidebar, in `~/Library/CloudStorage` or in the app group.
 30. **Server disk full (507), then space freed: the stuck upload completes.**
    1. Create and attach a small disk image: `hdiutil create -size 64m -fs HFS+ -volname SyncletFull ~/Desktop/SyncletFull.dmg && hdiutil attach ~/Desktop/SyncletFull.dmg`.
    2. Start another server whose files folder is on it: `SYNCLET_MACLIVE_DATA_DIR=/Volumes/SyncletFull/files scripts/macos-live-tests.sh --serve`, and sign in to it (the printed address).
