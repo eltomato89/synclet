@@ -426,6 +426,37 @@ describe('TrashService', () => {
       await expect(trash.deleteForever(space, 'not-a-uuid')).rejects.toMatchObject({ code: 'not_found' });
     });
 
+    it('empty() works in batches; a failure keeps the later entries complete', async () => {
+      const { proj, a } = await project();
+      const c = await files.upload(space, null, 'c.txt', body('c'), {});
+      for (const i of [proj, c]) await files.remove(space, i.id);
+      const entries = [await trashOf(proj.id), await trashOf(c.id)];
+      // Together more manifest elements than one batch takes.
+      const filler = Array.from({ length: 15_000 }, () => ({ id: randomUUID(), type: 'file', path: 'x' }));
+      for (const e of entries) {
+        await ctx.prisma.trashEntry.update({ where: { id: e.id }, data: { manifest: [...(e.manifest as object[]), ...filler] as never } });
+      }
+      const ofA = { spaceId: space.id, itemId: a.id };
+      await ctx.prisma.fileVersion.create({ data: { ...ofA, version: 1, sha: 'x', size: 1n, mtime: new Date(), source: 'api', storePath: 'x' } });
+      const mark = files.markPurged.bind(files);
+      const batches: string[][] = [];
+      const spy = jest.spyOn(files, 'markPurged').mockImplementation(async (ids) => {
+        batches.push(ids);
+        if (batches.length === 2) throw new Error('disk error');
+        await mark(ids);
+      });
+      await expect(trash.empty(space)).rejects.toThrow('disk error');
+      expect(batches.map((b) => b.length)).toEqual([1, 1]);
+      const [left] = await ctx.prisma.trashEntry.findMany();
+      expect(left!.id).toBe(batches[1]![0]);
+      expect(existsSync(left!.storePath)).toBe(true);
+      expect(existsSync(path.join(ctx.config.metaRoot, 'trash', batches[0]![0]!))).toBe(false);
+      spy.mockRestore();
+      expect(await trash.empty(space)).toBe(1);
+      expect(await ctx.prisma.trashEntry.count()).toBe(0);
+      expect(await ctx.prisma.fileVersion.count({ where: ofA })).toBe(0); // a file inside the deleted folder
+    });
+
     it('expire() removes entries past expiresAt and keeps younger ones', async () => {
       const f1 = await files.upload(space, null, 'old.txt', body('1'), {});
       const f2 = await files.upload(space, null, 'young.txt', body('2'), {});

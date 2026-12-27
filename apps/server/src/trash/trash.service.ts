@@ -34,7 +34,13 @@ interface DiskNode { sub: string; parentSub: string | null; name: string; type: 
 
 interface PlannedRow { node: DiskNode; id: string; mode: 'revive' | 'create'; parentId: string | null; contentHash: string | null }
 
+/** What deleting an entry for good needs of its row; of the manifest only the item ids. */
+interface PurgeRow extends Pick<TrashEntry, 'id' | 'spaceId' | 'name' | 'storePath'> { itemIds: string[] }
+
 const ID_CHUNK = 10_000;
+/** Entries and manifest elements deleted for good in one go (a single larger entry is a batch of its own). */
+const PURGE_ENTRIES = 500;
+const PURGE_ITEMS = 20_000;
 const WRITE_CHUNK = 1_000;
 /** Pause after a failed retry of a move to /meta: doubles up to a day (a huge copy into a full /meta is expensive). */
 const RETRY_MIN_MS = 10 * 60_000;
@@ -380,14 +386,13 @@ export class TrashService {
   // ---------------------------------------------------------------- delete
 
   async deleteForever(space: IndexSpace, trashId: string): Promise<void> {
-    const entry = await this.find(space, trashId);
-    if (this.claim([entry.id]).length === 0) throw busyError();
+    if ((await this.spaceOf(trashId)) !== space.id) throw new SyncError('not_found');
+    const ids = this.claim([trashId]);
+    if (ids.length === 0) throw busyError();
     try {
-      const removed = await this.dropRows(space.id, [entry.id]);
-      if (removed.length === 0) throw new SyncError('not_found');
-      await this.purge(removed);
+      if ((await this.dropEntries(space.id, ids)) === 0) throw new SyncError('not_found');
     } finally {
-      this.release([entry.id]);
+      this.release(ids);
     }
   }
 
@@ -395,9 +400,7 @@ export class TrashService {
   async empty(space: IndexSpace): Promise<number> {
     const ids = this.claim((await this.prisma.trashEntry.findMany({ where: { spaceId: space.id }, select: { id: true } })).map((e) => e.id));
     try {
-      const removed = await this.dropRows(space.id, ids);
-      await this.purge(removed);
-      return removed.length;
+      return await this.dropEntries(space.id, ids);
     } finally {
       this.release(ids);
     }
@@ -416,9 +419,7 @@ export class TrashService {
       for (const e of due) if (ids.has(e.id)) byOwner.set(e.spaceId, [...(byOwner.get(e.spaceId) ?? []), e.id]);
       for (const [spaceId, list] of byOwner) {
         try {
-          const removed = await this.dropRows(spaceId, list, { expiresAt: { lt: now } });
-          await this.purge(removed);
-          total += removed.length;
+          total += await this.dropEntries(spaceId, list, { expiresAt: { lt: now } });
         } catch (e) {
           this.log.error(`trash expiry for ${spaceId} failed: ${(e as Error).message}`);
         }
@@ -431,15 +432,59 @@ export class TrashService {
     return total;
   }
 
+  /**
+   * Deletes the entries for good, batch by batch, so that memory does not grow with the size of the trash.
+   * After a failure the entries of later batches are still in the trash, complete. Returns the number deleted.
+   */
+  private async dropEntries(spaceId: string, ids: string[], extra: { expiresAt?: { lt: Date } } = {}): Promise<number> {
+    let total = 0;
+    for (const batch of await this.purgeBatches(ids)) {
+      const removed = await this.dropRows(spaceId, batch, extra);
+      await this.purge(removed);
+      total += removed.length;
+    }
+    return total;
+  }
+
+  private async purgeBatches(ids: string[]): Promise<string[][]> {
+    if (ids.length === 0) return [];
+    const sizes = await this.prisma.$queryRaw<{ id: string; n: number }[]>`
+      SELECT id::text AS id, CASE WHEN jsonb_typeof(manifest) = 'array' THEN jsonb_array_length(manifest) ELSE 0 END AS n
+      FROM "TrashEntry" WHERE id = ANY(${ids}::uuid[])`;
+    const batches: string[][] = [];
+    let items = 0;
+    for (const { id, n } of sizes) {
+      const last = batches.at(-1);
+      if (last && last.length < PURGE_ENTRIES && items + n <= PURGE_ITEMS) {
+        last.push(id);
+        items += n;
+      } else {
+        batches.push([id]);
+        items = n;
+      }
+    }
+    return batches;
+  }
+
   /** Deletes the rows under the space lock (serialized with a restore's commit); returns the deleted rows. */
-  private async dropRows(spaceId: string, ids: string[], extra: { expiresAt?: { lt: Date } } = {}): Promise<TrashEntry[]> {
+  private async dropRows(spaceId: string, ids: string[], extra: { expiresAt?: { lt: Date } } = {}): Promise<PurgeRow[]> {
     if (ids.length === 0) return [];
     return this.prisma.$transaction(async (tx) => {
       await this.journal.lockSpace(tx, spaceId);
-      const rows = await tx.trashEntry.findMany({ where: { id: { in: ids }, spaceId, ...extra } });
-      await this.files.markPurged(rows.map((r) => r.id));
-      await tx.trashEntry.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
-      return rows;
+      const rows = await tx.trashEntry.findMany({
+        where: { id: { in: ids }, spaceId, ...extra },
+        select: { id: true, spaceId: true, itemId: true, name: true, storePath: true },
+      });
+      const dropped = rows.map((r) => r.id);
+      const manifests = new Map((await tx.$queryRaw<{ id: string; itemIds: unknown[] }[]>`
+        SELECT id::text AS id, jsonb_path_query_array(manifest, '$[*].id') AS "itemIds"
+        FROM "TrashEntry" WHERE id = ANY(${dropped}::uuid[])`).map((r) => [r.id, r.itemIds]));
+      await this.files.markPurged(dropped);
+      await tx.trashEntry.deleteMany({ where: { id: { in: dropped } } });
+      return rows.map(({ itemId, ...r }) => ({
+        ...r,
+        itemIds: [...new Set([itemId, ...(manifests.get(r.id) ?? [])])].filter((id): id is string => typeof id === 'string' && UUID.test(id)),
+      }));
     }, TX_OPTS);
   }
 
@@ -447,7 +492,7 @@ export class TrashService {
    * Removes the stored content of deleted rows (after the background move to /meta has settled)
    * and the file versions of every item in their manifests.
    */
-  private async purge(entries: TrashEntry[]): Promise<void> {
+  private async purge(entries: PurgeRow[]): Promise<void> {
     if (entries.length === 0) return;
     // A move still queued would otherwise re-create the store path after we removed it.
     await this.files.pendingTrash();
@@ -459,7 +504,7 @@ export class TrashService {
   }
 
   /** Content left in the space root by a move to /meta that failed; `retryMoves()` tries again if this fails. */
-  private async dropStaged(entry: TrashEntry): Promise<void> {
+  private async dropStaged(entry: Pick<TrashEntry, 'id'>): Promise<void> {
     await this.files.dropPurged(entry.id).catch((e) => this.log.error(`cannot remove staged content of trash entry ${entry.id}: ${(e as Error).message}`));
   }
 
@@ -467,10 +512,9 @@ export class TrashService {
    * Versions follow the item id and stay while the item is in the trash; they go with the entry.
    * Ids that are live again (never expected: a restore deletes the entry) keep their versions.
    */
-  private async removeVersions(entry: TrashEntry): Promise<void> {
-    const ids = [...new Set([entry.itemId, ...manifestOf(entry).map((m) => m.id)])].filter((id) => UUID.test(id));
-    for (let i = 0; i < ids.length; i += ID_CHUNK) {
-      const chunk = ids.slice(i, i + ID_CHUNK);
+  private async removeVersions(entry: PurgeRow): Promise<void> {
+    for (let i = 0; i < entry.itemIds.length; i += ID_CHUNK) {
+      const chunk = entry.itemIds.slice(i, i + ID_CHUNK);
       const live = new Set((await this.prisma.item.findMany({ where: { id: { in: chunk }, deletedAt: null }, select: { id: true } })).map((r) => r.id));
       await this.versions.deleteForItems(entry.spaceId, chunk.filter((id) => !live.has(id)));
     }
@@ -480,7 +524,7 @@ export class TrashService {
    * Removes `/meta/trash/<id>`. Refuses (logs and skips) unless `storePath` is exactly
    * `/meta/trash/<entry.id>/<entry.name>`, so a corrupt row can never remove anything else.
    */
-  private async removeStore(entry: TrashEntry): Promise<void> {
+  private async removeStore(entry: Pick<TrashEntry, 'id' | 'name' | 'storePath'>): Promise<void> {
     const dir = this.trashDir(entry.id);
     const store = path.resolve(entry.storePath);
     if (!UUID.test(entry.id) || store !== path.join(dir, entry.name) || path.dirname(store) !== dir) {
