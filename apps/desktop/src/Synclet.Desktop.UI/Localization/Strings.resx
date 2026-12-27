@@ -78,6 +78,7 @@
   <data name="AddAccount_Network" xml:space="preserve"><value>{0} ist nicht erreichbar. Prüfe die Adresse und deine Verbindung.</value></data>
   <data name="AddAccount_NoServer" xml:space="preserve"><value>Kein Synclet-Server unter {0}</value></data>
   <data name="AddAccount_Denied" xml:space="preserve"><value>Die Anmeldung wurde abgelehnt ({0}).</value></data>
+  <data name="AddAccount_OtherAddress" xml:space="preserve"><value>Das Konto „{0}“ ist hier schon mit der Adresse {1} angemeldet. Hat sich die Adresse deines Servers geändert, dann öffne dieses Konto, wähle „Erneut anmelden…“ und gib dort die neue Adresse ein. Es wurde nichts geändert.</value></data>
   <data name="AddAccount_NotVerified" xml:space="preserve"><value>Die Anmeldung konnte nicht bestätigt werden. Bitte versuche es erneut.</value></data>
   <data name="AddAccount_Failed" xml:space="preserve"><value>Die Anmeldung ist fehlgeschlagen: {0}</value></data>
   <data name="Settings_Title" xml:space="preserve"><value>Einstellungen</value></data>
