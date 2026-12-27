@@ -1,6 +1,14 @@
 import Foundation
 
-public enum UploadStatus: String, Codable, Sendable, Hashable { case waiting, uploading, done, failed }
+public enum UploadStatus: String, Codable, Sendable, Hashable {
+    case waiting, uploading, done, failed
+
+    /// Unknown values decode as ``failed``: the entry stays visible and can be retried.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = UploadStatus(rawValue: raw) ?? .failed
+    }
+}
 
 public enum UploadFailure: String, Codable, Sendable, Hashable {
     case insufficientStorage, targetGone, signedOut, tooLarge, invalidName, network, sourceUnreadable, other
@@ -61,8 +69,10 @@ public struct UploadEntry: Codable, Sendable, Hashable, Identifiable {
 /// <dir>/files/<id>    private copy of the source
 /// ```
 ///
-/// Reads take `LOCK_SH`. A corrupt file or an unknown version is moved to
-/// `queue.json.corrupt-<timestamp>` and the queue starts empty.
+/// Reads take `LOCK_SH`. A corrupt file is moved to `queue.json.corrupt-<timestamp>` and the
+/// queue starts empty; when only some entries are damaged, a copy goes there and the others
+/// stay. While such a file exists, copies no entry refers to are kept: they may be the only
+/// ones left. A file of a newer version is left alone (the queue is unavailable until then).
 public final class UploadQueue: Sendable {
     public static let currentVersion = 1
     static let doneRetention: TimeInterval = 24 * 3600
@@ -216,6 +226,7 @@ public final class UploadQueue: Sendable {
     private func pruneLocked(_ entries: inout [UploadEntry]) {
         let fm = FileManager.default
         let cutoff = now().addingTimeInterval(-Self.doneRetention)
+        let finished = Set(entries.filter { $0.status == .done }.map { AccountStore.safeComponent($0.id) })
         let before = entries.count
         entries.removeAll { $0.status == .done && ($0.finishedAt ?? $0.createdAt) < cutoff }
         if entries.count != before { try? write(entries) }
@@ -226,12 +237,24 @@ public final class UploadQueue: Sendable {
             if modified < staleBefore { try? fm.removeItem(at: url) }
         }
         let keep = Set(entries.filter { $0.status != .done }.map { AccountStore.safeComponent($0.id) })
-        for name in (try? fm.contentsOfDirectory(atPath: filesDirectory.path)) ?? [] where !keep.contains(name) {
+        let keepUnknown = mayHaveLostEntries
+        for name in (try? fm.contentsOfDirectory(atPath: filesDirectory.path)) ?? []
+        where !keep.contains(name) && (!keepUnknown || finished.contains(name)) {
             try? fm.removeItem(at: filesDirectory.appending(path: name, directoryHint: .notDirectory))
         }
     }
 
-    private enum Loaded { case entries([UploadEntry]), corrupt, unavailable }
+    private static let setAsidePrefix = "queue.json.corrupt-"
+
+    /// A queue file was set aside at some time (or that cannot be told): files without an
+    /// entry may belong to entries that were lost with it.
+    private var mayHaveLostEntries: Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return true }
+        return names.contains { $0.hasPrefix(Self.setAsidePrefix) }
+    }
+
+    /// `damaged`: the entries that could be decoded, of a file with others that could not.
+    private enum Loaded { case entries([UploadEntry]), damaged([UploadEntry]), corrupt, unavailable }
 
     private struct QueueUnavailable: Error {}
 
@@ -239,31 +262,44 @@ public final class UploadQueue: Sendable {
         guard FileManager.default.fileExists(atPath: queueURL.path) else { return .entries([]) }
         // A read error (permissions, data protection, EMFILE, EIO) is transient: never treat it as corruption.
         guard let data = try? Data(contentsOf: queueURL) else { return .unavailable }
-        guard let file = try? Self.decoder.decode(QueueFile.self, from: data), file.v == Self.currentVersion else { return .corrupt }
-        return .entries(file.entries)
+        guard let version = try? Self.decoder.decode(QueueVersion.self, from: data).v else { return .corrupt }
+        // Written by a newer app; that one can still read it.
+        guard version <= Self.currentVersion else { return .unavailable }
+        guard let file = try? Self.decoder.decode(LenientQueueFile.self, from: data) else { return .corrupt }
+        let entries = file.entries.compactMap(\.entry)
+        return entries.count == file.entries.count ? .entries(entries) : .damaged(entries)
     }
 
-    /// Caller holds the exclusive lock. Throws when the file exists but cannot be read right now.
+    /// Caller holds the exclusive lock. Throws when the file exists but cannot be read right
+    /// now, or cannot be set aside (it must not be overwritten then).
     private func loadSettingAside() throws -> [UploadEntry] {
         switch load() {
         case .entries(let e): return e
         case .unavailable:
             Log.transfer.error("upload queue unreadable right now; left untouched")
             throw QueueUnavailable()
+        case .damaged(let e):
+            try FileManager.default.copyItem(at: queueURL, to: setAsideURL())
+            try write(e)
+            Log.transfer.error("upload queue has damaged entries; original set aside")
+            return e
         case .corrupt:
-            let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
-            let target = directory.appending(path: "queue.json.corrupt-\(stamp)-\(UUID().uuidString.prefix(8))")
-            try? FileManager.default.moveItem(at: queueURL, to: target)
+            try FileManager.default.moveItem(at: queueURL, to: setAsideURL())
             Log.transfer.error("upload queue corrupt; set aside")
             return []
         }
+    }
+
+    private func setAsideURL() -> URL {
+        let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+        return directory.appending(path: "\(Self.setAsidePrefix)\(stamp)-\(UUID().uuidString.prefix(8))")
     }
 
     private func readEntries() -> [UploadEntry] {
         let shared = try? locked(exclusive: false) { load() }
         switch shared {
         case .entries(let e): return e
-        case .corrupt: return (try? locked(exclusive: true) { try loadSettingAside() }) ?? []
+        case .damaged, .corrupt: return (try? locked(exclusive: true) { try loadSettingAside() }) ?? []
         case .unavailable, nil: return []
         }
     }
@@ -286,6 +322,15 @@ public final class UploadQueue: Sendable {
     }
 
     private struct QueueFile: Codable { var v: Int; var entries: [UploadEntry] }
+    private struct QueueVersion: Decodable { var v: Int }
+
+    private struct LenientQueueFile: Decodable {
+        struct Entry: Decodable {
+            var entry: UploadEntry?
+            init(from decoder: Decoder) throws { entry = try? UploadEntry(from: decoder) }
+        }
+        var entries: [Entry]
+    }
 
     private static func formatter() -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f
