@@ -68,11 +68,11 @@ export class TrashService {
   private trashDir(id: string) { return path.resolve(this.config.metaRoot, 'trash', id); }
 
   /** `apiSpaceId`: the entry's space as the caller sees it (`personal` or the space uuid). */
-  private toWire(e: TrashEntry, apiSpaceId: string): TrashEntryWire {
+  private toWire(e: Omit<TrashEntry, 'manifest'>, itemCount: number, apiSpaceId: string): TrashEntryWire {
     return {
       id: e.id, itemId: toSyncId({ id: e.itemId, type: e.type }), type: e.type, name: e.name, originalPath: e.originalPath,
       size: Number(e.size), deletedAt: e.deletedAt.toISOString(), expiresAt: e.expiresAt?.toISOString() ?? null,
-      itemCount: manifestOf(e).length, spaceId: apiSpaceId, deletedBy: e.deletedBy,
+      itemCount, spaceId: apiSpaceId, deletedBy: e.deletedBy,
     };
   }
 
@@ -81,8 +81,13 @@ export class TrashService {
     const spaces = Array.isArray(space) ? space : [{ space, apiSpaceId: space.kind === 'personal' ? 'personal' : space.id }];
     if (spaces.length === 0) return [];
     const apiIds = new Map(spaces.map((s) => [s.space.id, s.apiSpaceId]));
-    const rows = await this.prisma.trashEntry.findMany({ where: { spaceId: { in: [...apiIds.keys()] } }, orderBy: [{ deletedAt: 'desc' }, { id: 'asc' }] });
-    return rows.map((e) => this.toWire(e, apiIds.get(e.spaceId)!));
+    const ids = [...apiIds.keys()];
+    // The manifest has an element per item of a deleted folder (many MB): counted in the database, never loaded here.
+    const rows = await this.prisma.trashEntry.findMany({ where: { spaceId: { in: ids } }, omit: { manifest: true }, orderBy: [{ deletedAt: 'desc' }, { id: 'asc' }] });
+    const counts = new Map((await this.prisma.$queryRaw<{ id: string; n: number }[]>`
+      SELECT id::text AS id, CASE WHEN jsonb_typeof(manifest) = 'array' THEN jsonb_array_length(manifest) ELSE 0 END AS n
+      FROM "TrashEntry" WHERE "spaceId" = ANY(${ids}::uuid[])`).map((r) => [r.id, r.n]));
+    return rows.map((e) => this.toWire(e, counts.get(e.id) ?? 0, apiIds.get(e.spaceId)!));
   }
 
   /** Space id of a trash entry (null for an unknown or malformed id); the caller checks access to it. */

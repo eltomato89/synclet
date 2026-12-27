@@ -387,10 +387,9 @@ extension ForegroundMonitor {
         let key = account.key
         let key16 = account.key16
         let container = manager.accounts.directory
-        let credentials = manager.credentials
-        let stream = EventStream(url: EventStream.url(origin: account.serverURL), token: {
-            guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
-            return token
+        let server = account.serverURL
+        let stream = EventStream(url: EventStream.url(origin: server), token: { [credentials = manager.credentials, accounts = manager.accounts] in
+            try credentials.requestToken(for: key, origin: server, in: accounts)
         }, session: manager.session(for: key, .events))
         let dependencies = Dependencies(
             events: { stream.events() },

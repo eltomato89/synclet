@@ -279,11 +279,12 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     /// <summary>Deletes the item and all its descendants (and their pins and exclusions). Returns every deleted id, the item first.</summary>
     public IReadOnlyList<string> DeleteSubtree(string id) => RunInTransaction<IReadOnlyList<string>>(() =>
     {
+        // An item has one parent, so a cycle of (wrong) parents below $id always leads back to $id itself: it ends there.
         var ids = Query("""
             WITH RECURSIVE sub(id, depth) AS (
               SELECT id, 0 FROM items WHERE id=$id
               UNION ALL
-              SELECT i.id, sub.depth + 1 FROM items i JOIN sub ON i.parent_id = sub.id)
+              SELECT i.id, sub.depth + 1 FROM items i JOIN sub ON i.parent_id = sub.id WHERE i.id <> $id)
             SELECT id FROM sub ORDER BY depth
             """, r => r.GetString(0), ("$id", id));
         foreach (var d in ids)

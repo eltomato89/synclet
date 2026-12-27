@@ -49,6 +49,8 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     private readonly Lock _lock = new();
     private readonly List<AccountEntry> _entries = [];
     private readonly List<Task> _background = [];
+    /// <summary>The sign-ins going on (under <see cref="_lock"/>); each completes, never faulted, when its account runs or it failed.</summary>
+    private readonly List<Task> _signIns = [];
     private bool _disposed;
 
     /// <param name="signOutWithoutHost">Signs an account out whose host never ran (server best effort, token, account).</param>
@@ -188,6 +190,21 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     public async Task<AccountSession> AddAccountAsync(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lock (_lock) _signIns.Add(done.Task);
+        try
+        {
+            return await SignInAsync(origin, signInAgain, certificateSha256, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (_lock) _signIns.Remove(done.Task);
+            done.SetResult();
+        }
+    }
+
+    private async Task<AccountSession> SignInAsync(Uri origin, Account? signInAgain, string? certificateSha256, CancellationToken ct)
+    {
         var account = await _signIn(origin, signInAgain, certificateSha256, ct).ConfigureAwait(false);
         _log.Info($"Signed in: {account.Slug}@{account.Origin.Host}");
         AccountEntry? previous;
@@ -330,6 +347,18 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     private async Task OnRevokedAsync(AccountEntry entry)
     {
         var name = $"{entry.Account.Slug}@{entry.Account.Origin.Host}";
+        // A sign-in revokes this device's old token when it registers the new one, before that one is stored: the running
+        // host sees it at once. Only after the sign-in it is clear whether the account goes on.
+        Task[] signIns;
+        lock (_lock) signIns = [.. _signIns];
+        try
+        {
+            await Task.WhenAll(signIns).WaitAsync(_shutdownToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return; // the app quits; the next start finds out again
+        }
         await entry.Gate.WaitAsync().ConfigureAwait(false);
         try
         {

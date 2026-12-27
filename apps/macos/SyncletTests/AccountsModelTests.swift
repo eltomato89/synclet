@@ -75,6 +75,38 @@ final class AccountsModelTests: XCTestCase {
         XCTAssertEqual(harness.finder.resolvedAuthentication, [stored.key16, stored.key16])
     }
 
+    /// The registration already ends the previous device: what still runs with its token is refused
+    /// before the new one is stored. That only suspends; nothing is signed out or removed.
+    func testRefusalsOfThePreviousTokenDuringASignInAreHarmless() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["files.example.test": server])
+        let origin = URL(string: "https://files.example.test")!
+        let stored = try await harness.accounts.add(server: origin, tokens: harness.tokens(server))
+        let accounts = harness.accounts, manager = harness.manager
+
+        nonisolated(unsafe) var refused = 0
+        MockURLProtocol.reset { request in
+            let response = server.respond(request)
+            // The new token is asked for the account; the stored one is still the previous one.
+            guard request.method == "GET", request.path == "/api/sync/v1/account" else { return response }
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertEqual(manager.credentials.token(for: stored.key), "syd_srv1_1")
+                    AuthFailureSignal.report(container: accounts.container, key16: stored.key16, post: false)
+                    accounts.processAuthFailures()
+                    XCTAssertEqual(accounts.entries.map(\.status), [.needsLogin])
+                    refused += 1
+                }
+            }
+            return response
+        }
+        try await harness.accounts.add(server: origin, tokens: harness.tokens(server))
+        XCTAssertEqual(refused, 1)
+        XCTAssertEqual(harness.accounts.entries.map(\.status), [.ok])
+        XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_2")
+        XCTAssertEqual(harness.domains.removeCalls, [])
+    }
+
     func testRefusedCertificateKeepsTheAccountAndRecoversAfterTheCheck() async throws {
         let server = FakeSynclet(serverId: "srv1")
         Harness.serve(["nas.local": server])

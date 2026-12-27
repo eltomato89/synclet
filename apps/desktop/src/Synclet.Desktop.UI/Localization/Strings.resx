@@ -43,6 +43,7 @@
   <data name="Problem_forbidden" xml:space="preserve"><value>Hier nicht erlaubt – die Änderung wurde nicht übertragen.</value></data>
   <data name="Problem_name_conflict" xml:space="preserve"><value>Am Zielort gibt es bereits ein Element mit diesem Namen.</value></data>
   <data name="Problem_space_unavailable" xml:space="preserve"><value>Der Speicher dieses Bereichs ist auf dem Server gerade nicht erreichbar.</value></data>
+  <data name="Problem_file_changing" xml:space="preserve"><value>Diese Datei ändert sich laufend – sie wird hochgeladen, sobald sie zur Ruhe kommt.</value></data>
   <data name="SignOut_Title" xml:space="preserve"><value>{0} abmelden?</value></data>
   <data name="SignOut_Explanation" xml:space="preserve"><value>Deine Dateien bleiben auf dem Server erhalten. Der Ordner und die auf diesem Gerät geladenen Kopien werden entfernt.</value></data>
   <data name="SignOut_Unsynced" xml:space="preserve"><value>{0} Datei(en) wurden noch nicht hochgeladen:</value></data>
@@ -77,6 +78,7 @@
   <data name="AddAccount_Network" xml:space="preserve"><value>{0} ist nicht erreichbar. Prüfe die Adresse und deine Verbindung.</value></data>
   <data name="AddAccount_NoServer" xml:space="preserve"><value>Kein Synclet-Server unter {0}</value></data>
   <data name="AddAccount_Denied" xml:space="preserve"><value>Die Anmeldung wurde abgelehnt ({0}).</value></data>
+  <data name="AddAccount_OtherAddress" xml:space="preserve"><value>Das Konto „{0}“ ist hier schon mit der Adresse {1} angemeldet. Hat sich die Adresse deines Servers geändert, dann öffne dieses Konto, wähle „Erneut anmelden…“ und gib dort die neue Adresse ein. Es wurde nichts geändert.</value></data>
   <data name="AddAccount_NotVerified" xml:space="preserve"><value>Die Anmeldung konnte nicht bestätigt werden. Bitte versuche es erneut.</value></data>
   <data name="AddAccount_Failed" xml:space="preserve"><value>Die Anmeldung ist fehlgeschlagen: {0}</value></data>
   <data name="Settings_Title" xml:space="preserve"><value>Einstellungen</value></data>

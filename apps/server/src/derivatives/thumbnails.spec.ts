@@ -6,7 +6,7 @@ import sharp from 'sharp';
 import { itIfTool } from '../../test/tools';
 import { AppConfig, loadConfig } from '../config';
 import { DerivedStore } from './derived-store';
-import { BadInputError, Thumbnailer } from './thumbnails';
+import { BadInputError, isRaster, Thumbnailer } from './thumbnails';
 
 const FIXTURES = path.join(__dirname, '..', '..', 'test', 'fixtures');
 const SHA = 'ab'.repeat(32);
@@ -78,6 +78,40 @@ describe('Thumbnailer', () => {
   it('an SVG disguised as .png is still rasterized from memory', async () => {
     const r = await run('script.svg', 'disguised.png');
     expect(r).toMatchObject({ status: 'done', meta: { format: 'svg' } });
+  });
+
+  it('only files that start like a raster image are opened by path, however the SVG in others is hidden', async () => {
+    const svg = await readFile(path.join(FIXTURES, 'script.svg'), 'utf8');
+    const metadata = jest.spyOn(sharp.prototype, 'metadata');
+    const inputs = () => metadata.mock.contexts.map((c) => (c as { options: { input: { file?: string } } }).options.input.file);
+    try {
+      for (const lead of [600, 5000]) {
+        const abs = path.join(data, `lead${lead}.png`);
+        await writeFile(abs, ' '.repeat(lead) + svg.replace(/^<\?xml[^>]*>\s*/, ''));
+        await thumbs.generateThumb({ sha: SHA }, { abs, name: `lead${lead}.png`, size: 0n }).catch((e) => expect(e).toBeInstanceOf(BadInputError));
+      }
+      expect(metadata).toHaveBeenCalledTimes(2);
+      expect(inputs()).toEqual([undefined, undefined]);
+      await run('sample.png');
+      expect(inputs()[2]).toBe(path.join(data, 'sample.png'));
+    } finally {
+      metadata.mockRestore();
+    }
+  });
+
+  it('every supported raster format is recognised', async () => {
+    const image = () => sharp({ create: { width: 40, height: 30, channels: 3, background: '#888' } });
+    for (const [ext, buf] of Object.entries({
+      jpg: await image().jpeg().toBuffer(), png: await image().png().toBuffer(), gif: await image().gif().toBuffer(),
+      webp: await image().webp().toBuffer(), tif: await image().tiff().toBuffer(), avif: await image().avif().toBuffer(),
+    })) {
+      expect([ext, isRaster(buf.subarray(0, 16))]).toEqual([ext, true]);
+      const abs = path.join(data, `a.${ext}`);
+      await writeFile(abs, buf);
+      expect(await thumbs.generateThumb({ sha: SHA }, { abs, name: `a.${ext}`, size: 0n })).toMatchObject({ status: 'done' });
+    }
+    expect(isRaster(Buffer.from('<svg'))).toBe(false);
+    expect(isRaster(Buffer.alloc(0))).toBe(false);
   });
 
   it('a gzipped SVG disguised as .png is refused before libvips sees it', async () => {

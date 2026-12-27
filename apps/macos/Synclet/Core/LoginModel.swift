@@ -59,6 +59,8 @@ final class LoginModel {
     @ObservationIgnored private let connect: (URL) -> SignInConnection
     @ObservationIgnored private let browser: WebAuthenticating
     @ObservationIgnored private let loginHint: String?
+    /// The account to sign in to again: only this one may get another address.
+    @ObservationIgnored private let signInAgainKey: String?
     /// Accepted before (sign in again).
     @ObservationIgnored private let previousPin: PinnedCertificate?
     /// The running sign-in (``start()``); cancelled when the window closes.
@@ -72,6 +74,7 @@ final class LoginModel {
         self.browser = browser ?? BrowserLogin()
         serverInput = prefill.map { Self.input(for: $0.serverURL) } ?? ""
         loginHint = prefill?.username
+        signInAgainKey = prefill?.key
         notice = prefill.map { account in
             let title = "\(account.username)@\(ServerURL.displayHost(account.serverURL))"
             return String(localized: "Sign in again to reconnect \(title).")
@@ -128,7 +131,8 @@ final class LoginModel {
             }
             let tokens = try await auth.exchangeCode(server: server, code: code, verifier: pkce.verifier)
             try Task.checkCancellation()
-            let stored = try await accounts.add(server: server, tokens: tokens, pin: connection.pin)
+            let stored = try await accounts.add(server: server, tokens: tokens, pin: connection.pin,
+                                                signInAgainKey: signInAgainKey)
             step = .done(title: "\(stored.username)@\(ServerURL.displayHost(stored.serverURL))")
         } catch BrowserLoginError.cancelled {
             // Window closed by the user: no message.

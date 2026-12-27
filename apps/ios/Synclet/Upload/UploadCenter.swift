@@ -184,10 +184,15 @@ final class UploadCenter {
     func didEnterBackground() {
         guard foregroundUploader != nil else { return }
         let application = UIApplication.shared
-        let backgroundTask = application.beginBackgroundTask(withName: "Hand over uploads")
-        switchSession(foreground: false) {
-            if backgroundTask != .invalid { application.endBackgroundTask(backgroundTask) }
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        let end = { @MainActor in
+            guard backgroundTask != .invalid else { return }
+            application.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
         }
+        // Without giving it back in time the system ends the app.
+        backgroundTask = application.beginBackgroundTask(withName: "Hand over uploads") { end() }
+        switchSession(foreground: false, then: end)
     }
 
     /// One switch after the other (quick scene changes must not leave both uploaders running).
@@ -215,6 +220,7 @@ final class UploadCenter {
     /// Removes an account's uploads when it signs out; unfinished ones are copied away before.
     func bind(to accounts: AccountsModel) {
         accounts.onSignOut = { [weak self] key in await self?.accountSignedOut(key) }
+        accounts.onSignIn = { [weak self] key in await self?.retrySignedOut(accountKey: key) }
         accounts.onCertificateAccepted = { [weak self] key in await self?.retryWaiting(accountKey: key) }
         accounts.preserveChanges = { [queue] key, folder in try queue.copyUnfinished(accountKey: key, into: folder) }
     }
@@ -336,6 +342,13 @@ final class UploadCenter {
         for entry in queue.all() where entry.accountKey == accountKey && entry.status == .waiting {
             queue.update(id: entry.id) { if $0.status == .waiting { $0.nextAttemptAt = nil } }
         }
+        reload()
+        await pump()
+    }
+
+    /// Signed in again: uploads the server refused with the previous token go on.
+    func retrySignedOut(accountKey: String) async {
+        for entry in queue.all() where entry.accountKey == accountKey && entry.failure == .signedOut { queue.retry(id: entry.id) }
         reload()
         await pump()
     }

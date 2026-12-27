@@ -27,6 +27,9 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
     /// SHA-256 (hex) of the server certificate the user accepted although the system does not trust
     /// it; `nil` for a server with a trusted certificate. Counts for ``serverURL`` only (``pin``).
     public var pinnedCertificate: String?
+    /// SHA-256 (hex) of the device token issued by ``serverURL``. A token that does not match is
+    /// never sent (``CredentialStore/lookupToken(for:origin:in:)``); `nil` in files of earlier versions.
+    var tokenHash: String?
 
     public init(key: String, serverURL: URL, userId: String, username: String, displayName: String,
                 spaces: [SyncSpace], addedAt: Date = Date(), deviceName: String? = nil,
@@ -66,7 +69,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case v, key, serverURL, userId, username, displayName, spaces, addedAt, deviceName, deviceId, email, signedInAt, pinnedCertificate
+        case v, key, serverURL, userId, username, displayName, spaces, addedAt, deviceName, deviceId, email, signedInAt, pinnedCertificate, tokenHash
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +86,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
         email = try c.decodeIfPresent(String.self, forKey: .email)
         signedInAt = try c.decodeIfPresent(Double.self, forKey: .signedInAt).map(Date.init(timeIntervalSinceReferenceDate:))
         pinnedCertificate = try c.decodeIfPresent(String.self, forKey: .pinnedCertificate)
+        tokenHash = try c.decodeIfPresent(String.self, forKey: .tokenHash)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -101,6 +105,7 @@ public struct StoredAccount: Codable, Sendable, Hashable, Identifiable {
         // Sub-second precision (the ISO 8601 dates of this file have whole seconds only).
         try c.encodeIfPresent(signedInAt?.timeIntervalSinceReferenceDate, forKey: .signedInAt)
         try c.encodeIfPresent(pinnedCertificate, forKey: .pinnedCertificate)
+        try c.encodeIfPresent(tokenHash, forKey: .tokenHash)
     }
 }
 

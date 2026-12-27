@@ -1,3 +1,4 @@
+using Synclet.Sync.Core.Api;
 using Synclet.Sync.Placeholders;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
@@ -432,9 +433,7 @@ public sealed class CloudFilesProvider : IDisposable
         }
         catch (Exception ex)
         {
-            status = ex is OperationCanceledException ? StatusCloudFileRequestCanceled
-                : ex is HttpRequestException ? StatusCloudFileNetworkUnavailable
-                : StatusCloudFileUnsuccessful;
+            status = FetchStatus(ex);
             if (status == StatusCloudFileRequestCanceled && fetch.CancelledByWindows)
             {
                 // Windows already dropped the request (CANCEL_FETCH_DATA); answering it would fail with
@@ -455,6 +454,14 @@ public sealed class CloudFilesProvider : IDisposable
             FetchDataCompleted?.Invoke(serverId ?? "", status);
         }
     }
+
+    /// <summary>What Windows tells the program that opened the file.</summary>
+    internal static int FetchStatus(Exception ex) => ex switch
+    {
+        OperationCanceledException => StatusCloudFileRequestCanceled,
+        HttpRequestException or SyncApiException { IsTransport: true } => StatusCloudFileNetworkUnavailable,
+        _ => StatusCloudFileUnsuccessful,
+    };
 
     private void TryFail(CF_CONNECTION_KEY connectionKey, CF_TRANSFER_KEY transferKey, CF_REQUEST_KEY requestKey,
         long offset, long length, int status)
