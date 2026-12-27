@@ -1,7 +1,7 @@
 # Synclet desktop clients (Linux, Windows)
 
-Work in progress (Windows: preview). The Linux client will show your Synclet files and spaces as an on-demand file system
-(FUSE), the Windows client through the Cloud Files API. Both share one .NET 10 core.
+The Windows client (preview) shows your Synclet files and spaces in Explorer through the Cloud Files API. A Linux client
+with an on-demand file system (FUSE) on the same .NET 10 core is planned; so far only its libfuse3 binding and a spike exist.
 See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 
 ## Layout
@@ -12,11 +12,11 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `src/Synclet.Sync.Linux` | libfuse3 low-level binding (P/Invoke): structures, session, dispatcher, `IFuseFileSystem` |
 | `src/Synclet.Sync.Placeholders` | Platform-neutral placeholder logic (remote to local, local to remote, save patterns), tested with an in-memory file system |
 | `src/Synclet.Sync.Windows` | Cloud Files API binding (Vanara), Windows only |
-| `src/Synclet.Desktop.UI` | Avalonia UI shared by the Linux and Windows clients |
+| `src/Synclet.Desktop.UI` | Avalonia UI of the Windows client, platform-neutral so that a Linux client can share it |
 | `src/Synclet.Windows.App` | The Windows process (tray, engine in the same process), WinExe |
 | `spike/Synclet.FuseSpike` | Mounts an in-memory tree through that binding; used to prove the approach |
 | `tests/Synclet.Sync.Core.Tests` | Unit tests of the core (in-memory fake server) and the live server tests; run on Linux and Windows |
-| `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
+| `tests/Synclet.Sync.Linux.Tests` | Tests the libfuse3 binding and the FUSE spike, not a Linux client (there is none yet): struct layouts against the C headers, in-memory tree, real mounts |
 | `tests/Synclet.Sync.Placeholders.Tests`, `tests/Synclet.Desktop.UI.Tests` | Platform-neutral; run on Linux and Windows |
 | `tests/Synclet.Sync.Windows.Tests` | Windows only |
 | `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`, `setup`, `integration`); `Synclet.iss`: the Inno Setup 6 installer script |

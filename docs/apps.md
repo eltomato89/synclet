@@ -2,7 +2,7 @@
 
 ## App login
 
-The native Synclet apps (iPhone/iPad, Android, Mac, Windows, Linux) do not ask for your password inside the app. They open the web page `/app-login` of your server in the system browser (OAuth 2.0 authorization code flow with PKCE `S256`, public clients without a secret). There you sign in the way you always do, with your password or, if you are already signed in or use SSO, with the existing session. The server then redirects back to the app with a **one-time code** (valid 60 seconds, stored as a hash only), and the app exchanges it plus its PKCE verifier for an access token and a rotating refresh token. Password login follows the rule from the SSO settings (regular users with password login disabled must use SSO).
+The native Synclet apps (iPhone/iPad, Android, Mac, Windows) do not ask for your password inside the app. They open the web page `/app-login` of your server in the system browser (OAuth 2.0 authorization code flow with PKCE `S256`, public clients without a secret). There you sign in the way you always do, with your password or, if you are already signed in or use SSO, with the existing session. The server then redirects back to the app with a **one-time code** (valid 60 seconds, stored as a hash only), and the app exchanges it plus its PKCE verifier for an access token and a rotating refresh token. Password login follows the rule from the SSO settings (regular users with password login disabled must use SSO).
 
 Only registered redirect URIs are accepted, matched exactly:
 
@@ -10,6 +10,8 @@ Only registered redirect URIs are accepted, matched exactly:
 | --- | --- |
 | `ios`, `android`, `macos` | `synclet://oauth` |
 | `windows`, `linux` | `http://127.0.0.1:<any port>/callback` (loopback, per RFC 8252) |
+
+The client ID `linux` is reserved: a Linux client is planned, but there is none yet.
 
 An outer proxy or SSO gate must let `/api/auth/app/*` through (see the forward-auth example). All app-login routes are rate-limited per client IP; this needs a correct client IP, see [Behind another reverse proxy](configuration.md#behind-another-reverse-proxy).
 
@@ -35,7 +37,7 @@ Install it from [Google Play](https://play.google.com/store/apps/details?id=tech
 
 ## Windows client (preview)
 
-Status: **Vorschau** (preview). The app is built and tested, but the manual Explorer checks are not finished yet ([checklist](../apps/desktop/docs/windows-checklist.md)), the installer is unsigned and there is no auto-update. Windows 10 2004 (19041) or later, 64-bit.
+Status: **Vorschau** (preview). The app is built and tested, but the manual Explorer checks are not finished yet ([checklist](../apps/desktop/docs/windows-checklist.md)), the installer is unsigned and there is no auto-update. The installer is linked on the [website](https://eltomato89.github.io/synclet/). Windows 10 2004 (19041) or later, 64-bit.
 
 - **Explorer:** each account appears in the navigation pane as "Synclet – `<user>@<host>`" (folder `%USERPROFILE%\Synclet – <user>@<host>`). Inside it is one folder per space. Files are placeholders (Cloud Files API, like OneDrive): they download when you open them, and folders load when you first open them. Nothing placed at the account level itself (next to the space folders) is synced.
 - **Offline use:** "Always keep on this device" on a file or folder keeps it downloaded (folders including new files); "Free up space" turns it back into a cloud file. Freeing a file inside a kept folder makes an exception for that file only: the folder stays kept, including files added to it later.

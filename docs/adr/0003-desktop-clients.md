@@ -1,6 +1,9 @@
 # ADR 0003: Desktop clients for Linux and Windows
 
 - Status: accepted (2026-11-03)
+- Implemented: the core and the Windows client (preview). **The Linux client is planned, not implemented:** only the
+  libfuse3 binding (`Synclet.Sync.Linux`) and the spike that proved it exist. The daemon, its D-Bus interface, the
+  connection between FUSE and the core, and the packages described below do not.
 
 ## Context
 Synclet has a Mac client (File Provider), iOS and Android. Linux and Windows users should see their files and every
@@ -9,7 +12,7 @@ file is opened, folders can be kept offline. Linux has no placeholder API like F
 
 ## Decision
 - One shared core in C# on **.NET 10 (LTS)** for both platforms: API client, state database, transfers, conflicts.
-- **Linux:** a virtual file system through **libfuse3's low-level API**, bound with our own thin P/Invoke layer
+- **Linux (planned):** a virtual file system through **libfuse3's low-level API**, bound with our own thin P/Invoke layer
   (no third-party binding). Inodes map to server items; requests are answered asynchronously so a slow download
   never blocks the file system. A `systemd --user` daemon owns the mounts; the UI talks to it over D-Bus.
 - **Windows:** the Cloud Files API (placeholders, hydration on open, "Always keep on this device").
@@ -26,7 +29,7 @@ file is opened, folders can be kept offline. Linux has no placeholder API like F
   thumbnails unless the client provides them.
 - Nautilus gets no inotify events from FUSE: an open folder shows remote changes after a reload.
 - Moving to the trash is not possible inside the mount; deletes go to the Synclet trash on the server.
-- The packages depend on `fuse3` and ICU; no Flatpak/Snap.
+- The Linux packages (planned) will depend on `fuse3` and ICU; no Flatpak/Snap.
 
 ## Core (`Synclet.Sync.Core`)
 The platform-neutral core (`apps/desktop/src/Synclet.Sync.Core`) depends only on `Microsoft.Data.Sqlite`. The platforms
