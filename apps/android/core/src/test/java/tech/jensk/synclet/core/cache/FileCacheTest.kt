@@ -77,4 +77,28 @@ class FileCacheTest {
         assertNull(cache.cached("k1", item(F1, 1, 1)))
         assertNotNull(cache.cached("k2", item(F1, 1, 1)))
     }
+
+    /** Server strings never become path segments: whatever they contain, the file stays in the item's directory. */
+    @Test fun aHostileContentEtagCannotLeaveTheCache() = runBlocking {
+        val root = tmp.newFolder("cache")
+        val cache = FileCache(root)
+        val victim = tmp.newFolder("files").resolve("accounts.json").apply { writeText("mine") }
+        for (etag in listOf("../../../../files", "../../x", "/abs", "..", ".", "a/b")) {
+            server.enqueue(MockResponse().setBody("hello"))
+            val item = item(F1, 1).copy(contentEtag = etag, name = "accounts.json")
+            val file = cache.fetch(server.api(), "srv:u1", item)
+            assertEquals(root.canonicalFile, file.canonicalFile.parentFile!!.parentFile!!.parentFile!!.parentFile)
+            assertEquals(file, cache.cached("srv:u1", item))
+        }
+        assertEquals("mine", victim.readText())
+    }
+
+    @Test fun evictRefusesAnIdThatIsNotAnId() {
+        val root = tmp.newFolder("cache")
+        val uploads = tmp.newFolder("uploads").resolve("pending").apply { writeText("edit") }
+        for (id in listOf("../../uploads", "..", "", "a/b")) {
+            assertThrows(IllegalArgumentException::class.java) { FileCache(root).evict("srv:u1", id) }
+        }
+        assertEquals("edit", uploads.readText())
+    }
 }
