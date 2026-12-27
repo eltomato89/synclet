@@ -521,6 +521,31 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Edit_of_a_file_deleted_on_the_server_is_uploaded_to_its_folder_and_adopted()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, Team));
+        _view.Items["d1"] = Folder("d1", TeamRoot, "sub", space: "team");
+        var file = Add(File("f1", "d1", "a.txt", space: "team"));
+        Start();
+        Open("d1");
+        var path = $"{Team}/sub/a.txt";
+        Write(path, "edited", LocalChangeKind.Changed);
+        await Settle(3);
+        var request = Assert.Single(_actions.Uploads);
+        // Where to and under which name it is created again when the item is gone.
+        Assert.Equal(("f1", "d1", "a.txt"), (request.ItemId, request.ParentId, request.Name));
+
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(file, null)]);
+        _actions.Complete(request, File("u1", "d1", "a.txt", size: 6, space: "team"));
+        await Settle(10);
+
+        Assert.Equal("u1", _state.Get(path)!.ItemId);
+        Assert.Equal(["sub", "a.txt"], _fs.All.Select(n => n.Path).Where(p => p.StartsWith($"{Team}/")).Select(RelPath.Name));
+        Assert.Single(_actions.Uploads);
+    }
+
+    [Fact]
     public async Task Office_save_pattern_is_one_replace()
     {
         Add(File("f1", Root, "Bericht.docx"));

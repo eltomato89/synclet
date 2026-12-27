@@ -913,7 +913,8 @@ public sealed class LocalChangeProcessor : IDisposable
             Report(entry.Path, decision.Reason!);
             return Task.CompletedTask;
         }
-        Upload(entry.Path, local, entry.ItemId, null, $"v{entry.SyncedVersion ?? 0}", round);
+        var parentId = _engine.Locked(() => _state.Get(RelPath.Parent(entry.Path))?.ItemId);
+        Upload(entry.Path, local, entry.ItemId, parentId, $"v{entry.SyncedVersion ?? 0}", round);
         return Task.CompletedTask;
     }
 
@@ -937,7 +938,7 @@ public sealed class LocalChangeProcessor : IDisposable
         var key = latest?.Request.Key ?? path; // a file keeps its key while it waits (see Requeue)
         UploadRequest Build(string k) => itemId is null
             ? new UploadRequest(k, null, parentId, WindowsNames.ToServer(RelPath.Name(path)), _fullPath(path), null)
-            : new UploadRequest(k, itemId, null, null, _fullPath(path), baseEtag);
+            : new UploadRequest(k, itemId, parentId, _state.Get(path)?.ServerName, _fullPath(path), baseEtag);
         var request = Build(key);
         if (latest is not null && latest.Mtime == local.ModifiedTicksUtc && latest.Size == local.Size)
         {
@@ -1286,14 +1287,23 @@ public sealed class LocalChangeProcessor : IDisposable
         var item = _view.GetItem(result.Item.Id) ?? ToRecord(result.Item);
 
         if (result.ConflictCopy is not null) _engine.ReloadFromServer(path, item, mtime, size, known);
-        else if (result.Request.ItemId is null)
+        else if (result.Request.ItemId is null || result.Request.ItemId != result.Item.Id)
         {
+            // An edit of an item that was gone on the server: created again, the file is the new item's now.
+            var recreated = result.Request.ItemId is not null;
+            if (recreated)
+                _engine.Locked(() =>
+                {
+                    if (_state.Get(path)?.ItemId == result.Request.ItemId) _state.Remove(path);
+                    return 0;
+                });
             // Queued before the file itself was renamed or moved: the item follows the file, not the other way round.
             // A parent that is not on the server yet (its creation failed) is stale too: the move waits for it.
             var parentId = _state.Get(RelPath.Parent(path))?.ItemId;
             var name = WindowsNames.ToServer(RelPath.Name(path));
             var stale = match is not null && local is not null
-                && (parentId is null || match.Request.ParentId != parentId || match.Request.Name != name);
+                && (parentId is null || (recreated ? match.Request.LocalPath != _fullPath(path)
+                    : match.Request.ParentId != parentId || match.Request.Name != name));
             // Stale: Adopt stores the pending move in the same lock, so no remote change moves the file back first.
             // Adopted as uploaded (the server may have a newer state by now: the engine applies it afterwards).
             var uploaded = item with
