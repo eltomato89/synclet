@@ -8,7 +8,7 @@
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import sharp from 'sharp';
+import sharp, { type OverlayOptions } from 'sharp';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SHOTS = path.resolve(here, '../src/assets/screenshots');
@@ -55,7 +55,7 @@ async function compose(mode: Mode) {
     <radialGradient id="r" cx="0.72" cy="0.3" r="0.55"><stop offset="0" stop-color="${t.glow}" stop-opacity="${t.glowOpacity}"/><stop offset="1" stop-color="${t.glow}" stop-opacity="0"/></radialGradient>
   </defs><rect width="${W}" height="${H}" fill="url(#g)"/><rect width="${W}" height="${H}" fill="url(#r)"/>`);
 
-  const layers: sharp.OverlayOptions[] = [];
+  const layers: OverlayOptions[] = [];
 
   // Browser window with the web app.
   const bx = 70, by = 70, bw = 1180, bar = 46, r = 18;
@@ -76,10 +76,10 @@ async function compose(mode: Mode) {
   layers.push(await shadow(bx, by, bw, winH, r, t.shadow), { input: win, left: bx, top: by });
 
   // QuickLook preview card in front of the window's right edge, behind the phone.
-  layers.push(...(await card('preview', mode, 880, 330, 660, 16)) as sharp.OverlayOptions[]);
+  layers.push(...(await card('preview', mode, 880, 330, 660, 16)) as OverlayOptions[]);
 
   // Spaces card overlapping the window's lower left.
-  layers.push(...(await card('spaces', mode, 330, 700, 780, 14)) as sharp.OverlayOptions[]);
+  layers.push(...(await card('spaces', mode, 330, 700, 780, 14)) as OverlayOptions[]);
 
   // Phone.
   const px = 1490, py = 120, pw = 370, bez = 12;
