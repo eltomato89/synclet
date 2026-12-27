@@ -74,6 +74,7 @@ public struct UploadEntry: Codable, Sendable, Hashable, Identifiable {
 /// <dir>/queue.json    {"v":1,"entries":[…]}  atomic writes under flock(LOCK_EX) on queue.lock
 /// <dir>/queue.lock
 /// <dir>/files/<id>    private copy of the source
+/// <dir>/staging/<id>/ a copy being made; removed after 24 h if its process died
 /// ```
 ///
 /// Reads take `LOCK_SH`. A corrupt file is moved to `queue.json.corrupt-<timestamp>` and the
@@ -116,18 +117,17 @@ public final class UploadQueue: Sendable {
     public func enqueue(source: URL, name: String, accountKey: String, parentId: String, parentName: String) throws -> UploadEntry {
         let fm = FileManager.default
         let id = UUID().uuidString
-        let staged = stagingDirectory.appending(path: AccountStore.safeComponent(id), directoryHint: .notDirectory)
         let dest = fileURL(for: id)
         // The (possibly multi-GB, cross-volume) copy runs outside the lock into staging, which
         // prune only touches when stale; just the cheap move + append happens under the lock.
+        let staged = try stage(source, id: id)
         do {
-            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            try fm.copyItem(at: source, to: staged)
             let info = try TransferEngine.fileInfo(staged) // the copy keeps the source's modification time
             return try locked(exclusive: true) {
                 var entries = try loadSettingAside()
                 try fm.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
                 try fm.moveItem(at: staged, to: dest)
+                try? fm.removeItem(at: staged.deletingLastPathComponent())
                 let entry = UploadEntry(id: id, accountKey: accountKey, parentId: parentId, parentName: parentName,
                                         name: name, size: info.size,
                                         createdAt: Date(timeIntervalSince1970: (now().timeIntervalSince1970 * 1000).rounded() / 1000),
@@ -137,7 +137,7 @@ public final class UploadQueue: Sendable {
                 return entry
             }
         } catch {
-            try? fm.removeItem(at: staged)
+            try? fm.removeItem(at: staged.deletingLastPathComponent())
             throw error
         }
     }
@@ -220,6 +220,22 @@ public final class UploadQueue: Sendable {
     }
 
     // MARK: Internals
+
+    /// Copies `source` into its own folder in staging. The copy keeps the source's modification
+    /// time; the folder has the time of the staging, which ``pruneLocked(_:)`` goes by.
+    func stage(_ source: URL, id: String) throws -> URL {
+        let fm = FileManager.default
+        let folder = stagingDirectory.appending(path: AccountStore.safeComponent(id), directoryHint: .isDirectory)
+        let staged = folder.appending(path: "copy", directoryHint: .notDirectory)
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.copyItem(at: source, to: staged)
+            return staged
+        } catch {
+            try? fm.removeItem(at: folder)
+            throw error
+        }
+    }
 
     private var stagingDirectory: URL { directory.appending(path: "staging", directoryHint: .isDirectory) }
     static let stagingMaxAge: TimeInterval = 24 * 3600
