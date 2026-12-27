@@ -86,6 +86,8 @@ export class SchedulerService implements OnApplicationBootstrap, OnModuleDestroy
     if (this.stopped) return;
     this.scanTimer = setTimeout(() => {
       void this.scanAll({ dueOnly: true }).finally(() => this.scheduleNextScan());
+      // Deleted items whose move to /meta failed (not awaited: the copy may take long).
+      void this.trash.retryMoves().catch((e) => this.log.error(`retrying trash moves failed: ${(e as Error).message}`));
     }, this.cycleMs || this.config.scanIntervalSec * 1000);
   }
 

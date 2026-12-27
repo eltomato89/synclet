@@ -36,6 +36,9 @@ interface PlannedRow { node: DiskNode; id: string; mode: 'revive' | 'create'; pa
 
 const ID_CHUNK = 10_000;
 const WRITE_CHUNK = 1_000;
+/** Pause after a failed retry of a move to /meta: doubles up to a day (a huge copy into a full /meta is expensive). */
+const RETRY_MIN_MS = 10 * 60_000;
+const RETRY_MAX_MS = 24 * 3600_000;
 
 function manifestOf(entry: TrashEntry): TrashManifestEntry[] {
   return Array.isArray(entry.manifest) ? (entry.manifest as unknown as TrashManifestEntry[]) : [];
@@ -46,6 +49,9 @@ export class TrashService {
   private readonly log = new Logger(TrashService.name);
   /** Entries with a restore / delete in flight in this process (checked and set synchronously). */
   private readonly busy = new Set<string>();
+  /** Failed retries of moves to /meta: earliest next attempt and the pause after it. */
+  private readonly retries = new Map<string, { at: number; wait: number }>();
+  private retrying = false;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -108,24 +114,28 @@ export class TrashService {
    * free name if the original one is taken, with the original item IDs wherever possible.
    * Same file system: the content is renamed into place under the space lock. Otherwise it is first
    * copied (outside the lock) into an ignored temp folder in the target folder, then published.
+   * Content whose move to /meta failed is taken from its staging entry in the space root.
    * Nothing existing is ever replaced; on failure before commit the trash entry stays intact.
    */
   async restore(space: IndexSpace, trashId: string, view?: ItemView): Promise<RestoreResult> {
     const entry = await this.find(space, trashId);
     if (this.claim([entry.id]).length === 0) throw busyError();
     try {
-      if (!(await exists(entry.storePath))) {
+      let source = entry.storePath;
+      if (!(await exists(source))) {
         await this.files.pendingTrash(); // the background move to /meta may still be running
-        if (!(await exists(entry.storePath))) throw unavailable();
+        if (!(await exists(source))) source = this.files.stagedPath(space, entry.id); // … or have failed
+        if (!(await exists(source))) throw unavailable();
       }
       let copy: StagedCopy | null = null;
       try {
         for (let attempt = 0; ; attempt++) {
-          const outcome = await this.commit(space, entry.id, copy, await this.scan(copy ? copy.payload : entry.storePath));
+          const outcome = await this.commit(space, entry.id, source, copy, await this.scan(copy ? copy.payload : source));
           if ('done' in outcome) {
             if (copy) await rmdir(copy.tmp).catch((e) => this.log.warn(`cannot remove ${copy?.tmp}: ${String(e)}`));
             copy = null;
             await this.removeStore(entry);
+            await this.dropStaged(entry);
             const [item] = await this.serializer.toSyncItems(space, [outcome.done.item], view);
             return { item, restoredTo: outcome.done.restoredTo, renamed: outcome.done.renamed };
           }
@@ -133,7 +143,7 @@ export class TrashService {
           if (copy) await this.dropCopy(copy);
           copy = null;
           if (attempt >= 3) throw new SyncError('conflict', 'restore target keeps changing', undefined, 409);
-          copy = await this.stageCopy(space, entry, outcome.needCopy);
+          copy = await this.stageCopy(space, source, outcome.needCopy);
         }
       } catch (e) {
         if (copy) await this.dropCopy(copy);
@@ -148,12 +158,12 @@ export class TrashService {
    * Copies the trashed content to `<targetDir>/.synclet-tmp-<hex>/<name>`. The temp folder is
    * created non-recursively, so a target folder deleted meanwhile is never re-created.
    */
-  private async stageCopy(space: IndexSpace, entry: TrashEntry, dirRel: string): Promise<StagedCopy> {
+  private async stageCopy(space: IndexSpace, source: string, dirRel: string): Promise<StagedCopy> {
     const tmp = path.join(this.abs(space, dirRel), tempName(randomBytes(8).toString('hex')));
     await mkdir(tmp).catch((e) => Promise.reject(errno(e) === 'ENOENT' || errno(e) === 'ENOTDIR' ? new SyncError('conflict', 'restore target folder vanished', undefined, 409) : isStorageFull(e) ? new InsufficientStorageError() : e));
     const copy = { dirRel, tmp, payload: path.join(tmp, 'payload') };
     try {
-      await copyTree(entry.storePath, copy.payload);
+      await copyTree(source, copy.payload);
     } catch (e) {
       await this.dropCopy(copy);
       rethrowStorageError(e);
@@ -245,7 +255,7 @@ export class TrashService {
     });
   }
 
-  private async commit(space: IndexSpace, entryId: string, copy: StagedCopy | null, nodes: DiskNode[]): Promise<CommitOutcome> {
+  private async commit(space: IndexSpace, entryId: string, source: string, copy: StagedCopy | null, nodes: DiskNode[]): Promise<CommitOutcome> {
     let published: { from: string; to: string } | null = null;
     try {
       return await this.prisma.$transaction(async (tx): Promise<CommitOutcome> => {
@@ -254,7 +264,7 @@ export class TrashService {
         if (!entry) throw new SyncError('not_found');
         const target = await this.target(tx, space, entry);
         if (copy && copy.dirRel !== target.dirRel) return { needCopy: target.dirRel };
-        const src = copy ? copy.payload : entry.storePath;
+        const src = copy ? copy.payload : source;
         if (!copy && !(await exists(src))) throw unavailable();
 
         // Everything is decided before anything becomes visible in the space folder.
@@ -282,6 +292,7 @@ export class TrashService {
         await this.journal.record(tx, space.id, planned.map((p) => ({ id: p.id, type: p.node.type })), 'upsert');
         const sibs = await this.store.sameKeySiblings(tx, space.id, target.parentId, [nameKey(name)], new Set([planned[0].id]));
         await this.journal.record(tx, space.id, sibs, 'upsert');
+        await this.files.markPurged([entry.id]); // a staged source left behind is not to be put back
         await tx.trashEntry.delete({ where: { id: entry.id } });
         const item = await tx.item.findUniqueOrThrow({ where: { id: planned[0].id } });
         return { done: { item, restoredTo: rel, renamed: name !== entry.name } };
@@ -320,6 +331,44 @@ export class TrashService {
       // Planned under the same lock, so this only fails on a broken invariant: roll back.
       if (n !== Math.min(WRITE_CHUNK, revives.length - i)) throw new Error('restore: revived row count mismatch');
     }
+  }
+
+  // ---------------------------------------------------------------- failed moves
+
+  /**
+   * Repeats moves to /meta that failed (e.g. /meta was full) and removals of staged content of
+   * entries that are gone. Moves still queued or running are left alone. Returns the moves finished.
+   */
+  async retryMoves(now = Date.now()): Promise<number> {
+    if (this.retrying) return 0;
+    this.retrying = true;
+    let done = 0;
+    try {
+      const before = await this.files.stagedIds();
+      if (before.size > 0) await this.files.pendingTrash();
+      const ids = before.size > 0 ? [...(await this.files.stagedIds())].filter((id) => before.has(id)) : [];
+      for (const id of this.retries.keys()) if (!ids.includes(id)) this.retries.delete(id);
+      for (const id of ids) {
+        const last = this.retries.get(id);
+        if (this.busy.has(id) || (last && now < last.at)) continue;
+        try {
+          if (await this.prisma.trashEntry.findUnique({ where: { id }, select: { id: true } })) {
+            if (await this.files.finishStaged(id, () => this.busy.has(id))) done++;
+          } else if (!this.busy.has(id)) {
+            await this.files.dropPurged(id);
+          }
+          this.retries.delete(id);
+        } catch (e) {
+          const wait = last?.wait ?? RETRY_MIN_MS;
+          this.retries.set(id, { at: now + wait, wait: Math.min(wait * 2, RETRY_MAX_MS) });
+          this.log.error(`moving deleted item ${id} to the trash failed again: ${(e as Error).message}`);
+        }
+      }
+    } finally {
+      this.retrying = false;
+    }
+    if (done) this.log.log(`finished ${done} interrupted move(s) to the trash`);
+    return done;
   }
 
   // ---------------------------------------------------------------- delete
@@ -387,6 +436,7 @@ export class TrashService {
     return this.prisma.$transaction(async (tx) => {
       await this.journal.lockSpace(tx, spaceId);
       const rows = await tx.trashEntry.findMany({ where: { id: { in: ids }, spaceId, ...extra } });
+      await this.files.markPurged(rows.map((r) => r.id));
       await tx.trashEntry.deleteMany({ where: { id: { in: rows.map((r) => r.id) } } });
       return rows;
     }, TX_OPTS);
@@ -402,8 +452,14 @@ export class TrashService {
     await this.files.pendingTrash();
     for (const e of entries) {
       await this.removeStore(e);
+      await this.dropStaged(e);
       await this.removeVersions(e).catch((err) => this.log.error(`cannot remove versions of trash entry ${e.id}: ${(err as Error).message}`));
     }
+  }
+
+  /** Content left in the space root by a move to /meta that failed; `retryMoves()` tries again if this fails. */
+  private async dropStaged(entry: TrashEntry): Promise<void> {
+    await this.files.dropPurged(entry.id).catch((e) => this.log.error(`cannot remove staged content of trash entry ${entry.id}: ${(e as Error).message}`));
   }
 
   /**

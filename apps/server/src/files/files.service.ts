@@ -45,7 +45,12 @@ function guardBody(body: Readable) {
 }
 
 const STAGED_TRASH = /^\.synclet-trash-([0-9a-f]{32})$/;
-/** Written to /meta/staging/<trashId>.json before an entry is vacated, so a crash before commit can be undone. */
+const INTENT_FILE = /^([0-9a-f-]{36})\.(?:json|purged)$/;
+/**
+ * Written to /meta/staging/<trashId>.json before an entry is vacated, so a crash before commit can be
+ * undone. Renamed to <trashId>.purged before the TrashEntry goes: then the staged content is to be
+ * removed, not put back.
+ */
 interface TrashIntent {
   spaceId: string; itemId: string; originalRel: string; name: string; type: 'folder' | 'file';
   /** Intents written before Phase 4 carry the user id (= personal space id) instead. */
@@ -900,7 +905,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * renaming it to an ignored staging name in the space root (`.synclet-trash-<id>`, same file
    * system, so neither the indexer nor a concurrent API call can ever see it half-gone); the
    * possibly slow copy to /meta happens after commit, in the background (`pendingTrash()`).
-   * A crash in between is finished by `recoverStagedTrash()` at the next start.
+   * A crash in between is finished by `recoverStagedTrash()` at the next start, a failed copy is
+   * repeated by `TrashService.retryMoves()`.
    */
   async remove(space: IndexSpace, itemId: string, deletedBy?: string, opts: { ifMatchEtag?: string } = {}): Promise<void> {
     const trashId = randomUUID();
@@ -957,7 +963,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       // Committed: the response does not wait for the (cross-mount, possibly huge) copy to /meta.
       // The staged entry stays ignored by the indexer and unreachable by name via the API until
       // the move finishes; a crash meanwhile is completed by recoverStagedTrash() at the next start
-      // (the TrashEntry exists), and so is a failure here (e.g. /meta briefly unavailable).
+      // (the TrashEntry exists), a failure here (e.g. /meta full) by TrashService.retryMoves().
       const job = () => this.finishTrash(staging, done.storePath).then(() => this.dropIntent(trashId), (e) =>
         this.log.error(`moving ${staging} to ${done.storePath} failed, left staged for recovery: ${(e as Error).message}`));
       this.trashQueue = this.trashQueue.then(job, job);
@@ -979,7 +985,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     await this.trashQueue;
   }
 
-  private intentPath(trashId: string) { return path.join(this.config.metaRoot, 'staging', `${trashId}.json`); }
+  private intentPath(trashId: string, ext: 'json' | 'purged' = 'json') { return path.join(this.config.metaRoot, 'staging', `${trashId}.${ext}`); }
 
   private async writeIntent(trashId: string, intent: TrashIntent): Promise<void> {
     await mkdir(path.dirname(this.intentPath(trashId)), { recursive: true });
@@ -992,9 +998,9 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     }
   }
 
-  private async readIntent(trashId: string): Promise<TrashIntent | null> {
+  private async readIntent(trashId: string, ext?: 'json' | 'purged'): Promise<TrashIntent | null> {
     try {
-      return JSON.parse(await readFile(this.intentPath(trashId), 'utf8')) as TrashIntent;
+      return JSON.parse(await readFile(this.intentPath(trashId, ext), 'utf8')) as TrashIntent;
     } catch {
       return null;
     }
@@ -1002,6 +1008,63 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
 
   private async dropIntent(trashId: string): Promise<void> {
     await rm(this.intentPath(trashId), { force: true });
+    await rm(this.intentPath(trashId, 'purged'), { force: true });
+  }
+
+  /** Trash ids whose content may still be staged in a space root (move running, failed or interrupted). */
+  async stagedIds(): Promise<Set<string>> {
+    const names = await readdir(path.join(this.config.metaRoot, 'staging')).catch((e) => (errno(e) === 'ENOENT' ? [] as string[] : Promise.reject(e)));
+    return new Set(names.flatMap((n) => INTENT_FILE.exec(n)?.[1] ?? []));
+  }
+
+  /** The staged content of a trash entry in its space root. */
+  stagedPath(space: IndexSpace, trashId: string): string {
+    return path.join(this.root(space), trashStagingName(trashId));
+  }
+
+  /**
+   * To be called before the rows of these trash entries are deleted: from then on recovery removes
+   * their staged content instead of taking the delete for one that never committed. Throws when
+   * that cannot be recorded. Harmless if the rows stay after all (a TrashEntry always wins).
+   */
+  async markPurged(trashIds: string[]): Promise<void> {
+    if (trashIds.length === 0) return;
+    const staged = await this.stagedIds();
+    for (const id of trashIds) {
+      if (!staged.has(id)) continue;
+      await rename(this.intentPath(id), this.intentPath(id, 'purged')).catch((e) => {
+        if (errno(e) !== 'ENOENT') throw e; // ENOENT: marked before, or the move just finished
+      });
+    }
+  }
+
+  /** Removes the staged content of an entry marked by `markPurged()`, if any (its row must be gone). */
+  async dropPurged(trashId: string): Promise<void> {
+    const intent = await this.readIntent(trashId, 'purged');
+    if (!intent) return;
+    const space = await this.spaces.byId(intent.spaceId ?? intent.userId);
+    if (!space) return;
+    await rm(this.stagedPath(space, trashId), { recursive: true, force: true });
+    await this.dropIntent(trashId);
+  }
+
+  /**
+   * Repeats a failed move to /meta, queued behind the running ones. Returns whether it was done;
+   * not when `skip()` says so at its turn or the entry is gone. Rejects when it fails again.
+   */
+  finishStaged(trashId: string, skip: () => boolean): Promise<boolean> {
+    const job = async () => {
+      if (skip()) return false;
+      const entry = await this.prisma.trashEntry.findUnique({ where: { id: trashId } });
+      const space = entry && (await this.spaces.byId(entry.spaceId));
+      if (!entry || !space) return false;
+      await this.finishTrash(this.stagedPath(space, trashId), entry.storePath);
+      await this.dropIntent(trashId);
+      return true;
+    };
+    const run = this.trashQueue.then(job);
+    this.trashQueue = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   /** Moves a staged entry into its trash location; an existing storePath means a completed copy. */
@@ -1017,6 +1080,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   /**
    * Finishes trash moves interrupted by a crash. For every `.synclet-trash-<id>` in a space root:
    * - TrashEntry exists (crash after commit): move it into its storePath.
+   * - marked as purged (the entry was deleted for good or restored): remove it.
    * - only the intent file exists (crash before commit, so the delete never happened): move it
    *   back to its original path if that is free, otherwise into /meta/trash/<id>/ with a new
    *   TrashEntry; the indexer reconciles the rows either way.
@@ -1044,6 +1108,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
           const intent = entry ? null : await this.readIntent(trashId);
           if (entry) {
             await this.finishTrash(abs, entry.storePath);
+          } else if (await this.readIntent(trashId, 'purged')) {
+            await rm(abs, { recursive: true, force: true });
           } else if (intent && (intent.spaceId ?? intent.userId) === space.id) {
             await this.undoStaging(space, abs, trashId, intent);
           } else {

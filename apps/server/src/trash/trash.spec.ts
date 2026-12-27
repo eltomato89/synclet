@@ -4,6 +4,7 @@ import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { trashStagingName } from '../common/names';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { FilesService } from '../files/files.service';
 import { IndexerService } from '../indexer/indexer.service';
@@ -97,6 +98,90 @@ describe('TrashService', () => {
       const res = await trash.restore(space, e.id);
       expect(res.item.id).toBe(`f_${a.id}`);
       expect(await readFile(path.join(root, 'Docs/Projekt/a.txt'), 'utf8')).toBe('alpha');
+    });
+
+    describe('when the move to /meta failed', () => {
+      const failMoves = () => jest.spyOn(Object.getPrototypeOf(files) as { finishTrash(s: string, p: string): Promise<void> }, 'finishTrash')
+        .mockRejectedValue(new Error('meta unavailable'));
+      const stagingFiles = () => readdir(path.join(ctx.config.metaRoot, 'staging'));
+
+      /** Deletes a file whose move to /meta fails; returns its trash entry and the failing move. */
+      async function stuck() {
+        const f = await files.upload(space, null, 'a.txt', body('alpha'), {});
+        const moves = failMoves();
+        await files.remove(space, f.id);
+        const entry = await trashOf(f.id);
+        expect(await readdir(root)).toEqual([trashStagingName(entry.id)]);
+        return { f, entry, moves };
+      }
+
+      it('deleting the entry forever removes the staged content; the next start does not bring it back', async () => {
+        const { entry, moves } = await stuck();
+        await trash.deleteForever(space, entry.id);
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('a crash right after the entry was dropped does not bring the content back either', async () => {
+        const { moves } = await stuck();
+        jest.spyOn(trash as unknown as { purge(): Promise<void> }, 'purge').mockRejectedValueOnce(new Error('crash'));
+        await expect(trash.empty(space)).rejects.toThrow('crash');
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('restores from the staged content', async () => {
+        const { f, entry } = await stuck();
+        expect(await trash.restore(space, entry.id)).toMatchObject({ restoredTo: 'a.txt', renamed: false, item: { id: `f_${f.id}` } });
+        expect(await readFile(path.join(root, 'a.txt'), 'utf8')).toBe('alpha');
+        expect(await readdir(root)).toEqual(['a.txt']);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('a restore from /meta also removes a staged source that could not be removed', async () => {
+        const { entry, moves } = await stuck();
+        await mkdir(path.dirname(entry.storePath), { recursive: true });
+        await writeFile(entry.storePath, 'alpha');
+        await trash.restore(space, entry.id);
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await ctx.prisma.trashEntry.count()).toBe(0); // no second copy
+        expect(await readdir(root)).toEqual(['a.txt']);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('retryMoves() finishes the move, waiting longer after every failure', async () => {
+        const { entry, moves } = await stuck();
+        moves.mockClear();
+        const t = Date.now();
+        expect(await trash.retryMoves(t)).toBe(0);
+        expect(await trash.retryMoves(t + 1000)).toBe(0); // too early
+        expect(moves).toHaveBeenCalledTimes(1);
+        expect(await trash.retryMoves(t + 11 * 60_000)).toBe(0);
+        expect(await trash.retryMoves(t + 22 * 60_000)).toBe(0); // 20 minutes after the second failure
+        expect(moves).toHaveBeenCalledTimes(2);
+        moves.mockRestore();
+        expect(await trash.retryMoves(t + 32 * 60_000)).toBe(1);
+        expect(await readFile(entry.storePath, 'utf8')).toBe('alpha');
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+        expect(await trash.retryMoves(t + 2 * DAY)).toBe(0);
+      });
+
+      it('retryMoves() never touches a delete that has not committed', async () => {
+        const id = randomUUID();
+        await mkdir(path.join(ctx.config.metaRoot, 'staging'), { recursive: true });
+        await writeFile(path.join(ctx.config.metaRoot, 'staging', `${id}.json`), JSON.stringify({ spaceId: space.id, itemId: randomUUID(), originalRel: 'b.txt', name: 'b.txt', type: 'file' }));
+        await writeFile(path.join(root, trashStagingName(id)), 'beta');
+        expect(await trash.retryMoves()).toBe(0);
+        expect(await readdir(root)).toEqual([trashStagingName(id)]);
+        await files.recoverStagedTrash();
+        expect(await readFile(path.join(root, 'b.txt'), 'utf8')).toBe('beta');
+      });
     });
 
     it('409 conflict when the trash content is missing', async () => {

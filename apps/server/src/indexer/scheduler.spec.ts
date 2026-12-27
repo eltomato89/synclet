@@ -293,4 +293,20 @@ describe('SchedulerService', () => {
     await s.scanAll();
     expect(fullScan.mock.calls.map(([sp]) => sp.id).sort()).toEqual([fast.id, slow.id].sort());
   });
+
+  it('every periodic cycle retries failed moves to the trash', async () => {
+    const s = ctx.app.get(SchedulerService);
+    jest.spyOn(s, 'scanAll').mockResolvedValue();
+    const called = new Promise<void>((resolve) => {
+      jest.spyOn(ctx.app.get(TrashService), 'retryMoves').mockImplementation(async () => { resolve(); return 0; });
+    });
+    const inner = s as unknown as { cycleMs: number; scheduleNextScan(): void };
+    inner.cycleMs = 5;
+    inner.scheduleNextScan();
+    try {
+      await called;
+    } finally {
+      s.onModuleDestroy();
+    }
+  });
 });
