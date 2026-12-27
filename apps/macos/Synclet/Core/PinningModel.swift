@@ -23,7 +23,8 @@ import SyncletKit
 ///   - when the extension announces new pinned content
 ///     (`tech.jensk.synclet.pinnedContentChanged.<key16>`): exactly the announced ids from
 ///     the ``PinnedDownloadQueue`` are requested (no walk; metadata-only changes are never
-///     announced).
+///     announced). Requests that fail are queued again (also across a relaunch) and repeated
+///     with growing pauses; a file that keeps failing is listed under "Recent Problems".
 /// - Unpinning only changes the policy back to `.inherited`; nothing is evicted.
 /// - Signing out cancels every walk, request and pending announcement of the account.
 @MainActor
@@ -129,11 +130,19 @@ final class PinningModel {
     @ObservationIgnored private let makeDownloads: @Sendable (StoredAccount) -> PinnedDownloadQueue
     @ObservationIgnored private let debounce: Duration
     @ObservationIgnored private let retryDelay: Duration
+    @ObservationIgnored private let requeueDelay: @Sendable (_ round: Int) -> Duration
     @ObservationIgnored private var observers: [String: DarwinNotificationObserver] = [:]
     @ObservationIgnored private var refreshes: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var refreshAgain: Set<String> = []
     @ObservationIgnored private var announcements: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var announceAgain: Set<String> = []
+    /// Batches in a row with failed requests, and the scheduled next one, per account.
+    @ObservationIgnored private var failedRounds: [String: Int] = [:]
+    @ObservationIgnored private var requeues: [String: Task<Void, Never>] = [:]
+    /// Failed batches in a row after which the files are looked up and reported.
+    nonisolated static let roundsUntilReport = 3
+    /// At most this many files are looked up per batch.
+    nonisolated static let maxReported = ErrorLog.capacity
     /// Accounts whose folders were loaded (a space that joins later is loaded on its own).
     @ObservationIgnored private var loadedAccounts: Set<String> = []
 
@@ -142,11 +151,13 @@ final class PinningModel {
     ///   - makeDownloads: the queue of announced downloads (default: same directory).
     ///   - debounce: wait after an announcement (coalesces bursts, lets the system apply the
     ///     reported items first).
-    ///   - retryDelay: wait before the one retry of failed download requests.
+    ///   - retryDelay: wait before the one retry of failed download requests within a batch.
+    ///   - requeueDelay: wait before the next batch after `round` failed ones (1, 2, 4 … 60 minutes).
     init(accounts: AccountsModel, content: OfflineContentManaging = SystemOfflineContent(),
          makeStore: (@Sendable (StoredAccount) -> PinStore)? = nil,
          makeDownloads: (@Sendable (StoredAccount) -> PinnedDownloadQueue)? = nil,
-         debounce: Duration = .seconds(2), retryDelay: Duration = .seconds(5)) {
+         debounce: Duration = .seconds(2), retryDelay: Duration = .seconds(5),
+         requeueDelay: @escaping @Sendable (_ round: Int) -> Duration = { .seconds(60 * min(60, 1 << min($0 - 1, 6))) }) {
         self.accountsModel = accounts
         self.content = content
         let directoryStore = accounts.manager.accounts
@@ -155,6 +166,7 @@ final class PinningModel {
             ?? { PinnedDownloadQueue(accountDirectory: directoryStore.accountDirectory(key: $0.key)) }
         self.debounce = debounce
         self.retryDelay = retryDelay
+        self.requeueDelay = requeueDelay
         reload()
     }
 
@@ -199,7 +211,7 @@ final class PinningModel {
         for (key, space) in joined {
             Task { await self.load(key: key, spaces: [space]) }
         }
-        for key in Set(refreshes.keys).union(announcements.keys).union(refreshAgain).union(announceAgain)
+        for key in Set(refreshes.keys).union(announcements.keys).union(refreshAgain).union(announceAgain).union(requeues.keys)
             where !current.contains(key) {
             cancelWork(key: key)
         }
@@ -212,6 +224,8 @@ final class PinningModel {
         refreshes.removeValue(forKey: key)?.cancel()
         announcements.removeValue(forKey: key)?.cancel()
         announceAgain.remove(key)
+        requeues.removeValue(forKey: key)?.cancel()
+        failedRounds[key] = nil
         refreshAgain.remove(key)
         refreshing.remove(key)
     }
@@ -424,6 +438,7 @@ final class PinningModel {
             announceAgain.insert(key)
             return
         }
+        requeues.removeValue(forKey: key)?.cancel() // this batch takes the queued ids too
         let downloads = makeDownloads(entry.account)
         let debounce = debounce
         let retryDelay = retryDelay
@@ -446,13 +461,70 @@ final class PinningModel {
                     // The system may not have applied the reported items yet: one retry.
                     try? await Task.sleep(for: retryDelay)
                     if !Task.isCancelled { failed = await content.requestDownloads(domain: domain, ids: failed) }
-                    if !failed.isEmpty { Logger.app.error("\(failed.count) pinned downloads could not be requested") }
                 }
+                guard !Task.isCancelled else { return }
+                await self.requestsFinished(failed: failed, key: key, key16: key16, downloads: downloads)
             }
             guard !Task.isCancelled else { return }
             self.announcements[key] = nil
             if self.announceAgain.remove(key) != nil { self.pinnedContentChanged(key16: key16) }
         }
+    }
+
+    /// Queues failed requests again and schedules the next batch. After ``roundsUntilReport``
+    /// failed batches the files are looked up on the server: deleted ones are dropped, the
+    /// others reported.
+    private func requestsFinished(failed: [String], key: String, key16: String, downloads: PinnedDownloadQueue) async {
+        guard !failed.isEmpty, account(key: key)?.hasPins == true else {
+            failedRounds[key] = nil
+            return
+        }
+        let round = (failedRounds[key] ?? 0) + 1
+        failedRounds[key] = round
+        Logger.app.error("\(failed.count) pinned downloads could not be requested (\(round))")
+        var open = failed
+        do {
+            try downloads.append(failed) // first of all: the look-up below may be interrupted
+            if round >= Self.roundsUntilReport, let gone = await reportFailed(failed, key: key, key16: key16), !gone.isEmpty {
+                guard !Task.isCancelled else { return }
+                let batch = try downloads.drain()
+                open = batch.ids.filter { !gone.contains($0) }
+                if batch.overflow { refreshOffline(key: key) }
+                try downloads.append(open)
+            }
+        } catch {
+            // Not stored: the walk finds what is missing.
+            Logger.app.error("pinned downloads not queued: \(String(describing: error), privacy: .public)")
+            refreshOffline(key: key)
+            return
+        }
+        guard !Task.isCancelled, !open.isEmpty else { return }
+        let delay = requeueDelay(round)
+        requeues[key] = Task {
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self.requeues[key] = nil
+            self.pinnedContentChanged(key16: key16)
+        }
+    }
+
+    /// Adds the files that still exist to "Recent Problems"; returns the ids the server no longer has.
+    private func reportFailed(_ ids: [String], key: String, key16: String) async -> Set<String>? {
+        guard let client = accountsModel.manager.client(for: key) else { return nil }
+        var gone: Set<String> = []
+        for id in ids.prefix(Self.maxReported) {
+            do {
+                let item = try await client.item(id: id)
+                guard !Task.isCancelled else { return nil }
+                ErrorLog.record(SyncProblem(code: .downloadFailed, fileName: item.name, itemIdentifier: id),
+                                key16: key16, accounts: accountsModel.manager.accounts)
+            } catch SyncAPIError.notFound {
+                gone.insert(id)
+            } catch {
+                return gone // server not reachable: nothing to report now
+            }
+        }
+        return gone
     }
 
     /// Waits for pending announcements, including follow-up batches (tests).

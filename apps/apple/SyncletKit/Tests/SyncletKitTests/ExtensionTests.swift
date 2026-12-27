@@ -592,7 +592,7 @@ final class ExtensionTests: XCTestCase {
         MockURLProtocol.reset { _ in .json(201, Fixtures.itemJSON(id: "f_new", parentId: "root", name: "Notiz.txt")) }
         let template = TemplateItem(parent: personal, name: "Notiz.txt", type: .plainText)
         let created = try await makeExtension().create(template: template, contents: Fixtures.tempFile("x"), modifiedAt: nil,
-                                                       mayAlreadyExist: false, context: context, progress: nil)
+                                                       context: context, progress: nil)
         XCTAssertEqual(created.name, "Notiz.txt")
         XCTAssertEqual(FileProviderItem(created, layout: Fixtures.layout).parentItemIdentifier, personal)
         let request = try XCTUnwrap(MockURLProtocol.requests.first)
@@ -613,7 +613,7 @@ final class ExtensionTests: XCTestCase {
         }
         let template = TemplateItem(parent: NSFileProviderItemIdentifier("d_1"), name: "Notiz.txt", type: .plainText)
         let created = try await makeExtension().create(template: template, contents: Fixtures.tempFile("x"), modifiedAt: nil,
-                                                       mayAlreadyExist: false, context: context, progress: nil)
+                                                       context: context, progress: nil)
         XCTAssertEqual(created.name, "Notiz (2).txt")
         XCTAssertEqual(MockURLProtocol.requests.filter { $0.method == "POST" }.map { $0.query["onConflict"] }, ["fail", "rename"])
     }
@@ -625,9 +625,62 @@ final class ExtensionTests: XCTestCase {
         MockURLProtocol.reset { _ in .error(409, "name_conflict", item: existing) }
         let template = TemplateItem(parent: NSFileProviderItemIdentifier("d_1"), name: "Notiz.txt", type: .plainText)
         let created = try await makeExtension().create(template: template, contents: file, modifiedAt: nil,
-                                                       mayAlreadyExist: true, context: context, progress: nil)
+                                                       context: context, progress: nil)
         XCTAssertEqual(created.id, "f_old")
         XCTAssertEqual(MockURLProtocol.requests.count, 1)
+    }
+
+    private func createThroughSystem(_ ext: SyncletReplicatedExtension, _ template: TemplateItem, contents: URL?) async -> (NSFileProviderItem?, Error?) {
+        await withCheckedContinuation { continuation in
+            _ = ext.createItem(basedOn: template, fields: [.filename, .parentItemIdentifier], contents: contents,
+                               options: .mayAlreadyExist, request: NSFileProviderRequest()) { item, _, fetch, error in
+                XCTAssertFalse(fetch)
+                continuation.resume(returning: UncheckedBox((item, error)))
+            }
+        }.value
+    }
+
+    /// #120: a placeholder found on the disk without its content (re-import) is matched with the
+    /// server's file; it was uploaded as an empty file before.
+    func testDatalessFileOfAReimportIsMatchedAndNeverUploaded() async throws {
+        MockURLProtocol.reset { request in
+            guard request.method == "GET", request.path == "/api/sync/v1/items/d_1/children" else {
+                XCTFail("unexpected: \(request.method) \(request.path)")
+                return .empty(500)
+            }
+            let second = request.query["pageToken"] != nil
+            let item = second ? Fixtures.itemJSON(id: "f_9", parentId: "d_1", name: "Notiz.txt")
+                : Fixtures.itemJSON(id: "f_8", parentId: "d_1", name: "Anderes.txt")
+            return .json(200, #"{"items":[\#(item)],"nextPageToken":\#(second ? "null" : "\"p2\""),"cursor":"1"}"#)
+        }
+        let parent = NSFileProviderItemIdentifier("d_1")
+        let (found, error) = await createThroughSystem(makeExtension(), TemplateItem(parent: parent, name: "notiz.txt", type: .plainText), contents: nil)
+        XCTAssertNil(error)
+        XCTAssertEqual(found?.itemIdentifier.rawValue, "f_9")
+
+        let (missing, noError) = await createThroughSystem(makeExtension(), TemplateItem(parent: parent, name: "Weg.txt", type: .plainText), contents: nil)
+        XCTAssertNil(noError)
+        XCTAssertNil(missing, "the system drops the placeholder")
+    }
+
+    /// #120: an invalidated extension stops what it is doing.
+    func testInvalidateCancelsRunningOperations() async throws {
+        let request = expectation(description: "request sent")
+        HoldingURLProtocol.reset(onRequest: { request.fulfill() })
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HoldingURLProtocol.self]
+        let client = SyncAPIClient(baseURL: Fixtures.server, token: "t", session: URLSession(configuration: configuration))
+        let context = SyncletReplicatedExtension.Context(client: client, deviceName: "Mac", layout: Fixtures.layout)
+        let ext = ReportRecordingExtension.make(tempDir: tempDir, context: context)
+        let done = expectation(description: "operation ended")
+        _ = ext.item(for: NSFileProviderItemIdentifier("f_1"), request: NSFileProviderRequest()) { item, error in
+            XCTAssertNil(item)
+            XCTAssertEqual((error as? CocoaError)?.code, .userCancelled)
+            done.fulfill()
+        }
+        await fulfillment(of: [request], timeout: 5)
+        ext.invalidate()
+        await fulfillment(of: [done], timeout: 5)
     }
 
     func testCreateFolderMergesExistingFolder() async throws {
@@ -635,7 +688,7 @@ final class ExtensionTests: XCTestCase {
         MockURLProtocol.reset { _ in .error(409, "name_conflict", item: existing) }
         let template = TemplateItem(parent: personal, name: "Fotos", type: .folder)
         let created = try await makeExtension().create(template: template, contents: nil, modifiedAt: nil,
-                                                       mayAlreadyExist: false, context: context, progress: nil)
+                                                       context: context, progress: nil)
         XCTAssertEqual(created.id, "d_7")
         XCTAssertEqual(MockURLProtocol.requests.first?.json?["parentId"] as? String, "root")
     }
@@ -646,7 +699,7 @@ final class ExtensionTests: XCTestCase {
             let template = TemplateItem(parent: .rootContainer, name: "Streuner", type: type)
             do {
                 _ = try await makeExtension().create(template: template, contents: Fixtures.tempFile("x"), modifiedAt: nil,
-                                                     mayAlreadyExist: false, context: context, progress: nil)
+                                                     context: context, progress: nil)
                 XCTFail("error expected")
             } catch {
                 let mapped = ErrorMapping.fileProviderError(error) as NSError
@@ -662,7 +715,7 @@ final class ExtensionTests: XCTestCase {
         let template = TemplateItem(parent: personal, name: ".DS_Store", type: .data)
         do {
             _ = try await makeExtension().create(template: template, contents: Fixtures.tempFile("x"), modifiedAt: nil,
-                                                 mayAlreadyExist: false, context: context, progress: nil)
+                                                 context: context, progress: nil)
             XCTFail("error expected")
         } catch {
             XCTAssertEqual((error as NSError).code, NSFileProviderError.Code.excludedFromSync.rawValue)
@@ -674,7 +727,7 @@ final class ExtensionTests: XCTestCase {
         let template = TemplateItem(parent: personal, name: "Link", type: .symbolicLink)
         do {
             _ = try await makeExtension().create(template: template, contents: nil, modifiedAt: nil,
-                                                 mayAlreadyExist: false, context: context, progress: nil)
+                                                 context: context, progress: nil)
             XCTFail("error expected")
         } catch {
             XCTAssertEqual((error as NSError).code, CocoaError.featureUnsupported.rawValue)

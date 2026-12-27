@@ -148,7 +148,11 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
     }
 
-    open func invalidate() {}
+    /// Running operations; a replaced or removed extension instance must not go on working.
+    let tasks = TaskRegistry()
+
+    /// Cancels what is still running (an interrupted large upload resumes at its next attempt).
+    open func invalidate() { tasks.cancelAll() }
 
     /// A user-visible problem of a create/modify (``ErrorMapping/problem(for:fileName:itemIdentifier:)``)
     /// or a conflict copy. The platform subclass records it for the app (default: nothing).
@@ -190,7 +194,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
 
     /// Runs the operation as a `Task`; cancelling the `Progress` cancels the task.
     private func run(_ progress: Progress, _ operation: @escaping @Sendable () async -> Void) -> Progress {
-        let task = Task { await operation() }
+        let task = tasks.run(operation)
         progress.cancellationHandler = { task.cancel() }
         return progress
     }
@@ -312,8 +316,14 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         return run(progress) { [self] in
             do {
                 let context = try context()
+                if options.contains(.mayAlreadyExist), url == nil, Self.isDatalessFile(template.value) {
+                    // Without a match the system removes the placeholder (it has no content).
+                    let existing = try await existingFile(for: template.value, context: context)
+                    guard let existing else { return done.value(nil, [], false, nil) }
+                    done.value(await context.withPolicy(FileProviderItem(existing, layout: context.layout)), [], false, nil)
+                    return
+                }
                 let created = try await create(template: template.value, contents: url, modifiedAt: modifiedAt,
-                                               mayAlreadyExist: options.contains(.mayAlreadyExist),
                                                context: context, progress: progressBox.value,
                                                resumeKey: Self.resumeKey(template.value.itemIdentifier,
                                                                          contentVersion: template.value.itemVersion?.contentVersion))
@@ -328,6 +338,27 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
     }
 
+    /// A file re-imported from the disk (`.mayAlreadyExist`) without contents was never
+    /// downloaded: only the server has them. An empty file has a size.
+    static func isDatalessFile(_ template: NSFileProviderItem) -> Bool {
+        let type: UTType = template.contentType ?? .data
+        return ![.folder, .directory, .symbolicLink, .aliasFile, .package].contains { type.conforms(to: $0) }
+            && !ItemMapping.isIgnoredName(template.filename) && (template.documentSize ?? nil)?.int64Value != 0
+    }
+
+    /// The server's file of the template's name in its parent, if there is one.
+    func existingFile(for template: NSFileProviderItem, context: Context) async throws -> SyncItem? {
+        let parentID = try context.layout.serverParentId(for: template.parentItemIdentifier)
+        let wanted = TransferEngine.nameKey(template.filename)
+        var pageToken: String?
+        repeat {
+            let page = try await context.client.children(of: parentID, pageToken: pageToken)
+            if let match = page.items.first(where: { !$0.isFolder && TransferEngine.nameKey($0.name) == wanted }) { return match }
+            pageToken = page.nextPageToken
+        } while pageToken != nil
+        return nil
+    }
+
     /// Creates a folder or uploads a new file in the template's parent.
     ///
     /// - The root container is read-only (``SpaceLayoutError/readOnlyTopLevel``); a space
@@ -336,7 +367,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// - A folder of the same name is merged. A file of the same name with identical content
     ///   (sha256) is reused (resume, or a re-create by the system); otherwise the server
     ///   picks a free name `"<base> (2).<ext>"`.
-    func create(template: NSFileProviderItem, contents url: URL?, modifiedAt: Date?, mayAlreadyExist: Bool,
+    func create(template: NSFileProviderItem, contents url: URL?, modifiedAt: Date?,
                 context: Context, progress: Progress?, resumeKey: String? = nil) async throws -> SyncItem {
         let client = context.client
         let parentID = try context.layout.serverParentId(for: template.parentItemIdentifier)

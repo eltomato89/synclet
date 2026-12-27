@@ -338,7 +338,7 @@ extension SyncletReplicatedExtension: NSFileProviderThumbnailing {
         let done = UncheckedBox(completionHandler)
         let progressBox = UncheckedBox(progress)
         let lock = NSLock() // serializes the per-item callbacks and progress updates
-        let task = Task { [self] in
+        let task = tasks.run { [self] in
             let context: Context
             do {
                 context = try self.context()
