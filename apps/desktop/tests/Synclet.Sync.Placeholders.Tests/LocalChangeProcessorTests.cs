@@ -721,6 +721,91 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Empty(_problems);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Online_only_file_moved_over_a_synced_file_replaces_it_and_is_never_deleted(bool whileStopped)
+    {
+        _view.Items["d1"] = Folder("d1", Root, "Docs");
+        _view.Items["f1"] = File("f1", Root, "a.txt", size: 7);
+        _view.Items["f2"] = File("f2", "d1", "b.txt");
+        Start();
+        Open("d1");
+
+        ReplaceBy($"{Top}/a.txt", $"{Top}/Docs/b.txt", report: !whileStopped);
+        if (whileStopped)
+        {
+            Restart();
+            await _processor.ScanAsync();
+        }
+        await Settle(20);
+
+        // The content of f1 exists only on the server: it must not be deleted before (or instead of) the move.
+        Assert.Equal(["Delete f2", "Move f1 d1 b.txt"], _actions.Calls);
+        Assert.Equal($"{Top}/Docs/b.txt", _state.GetByItem("f1")!.Path);
+        Assert.Null(_state.GetByItem("f2"));
+        Assert.Equal("f1 v1", _fs.ReadText($"{Top}/Docs/b.txt"));
+        Assert.Empty(_problems);
+    }
+
+    [Theory]
+    [InlineData("Delete f2")]
+    [InlineData("Move f1 - b.txt")]
+    public async Task Online_only_file_moved_over_a_synced_file_offline_waits(string failing)
+    {
+        _view.Items["f1"] = File("f1", Root, "a.txt", size: 7);
+        _view.Items["f2"] = File("f2", Root, "b.txt");
+        Start();
+        Write($"{Top}/b.txt", "edited", LocalChangeKind.Changed);
+        await Settle(3);
+        _actions.Calls.Clear();
+        _actions.Fail = c => c == failing ? new SyncApiException(0, null, "offline", null, null) : null;
+
+        ReplaceBy($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(20);
+        Assert.DoesNotContain("Delete f1", _actions.Calls);
+        Assert.DoesNotContain(_actions.Calls, c => c.StartsWith("Upload", StringComparison.Ordinal));
+
+        _actions.Fail = null;
+        await Settle(40);
+        Assert.Equal("Move f1 - b.txt", _actions.Calls[^1]);
+        Assert.DoesNotContain("Delete f1", _actions.Calls);
+        Assert.Empty(_actions.Queued); // the edit of the replaced file is not uploaded any more
+        Assert.Equal("f1 v1", _fs.ReadText($"{Top}/b.txt"));
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Online_only_file_moved_over_a_synced_file_goes_back_when_the_server_refuses()
+    {
+        _view.Items["f1"] = File("f1", Root, "a.txt", size: 7);
+        _view.Items["f2"] = File("f2", Root, "b.txt");
+        Start();
+        _actions.Fail = c => c == "Delete f2" ? new SyncApiException(HttpStatusCode.Forbidden, null, "no", null, null) : null;
+
+        ReplaceBy($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(20);
+
+        Assert.Equal(["Delete f2"], _actions.Calls);
+        Assert.Equal("f1 v1", _fs.ReadText($"{Top}/a.txt"));
+        Assert.Equal("f2 v1", _fs.ReadText($"{Top}/b.txt"));
+        Assert.Equal([new LocalProblem($"{Top}/a.txt", LocalProblemCodes.DeleteFailed)], _problems);
+    }
+
+    [Fact]
+    public async Task Downloaded_file_moved_over_a_synced_file_is_a_new_version_of_it()
+    {
+        _view.Items["f1"] = File("f1", Root, "a.txt", size: 7);
+        _view.Items["f2"] = File("f2", Root, "b.txt");
+        Start();
+        _fs.ReadText($"{Top}/a.txt");
+
+        ReplaceBy($"{Top}/a.txt", $"{Top}/b.txt");
+        await Settle(20);
+
+        Assert.Equal([$"Upload {Top}/b.txt f2 v1", "Delete f1"], _actions.Calls);
+    }
+
     [Fact]
     public async Task Move_into_new_folder_creates_it_and_moves()
     {
@@ -2013,6 +2098,20 @@ public sealed class LocalChangeProcessorTests : IDisposable
     {
         _fs.UserRename(from, to);
         _processor.Add(new LocalChange(LocalChangeKind.Renamed, to, from));
+    }
+
+    /// <summary>Moves a file onto an existing one (Explorer: "Replace the file in the destination").</summary>
+    private void ReplaceBy(string from, string to, bool report = true)
+    {
+        _fs.UserReplace(from, to);
+        if (!report) return;
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, to));
+        if (RelPath.Parent(from) == RelPath.Parent(to)) _processor.Add(new LocalChange(LocalChangeKind.Renamed, to, from));
+        else
+        {
+            _processor.Add(new LocalChange(LocalChangeKind.Deleted, from));
+            _processor.Add(new LocalChange(LocalChangeKind.Created, to));
+        }
     }
 
     private void Delete(string path)

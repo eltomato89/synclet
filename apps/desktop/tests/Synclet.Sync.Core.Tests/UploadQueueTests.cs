@@ -614,6 +614,22 @@ public sealed class UploadQueueTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Cancelled_entry_is_not_uploaded()
+    {
+        Queue.Enqueue(New("k1", "root", "a.txt", LocalFile("a.txt", "a")));
+        Queue.Enqueue(New("k2", "root", "b.txt", LocalFile("b.txt", "b")));
+        Queue.Cancel("k1");
+        Queue.Cancel("unknown");
+
+        Run();
+        var result = await NextResultAsync();
+        await WaitEmptyAsync();
+
+        Assert.Equal("k2", result.Request.Key);
+        Assert.Equal(["upload root/b.txt fail"], _server.Calls);
+    }
+
+    [Fact]
     public async Task Later_enqueue_with_same_key_replaces_pending()
     {
         Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("alt.tmp", "erste Fassung")));

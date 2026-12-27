@@ -48,6 +48,8 @@ public sealed class WindowsFileSystem : ILocalFileSystem
         return File.Exists(full) || Directory.Exists(full) ? CloudFilesPlaceholders.ReadIdentity(full) : null;
     }
 
+    public bool IsOnlineOnly(string path) => CloudFilesPlaceholders.IsDehydratedFull(ToFullPath(path));
+
     public bool HasLinks(string folderPath)
     {
         var dir = new DirectoryInfo(ToFullPath(folderPath));

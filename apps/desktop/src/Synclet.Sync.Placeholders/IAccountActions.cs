@@ -14,6 +14,9 @@ public interface IAccountActions
     /// <summary>Queues an upload (persistent; a newer request with the same key replaces a pending one).</summary>
     void EnqueueUpload(UploadRequest request);
 
+    /// <summary>Drops a queued upload whose file was replaced (a running one still finishes).</summary>
+    void CancelUpload(string key) { }
+
     Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default);
 
     /// <summary>Renames and/or moves an item; null leaves that part unchanged.</summary>

@@ -125,6 +125,8 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
 
     public string? GetItemId(string path) => Find(path)?.PlaceholderId;
 
+    public bool IsOnlineOnly(string path) => Find(path) is { Hydrated: false };
+
     public bool HasLinks(string folderPath) =>
         _nodes.Values.Any(n => n.IsLink && Comparer.Equals(RelPath.Parent(n.Path), RelPath.Normalize(folderPath)));
 

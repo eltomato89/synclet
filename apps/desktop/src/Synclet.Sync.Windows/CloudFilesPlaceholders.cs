@@ -363,7 +363,7 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
 
     private static bool Exists(string full) => File.Exists(full) || Directory.Exists(full);
 
-    private static bool IsDehydratedFull(string full) =>
+    internal static bool IsDehydratedFull(string full) =>
         File.Exists(full) && (File.GetAttributes(full) & (NativeMethods.RecallOnDataAccess | FileAttributes.Offline)) != 0;
 
     private static bool IsPinned(string full) => (File.GetAttributes(full) & NativeMethods.Pinned) != 0;

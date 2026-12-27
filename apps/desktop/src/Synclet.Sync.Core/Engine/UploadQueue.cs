@@ -130,6 +130,15 @@ public sealed class UploadQueue
     }
 
     /// <summary>
+    /// Drops the entry of <paramref name="key"/>, if any: its file is not what was queued any more. An attempt that runs
+    /// already finishes (and still reports its result); it is not repeated.
+    /// </summary>
+    public void Cancel(string key)
+    {
+        if (_db.GetUploadByKey(key) is { } row) Remove(row);
+    }
+
+    /// <summary>
     /// Runs the queue until <paramref name="ct"/> is cancelled (then returns after the running uploads stopped;
     /// cancelled ones stay queued). <paramref name="completed"/> runs before the entry is removed, so a crash in
     /// between repeats the upload, which then resolves to the same item. A 401 throws (the entry stays queued).
