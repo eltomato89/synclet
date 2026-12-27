@@ -2,6 +2,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DerivedStore } from './derived-store';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 
 const sha = (c: string) => c.repeat(64);
 
@@ -39,7 +40,7 @@ describe('DerivedStore', () => {
   });
 
   it('leaves no temp files when the write fails', async () => {
-    if (process.getuid?.() === 0) return; // root ignores directory permissions
+    if (isRoot()) return skipForEnvironment('running as root: failing derivative write');
     const p = store.pathFor(sha('b'), 'thumb', 256);
     await store.writeAtomic(p, Buffer.from('x'));
     await chmod(path.dirname(p), 0o555);

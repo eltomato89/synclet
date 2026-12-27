@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import * as yauzl from 'yauzl';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { skipForEnvironment } from '../../test/skip';
 import { AuthService } from '../auth/auth.service';
 import { RateLimiter } from '../auth/rate-limit';
 import { DerivedStore } from '../derivatives/derived-store';
@@ -505,8 +506,7 @@ describe('Share links', () => {
       try {
         await writeFile(path.join(userRoot(), 'P', 'A', name), 'bat');
       } catch {
-        console.warn('skipped: file system does not allow backslashes in names');
-        return;
+        return skipForEnvironment('the file system does not allow backslashes in names');
       }
       await ctx.app.get(IndexerService).fullScan(personalSpace(ctx, { id: userId, username: 'jens' }));
       const s = await share(t.A.id);

@@ -9,6 +9,7 @@ import { configureApp } from '../src/bootstrap';
 import { AppConfig, loadConfig } from '../src/config';
 import { PrismaService } from '../src/prisma/prisma.service';
 import type { IndexSpace, IndexUser } from '../src/common/types';
+import { skipForEnvironment } from './skip';
 
 export interface TestContext {
   app: NestFastifyApplication;
@@ -93,7 +94,7 @@ async function detectCaseSensitive(): Promise<boolean> {
 export function itIfCaseSensitive(name: string, fn: () => Promise<void>) {
   it(name, async () => {
     if (!(await detectCaseSensitive())) {
-      console.warn(`skipped on case-insensitive FS: ${name}`);
+      skipForEnvironment(`case-insensitive file system: ${name}`);
       return;
     }
     await fn();
