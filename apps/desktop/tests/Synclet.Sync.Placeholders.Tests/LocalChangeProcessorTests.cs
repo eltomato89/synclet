@@ -1794,6 +1794,42 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Scan_does_not_hold_the_engine_while_it_lists_folders()
+    {
+        Start();
+        var free = new List<bool>();
+        _fs.Listing = _ => free.Add(Task.Run(() => _engine.OnRemoteChanged([])).Wait(TimeSpan.FromSeconds(1)));
+
+        var scan = _processor.ScanAsync();
+        _fs.Listing = null;
+        await scan;
+
+        Assert.NotEmpty(free);
+        Assert.DoesNotContain(false, free);
+    }
+
+    [Fact]
+    public async Task Scan_finds_new_files_in_a_folder_that_is_renamed_meanwhile()
+    {
+        var folder = Add(Folder("d1", Root, "z"));
+        Add(File("f1", "d1", "a.txt"));
+        Start();
+        Open("d1");
+        _fs.UserWrite($"{Top}/z/new.txt", "new");
+        _fs.Listing = path =>
+        {
+            if (path != $"{Top}/z") return;
+            _fs.Listing = null;
+            _engine.OnRemoteChanged([new ItemChange(folder, Add(folder with { Name = "b" }))]);
+        };
+
+        await _processor.ScanAsync();
+        await Settle(5);
+
+        Assert.Equal([$"Upload {Top}/b/new.txt"], _actions.Calls);
+    }
+
+    [Fact]
     public async Task Startup_scan_goes_on_after_a_folder_that_cannot_be_listed()
     {
         _view.Items["d1"] = Folder("d1", Root, "Docs");

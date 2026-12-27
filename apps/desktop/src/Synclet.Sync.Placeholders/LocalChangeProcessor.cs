@@ -257,13 +257,8 @@ public sealed class LocalChangeProcessor : IDisposable
     public Task ScanAsync(bool afterStart = true)
     {
         var unlistable = new List<string>();
-        var paths = _engine.Locked(() =>
-        {
-            var set = new HashSet<string>(StringComparer.Ordinal);
-            CollectStored("", set);
-            CollectDisk("", set, unlistable);
-            return set;
-        });
+        var paths = new HashSet<string>(StringComparer.Ordinal);
+        Collect("", paths, unlistable);
         if (unlistable.Count > 0)
             Enqueue(() =>
             {
@@ -278,10 +273,11 @@ public sealed class LocalChangeProcessor : IDisposable
     /// <summary>Takes the missing items of spaces that miss too many of them out of <paramref name="scan"/> and restores them.</summary>
     private void RestoreMassDeletes(HashSet<string> scan)
     {
-        var moved = _engine.Locked(() => scan.Select(p => Read(() => MovedFrom(p) ?? ReplacedBy(p), null)).OfType<string>().ToHashSet(StringComparer.Ordinal));
-        var lost = _engine.Locked(() => _state.Children("")
-            .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(IsLost).ToList()))
-            .Where(space => space.Missing.Count > MassDeleteLimit).ToList());
+        // The lock is taken per item: reading the disk for all of them would block the engine for long.
+        var moved = scan.Select(p => _engine.Locked(() => Read(() => MovedFrom(p) ?? ReplacedBy(p), null))).OfType<string>().ToHashSet(StringComparer.Ordinal);
+        var lost = _state.Children("")
+            .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(e => _engine.Locked(() => IsLost(e))).ToList()))
+            .Where(space => space.Missing.Count > MassDeleteLimit).ToList();
         foreach (var (space, missing) in lost)
         {
             var paths = missing.Select(e => e.Path).ToHashSet(StringComparer.Ordinal);
@@ -297,7 +293,8 @@ public sealed class LocalChangeProcessor : IDisposable
 
         bool IsLost(StateEntry e)
         {
-            if (e.ItemId is null || moved.Contains(e.Path) || !IsGone(e.Path) || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
+            if (e.ItemId is null || _state.Get(e.Path)?.ItemId != e.ItemId) return false; // the engine moved or removed it meanwhile
+            if (moved.Contains(e.Path) || !IsGone(e.Path) || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
             for (var p = e.Path; p.Length > 0; p = RelPath.Parent(p))
                 if (Witnessed(p) is not null) return false; // deleted since the start, by the user
             return true;
@@ -446,12 +443,7 @@ public sealed class LocalChangeProcessor : IDisposable
             Resolve(new LocalProblem(path, LocalProblemCodes.Unreadable));
             // What is below was not evaluated while it could not be read.
             var unlistable = new List<string>();
-            _engine.Locked(() =>
-            {
-                CollectStored(path, round.Touched);
-                if (_state.Get(path) is not { ItemId: not null, Populated: false }) CollectDisk(path, round.Touched, unlistable);
-                return 0;
-            });
+            Collect(path, round.Touched, unlistable);
             foreach (var folder in unlistable) Unreadable(folder, round);
         }
         round.Touched.RemoveWhere(p => round.Held.Any(held => RelPath.IsSameOrDescendant(p, held)));
@@ -1578,6 +1570,24 @@ public sealed class LocalChangeProcessor : IDisposable
             i.ContentEtag, i.Sha256, i.CreatedAt, i.ModifiedAt, i.Capabilities, false);
 
     // ----- scan -----
+
+    /// <summary>
+    /// Adds every stored entry and every local item below <paramref name="folder"/>. The engine is not held meanwhile (a
+    /// large tree would block Explorer and remote changes): the paths only say where to look, each is compared later under
+    /// the lock. New files of a folder that was moved during the walk could be missed: then it is walked again.
+    /// </summary>
+    private void Collect(string folder, HashSet<string> into, List<string> unlistable)
+    {
+        long moves;
+        do
+        {
+            moves = _engine.Locked(() => _state.Moves);
+            unlistable.Clear();
+            CollectStored(folder, into);
+            if (_state.Get(folder) is not { ItemId: not null, Populated: false }) CollectDisk(folder, into, unlistable);
+        }
+        while (_engine.Locked(() => _state.Moves) != moves);
+    }
 
     private void CollectStored(string folder, HashSet<string> into)
     {
