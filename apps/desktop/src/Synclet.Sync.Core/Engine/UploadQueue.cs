@@ -459,6 +459,12 @@ public sealed class UploadQueue
             return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row, ct)
                 .ConfigureAwait(false), null, null);
 
+        // Touched, but the same content, time and base as the server's version (e.g. Windows only lost its in-sync mark).
+        if (_db.GetItem(row.ItemId) is { } known && known.ContentEtag == row.BaseEtag && local.Matches(known)
+            && known.ModifiedAt.ToUnixTimeMilliseconds() == mtime.ToUnixTimeMilliseconds()
+            && await GetOrNullAsync(row.ItemId, ct).ConfigureAwait(false) is { } same && same.ContentEtag == row.BaseEtag)
+            return new UploadResult(request, same, null, null);
+
         SyncItem? server;
         try
         {

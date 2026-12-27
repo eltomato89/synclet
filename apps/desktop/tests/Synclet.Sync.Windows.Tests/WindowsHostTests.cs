@@ -1014,6 +1014,62 @@ public sealed class WindowsHostTests : IAsyncLifetime
         Assert.Equal("server text + local edit", await File.ReadAllTextAsync(path, Ct));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task File_renamed_on_either_side_still_follows_the_server(bool onServer)
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "old.txt", "version one");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.Hash(Local(Personal, "old.txt"));
+        var path = Local(Personal, "new.txt");
+        if (onServer)
+        {
+            await _api.PatchItemAsync(file.Id, "new.txt", null, null, Ct);
+            _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999998"));
+            await Eventually(() => File.Exists(path));
+        }
+        else
+        {
+            Reader.Run($"Rename-Item -LiteralPath '{Local(Personal, "old.txt")}' -NewName 'new.txt'");
+            await Eventually(() => _api.Locked(() => _server[file.Id].Name) == "new.txt");
+        }
+        await Eventually(() => _host!.FileSystem.IsInSync($"{Personal}/new.txt"));
+
+        _api.Locked(() => _server.Write(file.Id, "version two, longer"));
+        _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("version two, longer")), Reader.Hash(path));
+        Assert.Equal(0, _api.Count("put"));
+    }
+
+    [Fact]
+    public async Task Edit_that_keeps_time_and_size_is_uploaded_and_never_dropped()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "doc.txt", "content");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var rel = $"{Personal}/doc.txt";
+        var path = Local(Personal, "doc.txt");
+        Reader.Hash(path);
+        var stamp = new FileInfo(path);
+        var (mtime, size) = (stamp.LastWriteTimeUtc.Ticks, stamp.Length);
+        Assert.True(_host!.FileSystem.IsInSync(rel));
+
+        // In place: the file stays a placeholder.
+        Reader.Run($"$t = [IO.File]::GetLastWriteTimeUtc('{path}'); $f = [IO.File]::OpenWrite('{path}'); $f.WriteByte(67); $f.Close(); [IO.File]::SetLastWriteTimeUtc('{path}', $t)");
+
+        Assert.Equal((mtime, size), (new FileInfo(path).LastWriteTimeUtc.Ticks, new FileInfo(path).Length));
+        Assert.False(_host.Placeholders.DeleteIfUnchanged(rel, mtime, size));
+        await Eventually(() => _api.Locked(() => _server.ContentText(file.Id)) == "Content");
+        await Eventually(() => _host.FileSystem.IsInSync(rel));
+        Assert.Equal("Content", await File.ReadAllTextAsync(path, Ct));
+    }
+
     [Fact]
     public async Task Open_file_is_not_dehydrated()
     {

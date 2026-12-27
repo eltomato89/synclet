@@ -48,6 +48,12 @@ public sealed class WindowsFileSystem : ILocalFileSystem
         return Attributes(full) is not null ? CloudFilesPlaceholders.ReadIdentity(full) : null;
     }
 
+    public bool IsInSync(string path)
+    {
+        var full = ToFullPath(path);
+        return Attributes(full) is not null && CloudFilesPlaceholders.ReadBasicInfo(full) is { InSync: true };
+    }
+
     public bool IsOnlineOnly(string path) => CloudFilesPlaceholders.IsDehydratedFull(ToFullPath(path));
 
     public bool HasLinks(string folderPath)
