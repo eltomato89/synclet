@@ -8,7 +8,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import okhttp3.OkHttpClient
 import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.core.account.AccountRepository
 import tech.jensk.synclet.core.cache.ListingCache
@@ -24,7 +23,6 @@ import tech.jensk.synclet.provider.ProviderNotifier
 class ForegroundSync(
     private val scope: CoroutineScope,
     private val accounts: AccountRepository,
-    private val sseClient: OkHttpClient,
     private val listingCache: ListingCache,
     private val notifier: ProviderNotifier,
     private val pollIntervalMs: Long = 60_000,
@@ -35,6 +33,7 @@ class ForegroundSync(
     val changes: SharedFlow<FolderChange> = mutableChanges
     private val jobs = HashMap<String, Job>()
     @Volatile private var foreground = false
+    val isForeground: Boolean get() = foreground
 
     /**
      * The one place that turns a change into "listings stale, provider notified, open views told":
@@ -54,6 +53,12 @@ class ForegroundSync(
     @Synchronized fun onBackground() { foreground = false; jobs.values.forEach { it.cancel() }; jobs.clear() }
     @Synchronized fun onAccountsChanged(list: List<Account>) { if (foreground) reconcile(list) }
 
+    /** Connects now instead of after the backoff (the server's certificate was accepted). */
+    @Synchronized fun restart(key: String) {
+        jobs.remove(key)?.cancel()
+        if (foreground) reconcile(accounts.accounts.value)
+    }
+
     private fun reconcile(list: List<Account>) {
         val wanted = list.filterNot { it.needsSignIn }.map { it.key }.toSet()
         // A stream that ended (sign-in required, no session) counts as absent, so it is started again.
@@ -66,7 +71,7 @@ class ForegroundSync(
         try { ready() } catch (e: CancellationException) { throw e } catch (e: Exception) { return@launch }   // startup failed
         val session = accounts.session(key) ?: return@launch
         val tracker = ChangeTracker(session.api)
-        val stream = EventStream(session.api, sseClient)
+        val stream = EventStream(session.api)
         val knownParent = { id: String -> listingCache.parentOf(key, id) }
         val poller = launch {
             while (isActive) {

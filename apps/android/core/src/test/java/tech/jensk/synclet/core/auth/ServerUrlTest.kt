@@ -12,6 +12,7 @@ class ServerUrlTest {
     }
     @Test fun httpOnlyWhenAllowed() {
         assertThrows(LoginError.InsecureAddress::class.java) { ServerUrl.normalize("http://10.0.2.2:8080", false) }
+        assertThrows(LoginError.InsecureAddress::class.java) { ServerUrl.normalize("http://localhost:8080", false) }
         assertEquals("http://10.0.2.2:8080/", ServerUrl.normalize("http://10.0.2.2:8080", true).toString())
     }
     @Test fun rejectsGarbage() {

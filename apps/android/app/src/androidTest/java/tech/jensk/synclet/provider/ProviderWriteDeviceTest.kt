@@ -146,4 +146,5 @@ private class DeviceProviderEnvironment(server: MockWebServer, dir: File) : Prov
     override suspend fun thumbnailFile(accountKey: String, item: SyncItem, size: Int): File? = null
     override fun personalSpaceName(): String = "My Files"
     override fun signInRequiredSummary(): String = "Sign In Again"
+    override fun certificateSummary(): String = "Check Certificate"
 }

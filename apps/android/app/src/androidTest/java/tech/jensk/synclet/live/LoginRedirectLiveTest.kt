@@ -58,7 +58,7 @@ class LoginRedirectLiveTest {
             .put("codeChallenge", challenge).put("codeChallengeMethod", "S256").toString()
         val request = Request.Builder().url(origin.newBuilder().encodedPath("/api/auth/app/authorize").build())
             .post(body.toRequestBody("application/json".toMediaType())).build()
-        graph.http.newCall(request).execute().use { response ->
+        graph.clients.client(origin, null).newCall(request).execute().use { response ->
             check(response.code == 200) { "authorize: HTTP ${response.code}" }
             JSONObject(response.body.string()).getString("code")
         }
@@ -80,7 +80,7 @@ class LoginRedirectLiveTest {
     private suspend fun signInWithOwnDevice(): AccountSession {
         graph.awaitReady()
         val pkce = Pkce.create()
-        val tokens = BrowserLogin(graph.http).exchangeCode(origin, authorize(pkce.challenge), pkce.verifier)
+        val tokens = BrowserLogin(graph.clients).exchangeCode(origin, authorize(pkce.challenge), pkce.verifier)
         val account = graph.accounts.completeBrowserLogin(origin, tokens)
         graph.settings.setSelectedAccount(account.key)
         return graph.session(account.key)!!

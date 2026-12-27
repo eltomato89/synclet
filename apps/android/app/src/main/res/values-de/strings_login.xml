@@ -5,7 +5,7 @@
     <string name="login_continue">Im Browser fortfahren</string>
     <string name="login_again_notice">Melde dich erneut an, um %1$s wieder zu verbinden.</string>
     <string name="login_error_invalid_address">Bitte eine gültige Server-Adresse eingeben, z. B. files.example.com.</string>
-    <string name="login_error_insecure">Nur https://-Adressen sind erlaubt.</string>
+    <string name="login_error_insecure">Nur https://-Adressen sind erlaubt. Selbst signierte Zertifikate funktionieren auch: Synclet zeigt dir das Zertifikat zum Prüfen.</string>
     <string name="login_error_not_synclet">Kein Synclet-Server unter %1$s</string>
     <string name="login_error_unreachable">%1$s ist nicht erreichbar. Bitte Adresse und Verbindung prüfen.</string>
     <string name="login_error_state">Die Anmeldung konnte nicht bestätigt werden. Bitte erneut versuchen.</string>

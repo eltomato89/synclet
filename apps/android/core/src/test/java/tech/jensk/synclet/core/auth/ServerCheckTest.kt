@@ -1,5 +1,10 @@
 package tech.jensk.synclet.core.auth
 
+import tech.jensk.synclet.core.testing.sha256
+import tech.jensk.synclet.core.testing.origin
+import tech.jensk.synclet.core.testing.tlsServer
+import tech.jensk.synclet.core.testing.testClients
+import tech.jensk.synclet.core.testing.TestCertificates
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
@@ -11,13 +16,14 @@ import org.junit.Assert.assertThrows
 import org.junit.Before
 import org.junit.Test
 import tech.jensk.synclet.core.testing.json
+import tech.jensk.synclet.core.tls.ServerClients
 
 class ServerCheckTest {
     private val server = MockWebServer()
     @Before fun setUp() = server.start()
     @After fun tearDown() { runCatching { server.shutdown() } }
     private fun origin(): HttpUrl = server.url("/")
-    private fun check(): HttpUrl = runBlocking { ServerCheck(OkHttpClient()).check(origin()) }
+    private fun check(): HttpUrl = runBlocking { ServerCheck(ServerClients(OkHttpClient())).check(origin()) }
 
     private val capabilities = """{"versions":false,"office":{"enabled":false,"url":null}}"""
 
@@ -60,6 +66,30 @@ class ServerCheckTest {
     @Test fun unreachableHost() {
         val url = origin()
         server.shutdown()
-        assertThrows(LoginError.Unreachable::class.java) { runBlocking { ServerCheck(OkHttpClient()).check(url) } }
+        assertThrows(LoginError.Unreachable::class.java) { runBlocking { ServerCheck(ServerClients(OkHttpClient())).check(url) } }
+    }
+
+    @Test fun anUntrustedCertificateIsAQuestionAndNotAFailure() {
+        val certificate = TestCertificates.selfSigned()
+        val tls = tlsServer(certificate)
+        try {
+            val check = ServerCheck(testClients())
+            val e = assertThrows(LoginError.UntrustedCertificate::class.java) { runBlocking { check.check(tls.origin()) } }
+            assertEquals(certificate.sha256, e.certificate.sha256)
+            assertEquals(0, tls.requestCount)
+            tls.json("""{"status":"ok"}"""); tls.json(capabilities)
+            assertEquals(tls.origin(), runBlocking { check.check(tls.origin(), certificate.sha256) })
+        } finally {
+            tls.shutdown()
+        }
+    }
+    @Test fun theCertificateOfARedirectTargetIsNotOfferedForThisAddress() {
+        val tls = tlsServer(TestCertificates.selfSigned())
+        try {
+            server.enqueue(MockResponse().setResponseCode(302).setHeader("Location", tls.origin().toString()))
+            assertThrows(LoginError.NotSynclet::class.java) { check() }
+        } finally {
+            tls.shutdown()
+        }
     }
 }

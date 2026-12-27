@@ -20,8 +20,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import tech.jensk.synclet.core.account.Account
+import tech.jensk.synclet.core.account.AccountCalls
 import tech.jensk.synclet.core.account.AccountRepository
 import tech.jensk.synclet.core.account.AccountSession
 import tech.jensk.synclet.core.account.AccountStore
@@ -35,13 +35,16 @@ import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.cache.ThumbnailCache
 import tech.jensk.synclet.core.events.FolderChange
+import tech.jensk.synclet.core.tls.ServerClients
 import tech.jensk.synclet.core.upload.EnqueueResult
 import tech.jensk.synclet.core.upload.UploadEntry
 import tech.jensk.synclet.core.upload.UploadEnvironment
 import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadNames
+import tech.jensk.synclet.core.upload.UploadNotifications
 import tech.jensk.synclet.core.upload.UploadQueue
 import tech.jensk.synclet.core.upload.UploadScheduler
+import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.core.upload.Uploader
 import tech.jensk.synclet.core.upload.WorkingCopies
 import tech.jensk.synclet.core.upload.enqueueEach
@@ -55,14 +58,13 @@ import tech.jensk.synclet.core.R as CoreR
 
 /**
  * One per process (SyncletApp.graph, lazy – the provider may need it before Application.onCreate).
- * The shared [http] client keeps OkHttp's default redirect handling, which drops `Authorization` on a
+ * The [clients] keep OkHttp's default redirect handling, which drops `Authorization` on a
  * cross-host redirect; SyncApi additionally refuses to sign requests for any other origin.
  */
 class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnvironment {
     val appVersion: String = BuildConfig.VERSION_NAME
-    val http: OkHttpClient = SyncHttp.client(appVersion)
-    /** EventStream sets its own idle read timeout on top of this client. */
-    val sseHttp: OkHttpClient = SyncHttp.sseClient(http)
+    /** The only way to an HTTP client, so every connection validates certificates by the same rules. */
+    val clients = ServerClients(SyncHttp.client(appVersion))
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     val accountStore = AccountStore(File(app.filesDir, "accounts.json"))
@@ -72,20 +74,26 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     override val workingCopies = WorkingCopies(File(app.filesDir, "provider-work"))
     override val fileCache = FileCache(File(app.cacheDir, "files"))
     override val listingCache = ListingCache()
-    val imageLoader: ImageLoader = ThumbnailCache.newImageLoader(app, http, File(app.cacheDir, "thumbnails"))
+    val imageLoader: ImageLoader = ThumbnailCache.newImageLoader(app,
+        AccountCalls(clients) { accounts().mapNotNull { session(it.key) } }, File(app.cacheDir, "thumbnails"))
     override val notifier: ProviderNotifier = ContentResolverNotifier(app.contentResolver)
     override val deviceName: String = DeviceInfo.name(app)
 
     val accounts: AccountRepository = AccountRepository(
-        store = accountStore, vault = tokenVault, http = http, browserLogin = BrowserLogin(http),
-        registrar = DeviceRegistrar(http), deviceName = deviceName,
+        store = accountStore, vault = tokenVault, clients = clients, browserLogin = BrowserLogin(clients),
+        registrar = DeviceRegistrar(clients), deviceName = deviceName,
         installationId = DeviceRegistrar.installationId(DeviceInfo.androidId(app)), appVersion = appVersion, scope = scope,
         onAccountsChanged = { notifier.rootsChanged() },
         onSignedIn = { key -> resumeAfterSignIn(key); foregroundSync.onAccountsChanged(accounts()) },
         onSignedOut = { key -> forgetAccount(key) },
         onRevokePending = { RevokeWorker.schedule(app) },
+        onCertificateRefused = { _, certificate ->
+            // In the app the banner says it; a worker or the Files app has no screen to ask on.
+            if (!foregroundSync.isForeground) UploadNotifications.certificateRefused(app, certificate.host)
+        },
+        onCertificateResolved = { key, accepted -> resumeAfterCertificate(key, accepted) },
     )
-    val foregroundSync: ForegroundSync = ForegroundSync(scope, accounts, sseHttp, listingCache, notifier, ready = { awaitReady() })
+    val foregroundSync: ForegroundSync = ForegroundSync(scope, accounts, listingCache, notifier, ready = { awaitReady() })
     val folderChanges: SharedFlow<FolderChange> get() = foregroundSync.changes
     val selectedAccountKey: StateFlow<String?> = combine(settings.selectedAccount, accounts.accounts) { selected, list ->
         list.firstOrNull { it.key == selected }?.key ?: list.firstOrNull()?.key
@@ -123,6 +131,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         session(accountKey)?.let { ThumbnailCache.file(app, imageLoader, it.api, accountKey, item, size) }
     override fun personalSpaceName(): String = app.getString(R.string.space_personal)
     override fun signInRequiredSummary(): String = app.getString(R.string.account_sign_in_required)
+    override fun certificateSummary(): String = app.getString(R.string.account_check_certificate)
 
     // UploadEnvironment: null only when the account is gone (a signed-out-but-known account fails with SIGNED_OUT).
     override fun uploader(accountKey: String): Uploader? = session(accountKey)?.let {
@@ -210,6 +219,17 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     private suspend fun resumeAfterSignIn(key: String) {
         uploadQueue.entries.value.filter { it.accountKey == key && it.failure == UploadFailure.SIGNED_OUT }.forEach { uploadQueue.retry(it.id) }
         if (uploadQueue.hasWork(key)) UploadScheduler.schedule(app, key)
+    }
+
+    /** Uploads waiting for the certificate go on at once instead of after their backoff; a running one is left alone. */
+    private suspend fun resumeAfterCertificate(key: String, accepted: Boolean) {
+        accounts().firstOrNull { it.key == key }?.let { UploadNotifications.certificateResolved(app, it.origin.host) }
+        val running = uploadQueue.entries.value.any { it.accountKey == key && it.status == UploadStatus.UPLOADING }
+        if (!running && uploadQueue.hasWork(key)) UploadScheduler.schedule(app, key, restart = true)
+        if (accepted) {
+            foregroundSync.restart(key)
+            publishLocalChange(FolderChange.Everything(key))
+        }
     }
 
     private suspend fun forgetAccount(key: String) {

@@ -12,14 +12,21 @@ import tech.jensk.synclet.core.api.ErrorBody
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncJson
 import tech.jensk.synclet.core.api.await
+import tech.jensk.synclet.core.tls.ServerClients
+import tech.jensk.synclet.core.tls.refusedCertificate
 
-/** "Is there a Synclet server at this origin?" – same rules as the iOS app (LoginModel.checkServer). */
-class ServerCheck(private val client: OkHttpClient) {
-    suspend fun check(origin: HttpUrl): HttpUrl = withContext(Dispatchers.IO) {
+/**
+ * "Is there a Synclet server at this origin?" – same rules as the iOS app (LoginModel.checkServer). Sends no
+ * credentials, so it is also where the user is asked about an untrusted certificate ([LoginError.UntrustedCertificate]).
+ */
+class ServerCheck(private val clients: ServerClients) {
+    /** [pin]: SHA-256 of the certificate the user accepted for [origin]. */
+    suspend fun check(origin: HttpUrl, pin: String? = null): HttpUrl = withContext(Dispatchers.IO) {
+        val client = clients.client(origin, pin)
         val host = ServerUrl.display(origin)
-        val (healthStatus, healthBody) = get(origin.newBuilder().encodedPath("/api/health").build(), origin, host)
+        val (healthStatus, healthBody) = get(client, origin.newBuilder().encodedPath("/api/health").build(), origin, host)
         if (healthStatus != 200 || !isJsonObject(healthBody)) throw LoginError.NotSynclet(host)
-        val (capStatus, capBody) = get(origin.newBuilder().encodedPath("/api/sync/v1/capabilities").build(), origin, host)
+        val (capStatus, capBody) = get(client, origin.newBuilder().encodedPath("/api/sync/v1/capabilities").build(), origin, host)
         when (capStatus) {
             200 -> if (!isJsonObject(capBody)) throw LoginError.NotSynclet(host)
             404 -> Unit                     // older Synclet without the route
@@ -32,14 +39,16 @@ class ServerCheck(private val client: OkHttpClient) {
         origin
     }
 
-    private suspend fun get(url: HttpUrl, origin: HttpUrl, host: String): Pair<Int, String> {
+    private suspend fun get(client: OkHttpClient, url: HttpUrl, origin: HttpUrl, host: String): Pair<Int, String> {
         val request = Request.Builder().url(url).header("Accept", "application/json").build()
         val response = try {
             client.newCall(request).await()
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
-            throw LoginError.Unreachable(host)
+            val refused = e.refusedCertificate() ?: throw LoginError.Unreachable(host)
+            // Of another server the request was redirected to: nothing to accept for this address.
+            throw if (refused.isOf(origin)) LoginError.UntrustedCertificate(refused) else LoginError.NotSynclet(host)
         }
         response.use {
             // A redirect to another origin is not a Synclet server *at this address*.

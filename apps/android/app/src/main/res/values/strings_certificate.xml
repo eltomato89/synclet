@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="certificate_title">Unknown certificate</string>
+    <string name="certificate_changed_title">The server’s certificate has changed</string>
+    <string name="certificate_host">This device does not trust the certificate of %1$s:</string>
+    <string name="certificate_self_signed">• It is self-signed: no certificate authority vouches for it.</string>
+    <string name="certificate_unknown_issuer">• Its issuer is not known to this device.</string>
+    <string name="certificate_wrong_name">• It was issued for a different server name.</string>
+    <string name="certificate_expired">• It has expired.</string>
+    <string name="certificate_not_yet_valid">• It is not valid yet. Check the date on this device.</string>
+    <string name="certificate_fingerprint">SHA-256 fingerprint</string>
+    <string name="certificate_previous">Accepted until now (SHA-256)</string>
+    <string name="certificate_new">New certificate (SHA-256)</string>
+    <string name="certificate_valid_until">Valid until %1$s</string>
+    <string name="certificate_compare">Compare the fingerprint with the one on your server. If you are not sure, cancel: someone could be intercepting the connection.</string>
+    <string name="certificate_changed_hint">Until you decide, nothing is transferred. Your files and waiting uploads are kept. A public Wi-Fi with a sign-in page can also cause this.</string>
+    <string name="certificate_browser_hint">Sign-in continues in the browser, which will show its own warning about this certificate.</string>
+    <string name="certificate_accept">Accept Certificate</string>
+    <string name="certificate_banner">The certificate of %1$s has changed. Sync is paused.</string>
+    <string name="certificate_review">Check</string>
+    <string name="account_check_certificate">Check Certificate</string>
+    <string name="account_not_encrypted">Connection not encrypted. Set up https on the server and sign in again.</string>
+    <string name="error_certificate">The server’s certificate is not trusted. Open Synclet to check it.</string>
+    <string name="login_error_certificate">The server’s certificate changed during the sign-in. Please start again.</string>
+</resources>

@@ -26,6 +26,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.window.core.layout.WindowSizeClass
 import tech.jensk.synclet.AppGraph
 import tech.jensk.synclet.R
+import tech.jensk.synclet.ui.accounts.CertificateProblemPane
 
 private enum class Tab(val route: Any, @StringRes val label: Int, val icon: ImageVector, val tag: String) {
     FILES(FilesRoute, R.string.nav_files, Icons.Outlined.Folder, TestTags.NAV_FILES),
@@ -60,6 +61,6 @@ fun AppScaffold(graph: AppGraph) {
             )
         }
     }) {
-        AppNavHost(graph, nav)
+        CertificateProblemPane(graph) { AppNavHost(graph, nav) }
     }
 }

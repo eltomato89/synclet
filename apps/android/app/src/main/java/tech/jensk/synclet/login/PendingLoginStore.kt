@@ -5,7 +5,11 @@ import kotlinx.serialization.Serializable
 import tech.jensk.synclet.core.api.SyncJson
 
 @Serializable
-data class PendingLogin(val origin: String, val verifier: String, val state: String, val loginHint: String? = null, val createdAt: Long)
+data class PendingLogin(
+    val origin: String, val verifier: String, val state: String, val loginHint: String? = null, val createdAt: Long,
+    /** SHA-256 of the server certificate the user accepted for this sign-in. */
+    val certificate: String? = null,
+)
 
 /** PKCE values of a running browser login, kept in `noBackupFilesDir` so a redirect into a new process still completes. */
 class PendingLoginStore(private val file: File, private val clock: () -> Long = System::currentTimeMillis) {

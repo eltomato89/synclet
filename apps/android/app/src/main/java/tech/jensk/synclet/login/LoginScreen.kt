@@ -38,7 +38,9 @@ import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import tech.jensk.synclet.R
 import tech.jensk.synclet.core.auth.LoginError
+import tech.jensk.synclet.core.tls.refusedCertificate
 import tech.jensk.synclet.ui.TestTags
+import tech.jensk.synclet.ui.components.CertificateDialog
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -58,6 +60,11 @@ fun LoginScreen(
     }
 
     LaunchedEffect(state.done) { if (state.done != null) onDone() }
+
+    state.question?.let { question ->
+        CertificateDialog(question.certificate, question.previous, changed = false,
+            onAccept = { scope.launch { vm.acceptCertificate(question)?.let(onOpenBrowser) } }, onDecline = vm::declineCertificate)
+    }
 
     Scaffold(topBar = { TopAppBar(title = { Text(stringResource(R.string.login_title)) }) }) { padding ->
         Column(
@@ -93,7 +100,7 @@ fun LoginScreen(
 }
 
 @Composable
-private fun errorText(e: Throwable): String = when (e) {
+private fun errorText(e: Throwable): String = if (e.refusedCertificate() != null) stringResource(R.string.login_error_certificate) else when (e) {
     is LoginError.InvalidAddress -> stringResource(R.string.login_error_invalid_address)
     is LoginError.InsecureAddress -> stringResource(R.string.login_error_insecure)
     is LoginError.NotSynclet -> stringResource(R.string.login_error_not_synclet, e.host)

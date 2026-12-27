@@ -70,6 +70,7 @@ class FakeProviderEnvironment(server: MockWebServer, val dir: File) : ProviderEn
     override suspend fun thumbnailFile(accountKey: String, item: SyncItem, size: Int): File? = null
     override fun personalSpaceName(): String = "My Files"
     override fun signInRequiredSummary(): String = "Sign In Again"
+    override fun certificateSummary(): String = "Check Certificate"
 }
 
 fun ids(c: Cursor): List<String> = column(c, Document.COLUMN_DOCUMENT_ID)

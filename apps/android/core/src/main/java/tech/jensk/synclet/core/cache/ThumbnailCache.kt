@@ -11,7 +11,7 @@ import coil3.request.CachePolicy
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import java.io.File
-import okhttp3.OkHttpClient
+import okhttp3.Call
 import okio.Path.Companion.toOkioPath
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncItem
@@ -22,9 +22,10 @@ import tech.jensk.synclet.core.api.shortKey
  * thumbnailKey (folder mosaics), so a changed picture always has a new key (Spec-Klärung 11).
  */
 object ThumbnailCache {
-    fun newImageLoader(context: Context, client: OkHttpClient, dir: File, maxBytes: Long = 200L shl 20): ImageLoader =
+    /** [calls] decides per request which account's client loads it. */
+    fun newImageLoader(context: Context, calls: Call.Factory, dir: File, maxBytes: Long = 200L shl 20): ImageLoader =
         ImageLoader.Builder(context)
-            .components { add(OkHttpNetworkFetcherFactory(callFactory = { client })) }
+            .components { add(OkHttpNetworkFetcherFactory(callFactory = { calls })) }
             .diskCache { DiskCache.Builder().directory(dir.toOkioPath()).maxSizeBytes(maxBytes).build() }
             .memoryCache { MemoryCache.Builder().maxSizePercent(context, 0.15).build() }
             .build()

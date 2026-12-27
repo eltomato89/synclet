@@ -1,5 +1,10 @@
 package tech.jensk.synclet.login
 
+import tech.jensk.synclet.core.tls.refusedCertificate
+import tech.jensk.synclet.core.tls.ServerCertificate
+import org.junit.Assert.assertNull
+import okhttp3.tls.HeldCertificate
+import okhttp3.tls.HandshakeCertificates
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import java.io.File
 import javax.crypto.KeyGenerator
@@ -34,6 +39,7 @@ import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
 import tech.jensk.synclet.core.auth.LoginError
 import tech.jensk.synclet.core.auth.ServerCheck
+import tech.jensk.synclet.core.tls.ServerClients
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class LoginViewModelTest {
@@ -48,8 +54,8 @@ class LoginViewModelTest {
         server.start()
         val vault = TokenVault(PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(tmp.root, "t.preferences_pb") }),
             SoftwareTokenCrypto(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()))
-        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, OkHttpClient(),
-            BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()), deviceName = "Pixel 9", installationId = null,
+        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, ServerClients(OkHttpClient()),
+            BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())), deviceName = "Pixel 9", installationId = null,
             appVersion = "0.1.5", scope = scope)
         runBlocking { accounts.load() }
     }
@@ -60,7 +66,7 @@ class LoginViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun viewModel(ready: suspend () -> Unit = {}) = LoginViewModel(ServerCheck(OkHttpClient()), BrowserLogin(OkHttpClient()),
+    private fun viewModel(ready: suspend () -> Unit = {}) = LoginViewModel(ServerCheck(ServerClients(OkHttpClient())), BrowserLogin(ServerClients(OkHttpClient())),
         accounts, PendingLoginStore(pendingFile), allowHttp = true, ready = ready)
 
     private fun json(body: String, code: Int = 200) =
@@ -150,5 +156,63 @@ class LoginViewModelTest {
     @Test fun onlyTheInternalComponentMayPrefillTheScreen() {
         assertTrue(LoginActivity.takesExtras(LoginActivity::class.java.name))
         for (other in listOf("tech.jensk.synclet.login.LoginRedirect", "", null)) assertTrue(!LoginActivity.takesExtras(other))
+    }
+
+    private fun tls(certificate: HeldCertificate, port: Int = 0) = MockWebServer().apply {
+        useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
+        start(port)
+    }
+    private fun selfSigned() = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
+
+    @Test fun aSelfSignedServerIsAcceptedOnceAndItsCertificateStaysWithTheSignIn() = runBlocking {
+        val certificate = selfSigned()
+        val sha256 = ServerCertificate.fingerprint(certificate.certificate)
+        val tls = tls(certificate)
+        try {
+            val vm = viewModel()
+            assertNull(vm.prepare("localhost:${tls.port}", null))
+            val question = vm.state.value.question!!
+            assertEquals(sha256, question.certificate.sha256)
+            assertNull(question.previous)
+            assertEquals(0, tls.requestCount)
+            assertTrue(!pendingFile.exists())
+            vm.declineCertificate()
+            assertEquals(LoginViewModel.State(), vm.state.value)
+
+            tls.enqueue(MockResponse().setBody("{}")); tls.enqueue(MockResponse().setResponseCode(404))
+            assertEquals("https", vm.acceptCertificate(question)!!.scheme)
+            val pending = SyncJson.decodeFromString(PendingLogin.serializer(), pendingFile.readText())
+            assertEquals(sha256, pending.certificate)
+            repeat(2) { assertNull(tls.takeRequest().getHeader("Authorization")) }
+
+            tls.enqueue(MockResponse().setBody("""{"accessToken":"jwt","refreshToken":"syr_x","user":{"id":"u1","username":"jens","displayName":"Jens","role":"admin"}}"""))
+            tls.enqueue(MockResponse().setResponseCode(201).setBody("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}"""))
+            tls.enqueue(MockResponse().setBody(accountJson)); tls.enqueue(MockResponse().setResponseCode(204))
+            viewModel().complete("synclet://oauth?code=c1&state=${pending.state}")
+            assertEquals(sha256, withTimeout(5_000) { accounts.accounts.first { it.isNotEmpty() } }.single().pinnedCertificate)
+
+            // Signing in again to this account does not ask again; to another account of the server it does.
+            tls.enqueue(MockResponse().setBody("{}")); tls.enqueue(MockResponse().setResponseCode(404))
+            assertNotNull(vm.prepare("localhost:${tls.port}", "jens"))
+            assertNull(vm.prepare("localhost:${tls.port}", "other"))
+            assertNotNull(vm.state.value.question)
+        } finally {
+            tls.shutdown()
+        }
+    }
+
+    @Test fun aCertificateThatChangesDuringTheSignInStopsBeforeTheCodeIsSent() = runBlocking {
+        val tls = tls(selfSigned())
+        try {
+            PendingLoginStore(pendingFile).save(PendingLogin("https://localhost:${tls.port}/", "v".repeat(43), "st1", null,
+                System.currentTimeMillis(), certificate = ServerCertificate.fingerprint(selfSigned().certificate)))
+            val vm = viewModel()
+            vm.complete("synclet://oauth?code=c1&state=st1")
+            val state = withTimeout(5_000) { vm.state.first { it.error != null } }
+            assertNotNull(state.error!!.refusedCertificate())
+            assertEquals(0, tls.requestCount)
+        } finally {
+            tls.shutdown()
+        }
     }
 }

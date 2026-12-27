@@ -17,7 +17,7 @@ Sign-in happens in the browser (Custom Tab) on your own server, so SSO works; th
 
 Two Gradle modules:
 
-- `:core` (Android library, no UI): `core/account` (accounts, token vault), `core/api` (sync API client, tus), `core/auth` (browser login), `core/cache` (listing and file cache), `core/events` (live event stream), `core/layout` (spaces and document IDs), `core/upload` (upload queue and worker logic).
+- `:core` (Android library, no UI): `core/tls` (the only source of HTTP clients: system validation, or exactly the certificate the user accepted for that host and port), `core/account` (accounts, token vault), `core/api` (sync API client, tus), `core/auth` (browser login), `core/cache` (listing and file cache), `core/events` (live event stream), `core/layout` (spaces and document IDs), `core/upload` (upload queue and worker logic).
 - `:app` (application): `ui/*` (Compose screens: accounts, browser, preview, recent, search, trash, uploads, settings, share links, more), `login` (browser sign-in), `provider` (DocumentsProvider), `share` (share target), `sync` (live updates while the app is in the foreground, late revocation of signed-out devices), plus `AppGraph`, the hand-wired dependency container that `SyncletApp` creates once.
 
 ## Build
@@ -69,8 +69,9 @@ Run on a phone and a tablet before a release. Each step lists the expected resul
 11. **Sign out:** sign out. Expected: the root disappears from the Files app and the account's uploads and caches are deleted. Repeat in airplane mode. Expected: signed out at once; after going online the device disappears from the server's device list.
 12. **Live updates:** change a file on the web with the app in the foreground. Expected: the view updates within seconds. With the app in the background, the Files app shows the change when opened.
 13. **Tablet (600 dp or wider):** Expected: navigation rail, list on the left, preview on the right.
-14. **Themes and languages:** switch light/dark and German/English. Expected: all screens follow.
-15. **Preview:** photo (zoom, swipe), video, PDF, text, "Open With…", "Save to Downloads", "Share Link". Expected: each works and the shared link is an absolute URL.
+14. **Self-signed certificate:** sign in to a server with a self-signed certificate. Expected: one dialog with the fingerprint, "Cancel" as the prominent button; after accepting, the browser shows its own warning and the sign-in completes; files, thumbnails, uploads and live updates work. Replace the certificate on the server, queue an upload and save a file from another app. Expected: a notification or banner that the certificate has changed, nothing is transferred and nothing is lost; after "Check" and accepting, the uploads continue.
+15. **Themes and languages:** switch light/dark and German/English. Expected: all screens follow.
+16. **Preview:** photo (zoom, swipe), video, PDF, text, "Open With…", "Save to Downloads", "Share Link". Expected: each works and the shared link is an absolute URL.
 
 ## Release
 
@@ -110,4 +111,4 @@ Permission justifications:
 - An edit whose upload failed stays the file's content on this device: other apps see it with a "Not uploaded" note until you retry or discard it under **More → Uploads**.
 - Third-party apps decide when they save: an edit is uploaded when the other app closes the file. If that app crashes, or hands the file over in a way that hides the close (`detachFd()`), the edit is kept under **More → Uploads**; "Try Again" uploads it as a separate copy. Edits interrupted by the end of the Synclet process are uploaded at the next start, as a separate copy unless the other app had closed the file.
 - Android 15 limits `dataSync` foreground services in time; the upload resumes (tus) when the system stops it.
-- Self-signed certificates are not supported in release builds (system CAs only).
+- Self-signed certificates have to be accepted by fingerprint in the app and once more in the browser during sign-in; without the browser's consent there is no sign-in ([docs](../../docs/apps.md#android-client)).

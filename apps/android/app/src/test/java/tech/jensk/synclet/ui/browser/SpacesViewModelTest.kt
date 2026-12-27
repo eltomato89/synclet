@@ -32,6 +32,7 @@ import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
 import tech.jensk.synclet.core.events.FolderChange
 import tech.jensk.synclet.testing.MainDispatcherRule
+import tech.jensk.synclet.core.tls.ServerClients
 
 class SpacesViewModelTest {
     @get:Rule val main = MainDispatcherRule()
@@ -66,8 +67,8 @@ class SpacesViewModelTest {
         server.start()
         val vault = TokenVault(PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(tmp.root, "t.preferences_pb") }),
             SoftwareTokenCrypto(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()))
-        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, OkHttpClient(),
-            BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()), deviceName = "Pixel 9", installationId = null,
+        accounts = AccountRepository(AccountStore(File(tmp.root, "accounts.json")), vault, ServerClients(OkHttpClient()),
+            BrowserLogin(ServerClients(OkHttpClient())), DeviceRegistrar(ServerClients(OkHttpClient())), deviceName = "Pixel 9", installationId = null,
             appVersion = "0.1.5", scope = scope)
         runBlocking { accounts.load(); accounts.addWithDeviceToken(server.url("/"), "syd_a") }
     }

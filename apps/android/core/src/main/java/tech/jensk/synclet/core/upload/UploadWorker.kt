@@ -70,6 +70,12 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                         return Result.retry()
                     }
                 }
+                UploadOutcome.CertificateRefused -> {
+                    // The user decides in the app, which then restarts this work. Until then only probes, in case the
+                    // server gets a trusted certificate: a refused handshake sends nothing.
+                    queue.release(entry.id)
+                    return Result.retry()
+                }
                 UploadOutcome.Removed -> Unit
             }
         }

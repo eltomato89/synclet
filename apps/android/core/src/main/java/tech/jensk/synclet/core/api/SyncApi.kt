@@ -21,7 +21,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 /** Sync API v1 client of one account (SYNC_API.md). Every call needs a token from [tokens]. */
-class SyncApi(val origin: HttpUrl, val client: OkHttpClient, val tokens: TokenSource) {
+class SyncApi(val origin: HttpUrl, val tokens: TokenSource, private val clientOf: () -> OkHttpClient) {
+    constructor(origin: HttpUrl, client: OkHttpClient, tokens: TokenSource) : this(origin, tokens, { client })
+
+    /** Ask for it per request: it changes when the user accepts a new certificate of the server. */
+    val client: OkHttpClient get() = clientOf()
 
     fun apiUrl(vararg segments: String): HttpUrl.Builder {
         val builder = origin.newBuilder().encodedPath("/").query(null).fragment(null).addPathSegment("api")
