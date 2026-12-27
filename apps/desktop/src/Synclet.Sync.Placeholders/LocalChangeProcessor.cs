@@ -56,6 +56,11 @@ public sealed class LocalChangeProcessor : IDisposable
     public static readonly TimeSpan DeleteGrace = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(30);
     /// <summary>
+    /// More tracked items of one space than this missing at startup are not taken for the user's deletes (a restored
+    /// profile or backup without the online-only files looks the same): they are restored and reported.
+    /// </summary>
+    public const int MassDeleteLimit = 50;
+    /// <summary>
     /// How long a tracked file renamed to a scratch name counts as a save in progress. Then a name the server accepts
     /// is a real rename; one it refuses is reported (the file is not deleted on the server).
     /// </summary>
@@ -228,7 +233,11 @@ public sealed class LocalChangeProcessor : IDisposable
     /// Compares disk and <see cref="LocalState"/> (at startup, after being offline): every stored entry and every
     /// local item (not inside folders that were never populated) is evaluated in one round, right away.
     /// </summary>
-    public Task ScanAsync()
+    /// <param name="afterStart">
+    /// The app was not running: more than <see cref="MassDeleteLimit"/> missing items of a space are restored, not deleted
+    /// on the server. False when only events were lost while it ran: then what is missing was deleted by the user.
+    /// </param>
+    public Task ScanAsync(bool afterStart = true)
     {
         var paths = _engine.Locked(() =>
         {
@@ -237,8 +246,37 @@ public sealed class LocalChangeProcessor : IDisposable
             CollectDisk("", set);
             return set;
         });
+        if (afterStart) RestoreMassDeletes(paths);
         lock (_gate) _touched.UnionWith(paths);
         return Kick();
+    }
+
+    /// <summary>Takes the missing items of spaces that miss too many of them out of <paramref name="scan"/> and restores them.</summary>
+    private void RestoreMassDeletes(HashSet<string> scan)
+    {
+        var lost = _engine.Locked(() => _state.Children("")
+            .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(IsLost).ToList()))
+            .Where(space => space.Missing.Count > MassDeleteLimit).ToList());
+        foreach (var (space, missing) in lost)
+        {
+            var paths = missing.Select(e => e.Path).ToHashSet(StringComparer.Ordinal);
+            scan.ExceptWith(paths);
+            Enqueue(() =>
+            {
+                // A restored folder is listed again when it is opened: only the topmost missing items are needed.
+                foreach (var e in missing.Where(e => !paths.Contains(RelPath.Parent(e.Path)))) _engine.RestoreDeleted(e.Path, e.ItemId!);
+                Report(space, LocalProblemCodes.MassDeleteStopped);
+                return Task.CompletedTask;
+            });
+        }
+
+        bool IsLost(StateEntry e)
+        {
+            if (e.ItemId is null || _fs.GetEntry(e.Path) is not null || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
+            for (var p = e.Path; p.Length > 0; p = RelPath.Parent(p))
+                if (Witnessed(p) is not null) return false; // deleted since the start, by the user
+            return true;
+        }
     }
 
     /// <summary>Completes when the rounds and completions queued so far are done.</summary>

@@ -108,6 +108,7 @@ public sealed class LocalState : IDisposable
               version INTEGER NULL, etag TEXT NOT NULL, content_etag TEXT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
               stamps_known INTEGER NOT NULL, keep_local_name INTEGER NOT NULL, deleted INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS spaces_state(space_id TEXT PRIMARY KEY, read_only INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS flags(name TEXT PRIMARY KEY);
             """);
     }
 
@@ -385,6 +386,26 @@ public sealed class LocalState : IDisposable
         foreach (var id in stored.Where(id => !spaceIds.Contains(id)))
             Exec("DELETE FROM spaces_state WHERE space_id=$s", ("$s", id));
     });
+
+    // ----- rebuild -----
+
+    /// <summary>
+    /// The sync root was (or is about to be) unregistered: its online-only files were removed and its placeholders may be
+    /// regular items, so what is missing on disk was not deleted by the user. Set before the sync root is cleaned up or
+    /// registered again; <see cref="PlaceholderEngine.RefreshSpaces"/> then brings the missing items back and clears it.
+    /// </summary>
+    public bool RebuildPending
+    {
+        get
+        {
+            lock (_gate)
+            {
+                using var cmd = Cmd("SELECT 1 FROM flags WHERE name='rebuild'", []);
+                return cmd.ExecuteScalar() is not null;
+            }
+        }
+        set => Exec(value ? "INSERT OR IGNORE INTO flags(name) VALUES('rebuild')" : "DELETE FROM flags WHERE name='rebuild'");
+    }
 
     // ----- infrastructure -----
 

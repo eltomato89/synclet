@@ -75,6 +75,12 @@ public interface IPlaceholderProvider
         return true;
     }
 
+    /// <summary>
+    /// The folder's children are asked for (again) when it is opened next. The default suits simulations, which do not
+    /// track that themselves.
+    /// </summary>
+    void MarkNotPopulated(string path) { }
+
     /// <summary>Sets or clears the read-only state of a file or folder.</summary>
     void SetReadOnly(string path, bool readOnly);
 

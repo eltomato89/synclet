@@ -1424,6 +1424,102 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal(4, _actions.Calls.Count);
     }
 
+    [Fact]
+    public async Task Root_registered_again_restores_missing_items_and_deletes_nothing_on_the_server()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(Folder("d2", Root, "Archiv")); // never opened
+        Add(File("f1", "d1", "online.txt"));
+        Add(File("f2", "d1", "lokal.txt"));
+        Add(File("f3", "d1", "geändert.txt"));
+        Start();
+        Open("d1");
+        _fs.ReadText($"{Top}/Docs/lokal.txt"); // downloaded
+        // Uninstalled with the sign-in kept: online-only files and folders without content are gone, the rest is regular.
+        _fs.UserDelete($"{Top}/Docs/online.txt");
+        _fs.UserDelete($"{Top}/Archiv");
+        _fs.Find($"{Top}/Docs")!.PlaceholderId = null;
+        _fs.Find($"{Top}/Docs/lokal.txt")!.PlaceholderId = null;
+        _fs.Find($"{Top}/Docs/geändert.txt")!.PlaceholderId = null;
+        _fs.UserWrite($"{Top}/Docs/geändert.txt", "offline geändert");
+        _state.RebuildPending = true;
+
+        Restart();
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        Assert.Equal([$"Upload {Top}/Docs/geändert.txt f3 v1"], _actions.Calls);
+        var online = _fs.Find($"{Top}/Docs/online.txt")!;
+        Assert.Equal(("f1", false, true), (online.PlaceholderId, online.Hydrated, online.InSync));
+        Assert.Equal("d2", _fs.Find($"{Top}/Archiv")!.PlaceholderId);
+        Assert.False(_state.GetByItem("d2")!.Populated);
+        Assert.Equal("d1", _fs.Find($"{Top}/Docs")!.PlaceholderId);
+        Assert.Equal("f2", _fs.Find($"{Top}/Docs/lokal.txt")!.PlaceholderId);
+        Assert.Null(_fs.Find($"{Top}/Docs/geändert.txt")!.PlaceholderId); // converted by its upload
+        Assert.False(_state.RebuildPending);
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Root_registered_again_restores_a_missing_space_folder()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _fs.UserDelete(Top);
+        _state.RebuildPending = true;
+
+        Restart();
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Equal(Root, _fs.Find(Top)!.PlaceholderId);
+        Open(Root);
+        Assert.Equal("f1", _fs.Find($"{Top}/a.txt")!.PlaceholderId);
+        Assert.Empty(_problems);
+    }
+
+    [Theory]
+    [InlineData(LocalChangeProcessor.MassDeleteLimit, false)]
+    [InlineData(LocalChangeProcessor.MassDeleteLimit + 1, true)]
+    public async Task Startup_scan_restores_instead_of_deleting_very_many_items(int missing, bool restored)
+    {
+        Add(Folder("d1", Root, "Docs"));
+        for (var i = 1; i < missing; i++) Add(File($"f{i}", "d1", $"{i}.txt"));
+        Add(File("other", Root, "bleibt.txt"));
+        Start();
+        Open("d1");
+        _fs.UserDelete($"{Top}/Docs"); // the folder and its files
+
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        if (!restored)
+        {
+            Assert.Equal(["Delete d1"], _actions.Calls);
+            Assert.Empty(_problems);
+            return;
+        }
+        Assert.Empty(_actions.Calls);
+        Assert.Equal("d1", _fs.Find($"{Top}/Docs")!.PlaceholderId);
+        Assert.Equal([new LocalProblem(Top, LocalProblemCodes.MassDeleteStopped)], _problems);
+    }
+
+    [Fact]
+    public async Task Scan_after_lost_events_sends_very_many_deletes()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        for (var i = 0; i <= LocalChangeProcessor.MassDeleteLimit; i++) Add(File($"f{i}", "d1", $"{i}.txt"));
+        Start();
+        Open("d1");
+        _fs.UserDelete($"{Top}/Docs"); // by the user, while the app runs; the watcher lost the events
+
+        await _processor.ScanAsync(afterStart: false);
+        await Settle(10);
+
+        Assert.Equal(["Delete d1"], _actions.Calls);
+    }
+
     // ----- echoes -----
 
     [Fact]

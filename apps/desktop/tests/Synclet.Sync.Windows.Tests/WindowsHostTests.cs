@@ -334,6 +334,34 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Reinstall_with_kept_state_restores_the_removed_stubs_and_deletes_nothing()
+    {
+        RequireWindows();
+        var stub = _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        var hydrated = _server.AddFile(SyncIds.PersonalRoot, "hydrated.txt", "downloaded");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "never-opened");
+        var inside = _server.AddFile(folder.Id, "inside.txt", "only online too");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.Hash(Local(Personal, "hydrated.txt"));
+        await _host!.StopAsync();
+        SyncRootCleanup.Run(Root, dryRun: false, _log);
+        SyncRootRegistrar.Unregister(Id, Root, deleteFolder: false, _log);
+        Assert.False(File.Exists(Local(Personal, "stub.txt")));
+
+        await StartAsync();
+        await Eventually(() => File.Exists(Local(Personal, "stub.txt")));
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        foreach (var id in new[] { stub.Id, hydrated.Id, folder.Id, inside.Id }) Assert.True(_api.Locked(() => _server.Exists(id)));
+        Assert.True(IsDehydrated(Local(Personal, "stub.txt")));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("only online")), Reader.Hash(Local(Personal, "stub.txt")));
+        Assert.True(_host.Placeholders.IsPlaceholder($"{Personal}/hydrated.txt"));
+        Assert.Equal(["inside.txt"], Reader.List(Local(Personal, "never-opened")));
+        Assert.Empty(Problems());
+    }
+
+    [Fact]
     public async Task Cleanup_removes_read_only_stubs_and_the_dry_run_counts_the_same()
     {
         RequireWindows();

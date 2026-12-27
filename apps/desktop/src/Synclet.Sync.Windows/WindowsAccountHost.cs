@@ -35,6 +35,9 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// <summary>Fallback device name for conflict copies.</summary>
     public const string FallbackDevice = "Windows";
 
+    /// <summary>The engine's state (<see cref="LocalState"/>) in the account's state directory.</summary>
+    public const string StateFile = "placeholders.db";
+
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
 
     private readonly ITokenVault _vault;
@@ -122,7 +125,7 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
     private void OnEventsLost()
     {
-        Background(Processor.ScanAsync);
+        Background(() => Processor.ScanAsync(afterStart: false));
         Pins.RescanAll(); // pin attribute changes were lost too
     }
 
@@ -187,13 +190,6 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             ?? throw new InvalidOperationException($"No device token stored for {account.Slug}@{account.Origin.Host}.");
         var root = paths.SyncRootPath(account);
         var id = SyncRootRegistrar.SyncRootId(AccountStore.Key16(account.Key));
-        if (!SyncRootRegistrar.IsRegistered(id, root))
-        {
-            await SyncRootRegistrar.RegisterAsync(new SyncRootSettings(id, root, AppPaths.SyncRootName(account), paths.IconPath,
-                paths.Version)).ConfigureAwait(false);
-            log.Info($"Sync root registered: {root}");
-        }
-
         var dir = paths.AccountDirectory(account);
         SyncStateDb? db = null;
         LocalState? state = null;
@@ -201,13 +197,21 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         try
         {
             db = SyncStateDb.Open(Path.Combine(dir, "sync.db"));
-            state = LocalState.Open(Path.Combine(dir, "placeholders.db"));
+            state = LocalState.Open(Path.Combine(dir, StateFile));
+            if (!SyncRootRegistrar.IsRegistered(id, root))
+            {
+                // Stored first: a stop in between must not leave a registered root whose missing items look deleted.
+                state.RebuildPending = true;
+                await SyncRootRegistrar.RegisterAsync(new SyncRootSettings(id, root, AppPaths.SyncRootName(account), paths.IconPath,
+                    paths.Version)).ConfigureAwait(false);
+                log.Info($"Sync root registered: {root}");
+            }
             host = new WindowsAccountHost(account, vault, paths, log, root, id, db, state, factory, token, applyRetryDelays);
             host.Provider.Connect();
             host._watcher.Start();
-            host.Engine.RefreshSpaces(); // the spaces known from the last run
+            host.Engine.RefreshSpaces(); // the spaces known from the last run; after a new registration also the items
             await host.Runtime.StartAsync(ct).ConfigureAwait(false);
-            host.Background(host.Processor.ScanAsync);
+            host.Background(() => host.Processor.ScanAsync());
             log.Info($"Account started: {account.Slug}@{account.Origin.Host}");
             return host;
         }

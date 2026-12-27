@@ -68,7 +68,7 @@ machine (`winget install JRSoftware.InnoSetup`; `build.ps1` finds `ISCC.exe` per
 
 Uninstall quits the running app through its own switch (`Synclet.exe --quit`, by the app's per-user mutex, never by process
 name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: files that were only
-online are removed, they stay on the server; files with local content stay as normal files; `--dry-run` only counts) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). The cleanup never leaves the sync folder
+online are removed, they stay on the server and come back as online-only files after a reinstall with the sign-in kept; files with local content stay as normal files; `--dry-run` only counts) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). The cleanup never leaves the sync folder
 (junctions and symbolic links inside it are not entered).
 If the app does not quit, the uninstall aborts before anything is touched. An update over a running app restarts it (also
 silently). A silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
