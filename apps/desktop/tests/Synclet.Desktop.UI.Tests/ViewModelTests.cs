@@ -8,6 +8,7 @@ using Synclet.Sync.Core.Hosting;
 
 namespace Synclet.Desktop.UI.Tests;
 
+[Collection("Strings")]
 public class ViewModelTests
 {
     private static readonly Uri Origin = new("https://files.example.com/");
