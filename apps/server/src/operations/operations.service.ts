@@ -11,7 +11,7 @@ import { ItemStore } from '../journal/item-store';
 import { PrismaService } from '../prisma/prisma.service';
 import { ItemResolver, type Resolved } from '../sync/item-resolver';
 import { ROOT_ID, spaceRootId, toSyncId } from '../sync/sync-ids';
-import { ACTIVE_STATUSES, serializeOperation, type StoredConflict, subtreeSize } from './operation-types';
+import { ACTIVE_STATUSES, serializeOperation, type StoredConflict, subtreeSize, withoutNested } from './operation-types';
 import { OperationsRunner } from './operations.runner';
 
 export const MAX_OPERATION_ITEMS = 10_000;
@@ -51,13 +51,7 @@ export class OperationsService {
       sources.push(r as Source);
     }
     // A source inside another source folder would be handled twice (copied twice, moved out of the copy).
-    const folders = new Set(sources.filter((s) => s.item.type === 'folder').map((s) => `${s.space.id}:${s.item.path}`));
-    for (const s of sources) {
-      for (let p = s.item.path, i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/')) {
-        p = p.slice(0, i);
-        if (folders.has(`${s.space.id}:${p}`)) throw new SyncError('invalid_request', 'an item is inside another selected folder');
-      }
-    }
+    if (withoutNested(sources).length < sources.length) throw new SyncError('invalid_request', 'an item is inside another selected folder');
     let target: Resolved | null = null;
     if (body.targetId !== undefined) {
       target = await this.resolver.resolve(user, body.targetId, 'write');

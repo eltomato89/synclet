@@ -2,6 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { randomBytes } from 'node:crypto';
 
 export const ZIP_TICKET_TTL_MS = 120_000;
+/** Unused tickets kept per user (each holds up to 10 000 ids); a further one replaces the oldest. */
+export const MAX_ZIP_TICKETS_PER_USER = 20;
 
 interface Ticket { userId: string; itemIds: string[]; expiresAt: number }
 
@@ -16,6 +18,8 @@ export class ZipTickets {
   issue(userId: string, itemIds: string[]): { token: string; expiresAt: Date } {
     const now = Date.now();
     for (const [k, t] of this.tickets) if (t.expiresAt <= now) this.tickets.delete(k);
+    const mine = [...this.tickets].filter(([, t]) => t.userId === userId); // oldest first
+    for (const [k] of mine.slice(0, Math.max(0, mine.length + 1 - MAX_ZIP_TICKETS_PER_USER))) this.tickets.delete(k);
     const token = randomBytes(24).toString('base64url');
     const expiresAt = now + ZIP_TICKET_TTL_MS;
     this.tickets.set(token, { userId, itemIds, expiresAt });

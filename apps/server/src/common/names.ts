@@ -14,6 +14,9 @@ const IGNORED_PATTERNS = [
   /^\._/, /^~\$/, /^~WRL.*\.tmp$/i, /^\.~lock\..*#$/, /^\.synclet-tmp-[A-Za-z0-9]+$/, /^\.synclet-trash-[A-Za-z0-9-]+$/,
 ];
 
+/** Longest entry name of the common file systems, in UTF-8 bytes. */
+const MAX_NAME_BYTES = 255;
+
 export type NameError = 'empty' | 'forbidden_char' | 'trailing' | 'reserved' | 'too_long' | 'ignored';
 
 export function nameKey(name: string): string {
@@ -43,7 +46,7 @@ export function validateName(name: string): NameError | null {
   if (FORBIDDEN.test(name)) return 'forbidden_char';
   if (/[ .]$/.test(name)) return 'trailing';
   if (RESERVED.test(name)) return 'reserved';
-  if (Buffer.byteLength(name.normalize('NFC'), 'utf8') > 255) return 'too_long';
+  if (Buffer.byteLength(name.normalize('NFC'), 'utf8') > MAX_NAME_BYTES) return 'too_long';
   if (isIgnored(name)) return 'ignored';
   return null;
 }
@@ -54,10 +57,17 @@ export function splitExt(name: string): { base: string; ext: string } {
   return { base: name.slice(0, i), ext: name.slice(i) };
 }
 
+/** "a.txt" → "a (2).txt"; the base is shortened (by whole characters) where the result would be too long. */
 export function withSuffix(name: string, n: number, isFolder: boolean): string {
-  if (isFolder) return `${name} (${n})`;
-  const { base, ext } = splitExt(name);
-  return `${base} (${n})${ext}`;
+  const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+  const suffix = ` (${n})`;
+  let { base, ext } = isFolder ? { base: name, ext: '' } : splitExt(name);
+  // No room for even one character (up to 4 bytes) of the base: such an "extension" is part of the name.
+  if (bytes(suffix + ext) > MAX_NAME_BYTES - 4) { base = name; ext = ''; }
+  const chars = Array.from(base);
+  let over = bytes(base + suffix + ext) - MAX_NAME_BYTES;
+  while (over > 0 && chars.length > 1) over -= bytes(chars.pop()!);
+  return `${chars.join('')}${suffix}${ext}`;
 }
 
 export function freeName(desired: string, takenKeys: Set<string>, isFolder: boolean): string {

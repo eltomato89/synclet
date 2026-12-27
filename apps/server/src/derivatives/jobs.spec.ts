@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readdir, readFile, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
-import { createTestApp, createTestUser, TestContext } from '../../test/context';
+import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
 import type { IndexUser } from '../common/types';
 import { statEntry } from '../files/fs-ops';
 import { nameKey } from '../common/names';
@@ -134,6 +134,31 @@ describe('derivative worker (DB)', () => {
       await addFile('big.jpg', Buffer.alloc(2048, 1), { hash: true });
       jobs = new JobsService(ctx.prisma, { ...ctx.config, previewMaxBytes: 1024 });
       expect(await jobs.enqueueMissing()).toBe(0);
+    });
+
+    it('leaves files of unavailable spaces alone: not hashed, not enqueued, no claim in front of others', async () => {
+      const team = await createTestSpace(ctx, 'Weg');
+      const teamFile = (n: number, contentHash: string | null) => ctx.prisma.item.create({
+        data: { spaceId: team.id, parentId: null, type: 'file', name: `${n}.png`, nameKey: `${n}.png`, path: `${n}.png`, size: 1n, mtime: new Date(), contentHash },
+      });
+      await teamFile(1, null);
+      await teamFile(2, fakeSha('a'));
+      expect(await jobs.enqueueMissing()).toBe(1); // queued while the space was there
+      await ctx.prisma.space.update({ where: { id: team.id }, data: { status: 'missing' } });
+      await teamFile(3, fakeSha('b'));
+      expect(await jobs.enqueueMissing()).toBe(0);
+      expect(await hash.hashMissing()).toBe(0);
+      expect(hash.skippedCount).toBe(0);
+      expect(await jobs.claim('thumb', 5)).toEqual([]);
+      // The same content in an available space is processed.
+      const mine = await addFile('mine.png', { fixture: 'sample.png' }, { hash: true });
+      await ctx.prisma.item.updateMany({ where: { spaceId: team.id, name: '2.png' }, data: { contentHash: mine.contentHash } });
+      await jobs.enqueueMissing();
+      expect((await jobs.claim('thumb', 5)).map((j) => j.sha)).toEqual(expect.arrayContaining([mine.contentHash]));
+      expect((await jobs.sourceFor(mine.contentHash!))?.name).toBe('mine.png');
+      // Back again: everything is picked up.
+      await ctx.prisma.space.update({ where: { id: team.id }, data: { status: 'available' } });
+      expect(await jobs.enqueueMissing()).toBe(1);
     });
 
     it('two concurrent claimers never get the same job', async () => {

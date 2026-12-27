@@ -59,6 +59,23 @@ describe('names', () => {
     expect(withSuffix('v1.2', 3, true)).toBe('v1.2 (3)');
   });
 
+  it('a suffixed name never exceeds 255 bytes; the base gives way, whole characters at a time', () => {
+    const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+    expect(withSuffix(`${'a'.repeat(251)}.txt`, 2, false)).toBe(`${'a'.repeat(247)} (2).txt`);
+    expect(withSuffix('a'.repeat(255), 10, true)).toBe(`${'a'.repeat(250)} (10)`);
+    const emoji = withSuffix(`${'🚀'.repeat(62)}.pdf`, 2, false);
+    expect(emoji).toBe(`${'🚀'.repeat(61)} (2).pdf`);
+    // An "extension" that leaves no room for a base is part of the name.
+    const longExt = withSuffix(`a.${'x'.repeat(253)}`, 2, false);
+    expect(longExt).toBe(`a.${'x'.repeat(249)} (2)`);
+    for (const n of [emoji, longExt]) expect(bytes(n)).toBeLessThanOrEqual(255);
+    const full = `${'ü'.repeat(125)}.txt`;
+    const second = freeName(full, new Set([nameKey(full)]), false);
+    const third = freeName(full, new Set([nameKey(full), nameKey(second)]), false);
+    expect(new Set([full, second, third]).size).toBe(3);
+    for (const n of [second, third]) expect(validateName(n)).toBeNull();
+  });
+
   it('freeName returns the first free variant', () => {
     expect(freeName('a.txt', new Set(['a.txt', 'a (2).txt']), false)).toBe('a (3).txt');
     expect(freeName('new', new Set(), true)).toBe('new');

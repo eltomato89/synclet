@@ -30,6 +30,12 @@ const errno = (e: unknown) => (e as NodeJS.ErrnoException)?.code;
 const isEexist = (e: unknown) => errno(e) === 'EEXIST';
 /** commitSpaceMove: the spaces are on different file systems, nothing was changed. */
 const CROSS_DEVICE = Symbol('cross-device');
+/** Rolls a rename between spaces back when they turn out to be on different file systems. */
+class CrossDeviceError extends Error {}
+/** An entry vacated for the trash, until the transaction commits (queueTrash) or rolls back (unstage). */
+interface StagedTrash { trashId: string; staging: string; from: string; storePath: string }
+/** The item a move may replace: it goes to the trash in the transaction of the move, or not at all. */
+interface Replace { itemId: string; by: string }
 
 /** Disk errors that mean "the parent/source vanished on the host and is not indexed yet". */
 function mapMissing(e: unknown, what: string): unknown {
@@ -551,15 +557,18 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   /**
    * Renames and/or moves an item. With `targetSpace` other than `space`, `parentId` (null = its root)
    * is in that space and the item moves there (moveToSpace); the caller checked write on both.
+   * `replace`: if that item holds the name at the target, it is trashed together with the move.
    */
-  async update(space: IndexSpace, itemId: string, patch: { name?: string; parentId?: string | null; targetSpace?: IndexSpace }, opts: { ifMatchEtag?: string } = {}): Promise<Item> {
+  async update(space: IndexSpace, itemId: string, patch: { name?: string; parentId?: string | null; targetSpace?: IndexSpace }, opts: { ifMatchEtag?: string; replace?: Replace } = {}): Promise<Item> {
     const newName = patch.name === undefined ? undefined : this.checkName(patch.name);
     if (patch.targetSpace && patch.targetSpace.id !== space.id) {
       return this.moveToSpace(space, patch.targetSpace, itemId, patch.parentId ?? null, newName, opts);
     }
     let moved: { from: string; to: string } | null = null;
+    let replaced: StagedTrash | null = null;
+    let result: Item;
     try {
-      return await this.prisma.$transaction(async (tx) => {
+      result = await this.prisma.$transaction(async (tx) => {
         await this.journal.lockSpaceForWrite(tx, space);
         const item = await this.store.getLive(tx, space.id, itemId);
         if (!item) throw new SyncError('not_found');
@@ -571,10 +580,12 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         if (item.type === 'folder' && (parentRel === item.path || parentRel.startsWith(item.path + '/'))) {
           throw new SyncError('invalid_move', 'cannot move a folder into itself');
         }
-        const { sibs, keys } = await this.takenKeys(tx, space, targetParent, item.id);
-        if (keys.has(nameKey(name))) throw new SyncError('name_conflict', 'name already exists', sibs.find((s) => s.nameKey === nameKey(name)));
+        const { sibs } = await this.takenKeys(tx, space, targetParent, item.id);
+        const victim = this.replaceable(sibs, nameKey(name), opts.replace);
+        if (victim && item.path.startsWith(`${victim.path}/`)) throw new SyncError('name_conflict', 'the item is inside the one to replace', victim);
         if ((await this.entryOnDisk(space, item)) === 'missing') throw new SyncError('not_found', 'entry missing on disk');
         await this.assertRealDir(space, parentRel);
+        if (victim) await this.trashInTx(tx, space, victim, opts.replace?.by, (s) => { replaced = s; });
         const rel = joinRel(parentRel, name);
         const from = this.abs(space, item.path);
         const to = this.abs(space, rel);
@@ -594,8 +605,19 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       // Rolled back after the rename: put the entry back where the DB still expects it.
       const m = moved as { from: string; to: string } | null;
       if (m) await moveNoReplace(m.to, m.from).catch((err) => this.log.error(`cannot undo move ${m.to} -> ${m.from}: ${String(err)}`));
+      await this.unstage(replaced);
       throw e;
     }
+    this.queueTrash(replaced);
+    return result;
+  }
+
+  /** The sibling holding `key` if it is the one to replace; null when the name is free, else `name_conflict`. */
+  private replaceable(sibs: Item[], key: string, replace?: Replace): Item | null {
+    const taken = sibs.filter((s) => s.nameKey === key);
+    const other = taken.find((s) => s.id !== replace?.itemId);
+    if (other) throw new SyncError('name_conflict', 'name already exists', other);
+    return taken[0] ?? null;
   }
 
   /**
@@ -609,7 +631,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * (after a copy) inodes; versions and share links follow the items; the source journal records a
    * `delete`, the target journal an `upsert` of the subtree.
    */
-  private async moveToSpace(src: IndexSpace, dst: IndexSpace, itemId: string, targetParent: string | null, newName: string | undefined, opts: { ifMatchEtag?: string }): Promise<Item> {
+  private async moveToSpace(src: IndexSpace, dst: IndexSpace, itemId: string, targetParent: string | null, newName: string | undefined, opts: { ifMatchEtag?: string; replace?: Replace }): Promise<Item> {
     const fast = await this.commitSpaceMove(src, dst, itemId, targetParent, newName, opts, null);
     if (fast !== CROSS_DEVICE) return fast;
     // Snapshot first, then copy: any change of the subtree after this point fails the verification.
@@ -639,15 +661,17 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * The locked part of a move between spaces. `copy` null: rename the entry (returns CROSS_DEVICE
    * when the spaces are on different file systems, nothing changed). With `copy`: verify the source
    * against the snapshot, publish `copy.tmp` at the target, stage the source; the staged source is
-   * removed after commit. Any failure before commit puts everything back.
+   * removed after commit. An item to replace is trashed in the same transaction. Any failure before
+   * commit puts everything back.
    */
   private async commitSpaceMove(
     src: IndexSpace, dst: IndexSpace, itemId: string, targetParent: string | null, newName: string | undefined,
-    opts: { ifMatchEtag?: string }, copy: { tmp: string; snap: string } | null,
+    opts: { ifMatchEtag?: string; replace?: Replace }, copy: { tmp: string; snap: string } | null,
   ): Promise<Item | typeof CROSS_DEVICE> {
     let renamed: { from: string; to: string } | null = null;
     let published: { tmp: string; to: string } | null = null;
     let staged: { from: string; at: string } | null = null;
+    let replaced: StagedTrash | null = null;
     const versionMoves: { from: string; to: string }[] = [];
     let result: Item | typeof CROSS_DEVICE;
     try {
@@ -661,10 +685,11 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         if (opts.ifMatchEtag && opts.ifMatchEtag !== itemEtag(item)) throw new SyncError('conflict', 'etag mismatch', item);
         const name = newName ?? item.name;
         const parentRel = await this.parentPath(tx, dst, targetParent);
-        const { sibs, keys } = await this.takenKeys(tx, dst, targetParent);
-        if (keys.has(nameKey(name))) throw new SyncError('name_conflict', 'name already exists', sibs.find((s) => s.nameKey === nameKey(name)));
+        const { sibs } = await this.takenKeys(tx, dst, targetParent);
+        const victim = this.replaceable(sibs, nameKey(name), opts.replace);
         if ((await this.entryOnDisk(src, item)) === 'missing') throw new SyncError('not_found', 'entry missing on disk');
         await this.assertRealDir(dst, parentRel);
+        if (victim) await this.trashInTx(tx, dst, victim, opts.replace?.by, (s) => { replaced = s; });
         const rel = joinRel(parentRel, name);
         const from = this.abs(src, item.path);
         const to = this.abs(dst, rel);
@@ -681,7 +706,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
             staged = { from, at };
           }
         } catch (e) {
-          if (!copy && errno(e) === 'EXDEV') return CROSS_DEVICE;
+          if (!copy && errno(e) === 'EXDEV') throw new CrossDeviceError();
           if (isEexist(e)) throw new SyncError('name_conflict', 'exists on disk');
           throw mapMissing(e, 'item or target folder');
         }
@@ -723,8 +748,11 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       // Back to the temp name: the caller removes it.
       const p = published as { tmp: string; to: string } | null;
       if (p) await moveNoReplace(p.to, p.tmp).catch((err) => this.log.error(`cannot withdraw move copy ${p.to}: ${String(err)}`));
+      await this.unstage(replaced);
+      if (e instanceof CrossDeviceError) return CROSS_DEVICE;
       throw e;
     }
+    this.queueTrash(replaced);
     const s = staged as { from: string; at: string } | null;
     if (s) await rm(s.at, { recursive: true, force: true }).catch((e) => this.log.error(`cannot remove moved source ${s.at}: ${String(e)}`));
     return result;
@@ -921,66 +949,83 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * repeated by `TrashService.retryMoves()`. `inTx` runs as the last step of the transaction.
    */
   async remove(space: IndexSpace, itemId: string, deletedBy?: string, opts: { ifMatchEtag?: string; inTx?(tx: Tx): Promise<void> } = {}): Promise<void> {
-    const trashId = randomUUID();
-    const staging = path.join(this.root(space), trashStagingName(trashId));
-    let staged: { from: string; storePath: string } | null = null;
+    let staged: StagedTrash | null = null;
     try {
       await this.prisma.$transaction(async (tx) => {
         await this.journal.lockSpaceForWrite(tx, space);
         const item = await this.store.getLive(tx, space.id, itemId);
         if (!item) throw new SyncError('not_found');
         if (opts.ifMatchEtag && opts.ifMatchEtag !== itemEtag(item)) throw new SyncError('conflict', 'etag mismatch', item);
-        // Already gone on the host (not indexed yet): the delete stands, there is nothing to trash.
-        if ((await this.entryOnDisk(space, item)) === 'ok') {
-          const from = this.abs(space, item.path);
-          await this.writeIntent(trashId, { spaceId: space.id, itemId: item.id, originalRel: item.path, name: item.name, type: item.type, ...(deletedBy ? { deletedBy } : {}) });
-          try {
-            await moveAcrossFs(from, staging); // rename; copy only if a nested mount is in between
-          } catch (e) {
-            await this.dropIntent(trashId);
-            throw e;
-          }
-          staged = { from, storePath: path.join(this.config.metaRoot, 'trash', trashId, item.name) };
-        }
-        const gone = await this.store.tombstoneSubtree(tx, item);
-        if (staged) {
-          const deletedAt = new Date();
-          await tx.trashEntry.create({
-            data: {
-              id: trashId, spaceId: space.id, itemId: item.id, type: item.type, name: item.name, originalPath: item.path,
-              size: gone.reduce((s, i) => s + i.size, 0n), storePath: (staged as { storePath: string }).storePath,
-              manifest: gone.map(manifestEntry), deletedAt, expiresAt: this.trashExpiry(deletedAt), deletedBy: deletedBy ?? null,
-            },
-          });
-        }
-        await this.journal.record(tx, space.id, gone, 'delete');
-        const sibs = await this.store.sameKeySiblings(tx, space.id, item.parentId, [item.nameKey], new Set([item.id]));
-        await this.journal.record(tx, space.id, sibs, 'upsert');
+        await this.trashInTx(tx, space, item, deletedBy, (s) => { staged = s; });
         await opts.inTx?.(tx);
       }, TX_OPTS);
     } catch (e) {
-      // Rolled back after vacating: put the entry back where the DB still expects it.
-      const st = staged as { from: string } | null;
-      if (st) {
-        // No-replace: if the host re-created the path meanwhile, the entry stays staged with its
-        // intent and the next start's recovery moves it to the trash instead.
-        await moveAcrossFs(staging, st.from).then(
-          () => this.dropIntent(trashId),
-          (err) => this.log.error(`cannot restore ${staging} -> ${st.from}: ${String(err)}; recovery will retry at start`),
-        );
-      }
+      await this.unstage(staged);
       throw e;
     }
-    const done = staged as { storePath: string } | null;
-    if (done) {
-      // Committed: the response does not wait for the (cross-mount, possibly huge) copy to /meta.
-      // The staged entry stays ignored by the indexer and unreachable by name via the API until
-      // the move finishes; a crash meanwhile is completed by recoverStagedTrash() at the next start
-      // (the TrashEntry exists), a failure here (e.g. /meta full) by TrashService.retryMoves().
-      const job = () => this.finishTrash(staging, done.storePath).then(() => this.dropIntent(trashId), (e) =>
-        this.log.error(`moving ${staging} to ${done.storePath} failed, left staged for recovery: ${(e as Error).message}`));
-      this.trashQueue = this.trashQueue.then(job, job);
+    this.queueTrash(staged);
+  }
+
+  /**
+   * The part of a delete inside the caller's transaction (space locked): vacates the entry, tombstones
+   * the subtree, records the trash entry and the journal. `onStaged` is called once the entry is
+   * vacated; the caller must then call `unstage` after a rollback or `queueTrash` after the commit.
+   */
+  private async trashInTx(tx: Tx, space: IndexSpace, item: Item, deletedBy: string | undefined, onStaged: (s: StagedTrash) => void): Promise<void> {
+    const trashId = randomUUID();
+    let staged: StagedTrash | null = null;
+    // Already gone on the host (not indexed yet): the delete stands, there is nothing to trash.
+    if ((await this.entryOnDisk(space, item)) === 'ok') {
+      const from = this.abs(space, item.path);
+      const staging = path.join(this.root(space), trashStagingName(trashId));
+      await this.writeIntent(trashId, { spaceId: space.id, itemId: item.id, originalRel: item.path, name: item.name, type: item.type, ...(deletedBy ? { deletedBy } : {}) });
+      try {
+        await moveAcrossFs(from, staging); // rename; copy only if a nested mount is in between
+      } catch (e) {
+        await this.dropIntent(trashId);
+        throw e;
+      }
+      staged = { trashId, staging, from, storePath: path.join(this.config.metaRoot, 'trash', trashId, item.name) };
+      onStaged(staged);
     }
+    const gone = await this.store.tombstoneSubtree(tx, item);
+    if (staged) {
+      const deletedAt = new Date();
+      await tx.trashEntry.create({
+        data: {
+          id: trashId, spaceId: space.id, itemId: item.id, type: item.type, name: item.name, originalPath: item.path,
+          size: gone.reduce((s, i) => s + i.size, 0n), storePath: staged.storePath,
+          manifest: gone.map(manifestEntry), deletedAt, expiresAt: this.trashExpiry(deletedAt), deletedBy: deletedBy ?? null,
+        },
+      });
+    }
+    await this.journal.record(tx, space.id, gone, 'delete');
+    const sibs = await this.store.sameKeySiblings(tx, space.id, item.parentId, [item.nameKey], new Set([item.id]));
+    await this.journal.record(tx, space.id, sibs, 'upsert');
+  }
+
+  /** Rolled back after vacating: puts the entry back where the DB still expects it. */
+  private async unstage(s: StagedTrash | null): Promise<void> {
+    if (!s) return;
+    // No-replace: if the host re-created the path meanwhile, the entry stays staged with its
+    // intent and the next start's recovery moves it to the trash instead.
+    await moveAcrossFs(s.staging, s.from).then(
+      () => this.dropIntent(s.trashId),
+      (err) => this.log.error(`cannot restore ${s.staging} -> ${s.from}: ${String(err)}; recovery will retry at start`),
+    );
+  }
+
+  /**
+   * Committed: the response does not wait for the (cross-mount, possibly huge) copy to /meta.
+   * The staged entry stays ignored by the indexer and unreachable by name via the API until
+   * the move finishes; a crash meanwhile is completed by recoverStagedTrash() at the next start
+   * (the TrashEntry exists), a failure here (e.g. /meta full) by TrashService.retryMoves().
+   */
+  private queueTrash(s: StagedTrash | null): void {
+    if (!s) return;
+    const job = () => this.finishTrash(s.staging, s.storePath).then(() => this.dropIntent(s.trashId), (e) =>
+      this.log.error(`moving ${s.staging} to ${s.storePath} failed, left staged for recovery: ${(e as Error).message}`));
+    this.trashQueue = this.trashQueue.then(job, job);
   }
 
   /** When a trash entry deleted at `deletedAt` expires (null = kept until deleted by hand). */
