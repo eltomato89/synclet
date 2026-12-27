@@ -61,6 +61,18 @@ describe('viewers with hostile files', () => {
     expect(container.querySelector('code')!.textContent).toBe(HOSTILE);
   });
 
+  it('code of another file is never shown under the new one', async () => {
+    const { container, rerender } = render(<PreviewStage source={source('code', 'a.ts', 'const first = 1;', 'typescript')} />);
+    await waitFor(() => expect(container.querySelector('pre.hljs')).not.toBeNull());
+    const seen: (string | null)[] = [];
+    const watch = new MutationObserver(() => seen.push([...container.querySelectorAll('.tabular-nums > div')].length + ':' + (container.querySelector('code')?.textContent ?? '')));
+    watch.observe(container, { childList: true, subtree: true, characterData: true });
+    rerender(<PreviewStage source={source('code', 'b.ts', 'const second = 2;\nlet x;', 'typescript')} />);
+    await waitFor(() => expect(container.querySelector('pre.hljs')?.textContent).toContain('second'));
+    watch.disconnect();
+    expect(seen.filter((x) => x?.startsWith('2:') && x.includes('first'))).toEqual([]);
+  });
+
   it('text', async () => {
     const { container } = render(<PreviewStage source={source('text', 'a.txt', HOSTILE)} />);
     expect(await screen.findByText(HOSTILE)).toBeInTheDocument();

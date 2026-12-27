@@ -433,7 +433,9 @@ export class UploadQueue {
       if (item) return item;
       if (res.status === 401 && this.refresh && !refreshed) {
         refreshed = true;
-        if (await this.refresh().catch(() => false)) continue;
+        try {
+          if (await this.refresh()) continue;
+        } catch { return 'network'; }
         return 'unauthorized';
       }
       if (res.status !== 423 && res.status < 500) return bodyCode(body) ?? statusCode(res.status);

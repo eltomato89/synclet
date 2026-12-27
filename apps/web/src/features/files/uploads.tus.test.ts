@@ -210,6 +210,15 @@ describe('UploadQueue over tus', () => {
       expect(done).not.toHaveBeenCalled();
     });
 
+    it('reports network when the session refresh after a 401 cannot reach the server', async () => {
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('{}', { status: 401 })));
+      const { q } = setup(vi.fn().mockRejectedValue(new Error('offline')));
+      const [u] = await started(q, [file()]);
+      u.url = '/api/sync/v1/uploads/up1';
+      u.options.onSuccess!({ lastResponse: response(200) });
+      await vi.waitFor(() => expect(q.snapshot()[0]).toMatchObject({ status: 'error', error: 'network' }));
+    });
+
     it('a 423 followed by the item succeeds', async () => {
       const fetchMock = vi.fn()
         .mockResolvedValueOnce(new Response('locked', { status: 423 }))

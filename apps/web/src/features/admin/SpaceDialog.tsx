@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from '@/components/ui/input';
 import { type MemberRow, nameConflictKey, validateSpaceName } from './forms';
 import { MembersEditor, SELECT_CLASS } from './MembersEditor';
-import { notify } from './parts';
+import { LoadFailed, notify } from './parts';
 import { useAdminGroups, useAdminUsers, useSpaceMutations } from './queries';
 import type { SpacePatch, SpaceWire } from './types';
 import { Field } from './UserDialog';
@@ -104,6 +104,12 @@ export function SpaceDialog({ open, onOpenChange, space }: { open: boolean; onOp
             </>
           )}
           <MembersEditor value={members} onChange={setMembers} users={users.data ?? []} groups={groups.data ?? []} />
+          {!users.data && users.isError && (
+            <LoadFailed message={t('admin.users.loadError')} retrying={users.isFetching} onRetry={() => void users.refetch()} />
+          )}
+          {!groups.data && groups.isError && (
+            <LoadFailed message={t('admin.groups.loadError')} retrying={groups.isFetching} onRetry={() => void groups.refetch()} />
+          )}
           <FormError>{server && !server.field ? server.message : null}</FormError>
           <DialogFooter className="mt-1">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>{t('common.cancel')}</Button>

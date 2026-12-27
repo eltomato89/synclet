@@ -2,7 +2,7 @@ import type { SyncItem, VersionWire } from '@synclet/shared';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { decode, MAX_TEXT_BYTES, trimIncompleteUtf8 } from '@/features/preview/remote-text';
 import * as client from '@/lib/api';
-import { MAX_PDF_BYTES, versionPreviewSource } from './source';
+import { MAX_PDF_BYTES, revokeVersionBlobs, versionPreviewSource } from './source';
 
 const item = (name: string, kind: string) => ({ id: 'f_1', etag: 'e', name, mime: null, size: 1, preview: { kind, thumbnail: true } }) as unknown as SyncItem;
 const ver = (size: number) => ({ id: 'v1', version: 1, size }) as VersionWire;
@@ -55,6 +55,21 @@ it('PDFs are framed from a blob URL, and big ones are not previewed', async () =
   expect(src.contentUrl).toBe('blob:pdf');
   expect((create.mock.calls[0][0] as Blob).type).toBe('application/pdf');
   expect((await versionPreviewSource(item('a.pdf', 'pdf'), ver(MAX_PDF_BYTES + 1))).kind).toBe('none');
+});
+
+it('a PDF still loading when the panel closes is aborted and leaves no blob URL behind', async () => {
+  let signal: AbortSignal | undefined;
+  let answer!: (r: unknown) => void;
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: RequestInit) => { signal = init?.signal ?? undefined; return new Promise((r) => { answer = r; }); }));
+  const create = vi.fn().mockReturnValue('blob:pdf');
+  vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: create, revokeObjectURL: vi.fn() }));
+  const pending = versionPreviewSource(item('a.pdf', 'pdf'), ver(4));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+  revokeVersionBlobs();
+  answer({ ok: true, arrayBuffer: async () => new ArrayBuffer(4) });
+  await expect(pending).rejects.toThrow();
+  expect(signal?.aborted).toBe(true);
+  expect(create).not.toHaveBeenCalled();
 });
 
 it('only raster images are shown from the content URL', async () => {

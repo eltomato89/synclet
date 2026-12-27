@@ -118,6 +118,11 @@ it('gives up waiting when the editor never becomes ready', async () => {
   await waitFor(() => expect(created).toHaveLength(1));
   await act(async () => { vi.advanceTimersByTime(60_000); });
   expect(screen.getByRole('heading', { name: "The Office server isn't responding" })).toBeInTheDocument();
+  // The hidden editor must not keep the document open behind the message, nor come back late.
+  expect(destroyed).toEqual([created[0].id]);
+  expect(document.querySelector('iframe')).toBeNull();
+  await act(async () => (created[0].config.events as { onAppReady(): void }).onAppReady());
+  expect(screen.getByRole('alert')).toBeInTheDocument();
 });
 
 it('offers no retry for unsupported or missing files', async () => {

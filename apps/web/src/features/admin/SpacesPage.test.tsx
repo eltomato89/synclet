@@ -1,13 +1,17 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { Topbar, TopbarProvider } from '@/components/app-shell/Topbar';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import * as apiMod from '@/lib/api';
 import { ApiError } from '@/lib/api';
 import i18n from '@/lib/i18n';
 import { testQueryClient } from '@/test/query';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { GroupDialog } from './GroupDialog';
 import { GroupsPage } from './GroupsPage';
 import { MembersEditor } from './MembersEditor';
+import { SpaceDialog } from './SpaceDialog';
+import { UserDetailPage } from './UserDetailPage';
 import { SpacesPage } from './SpacesPage';
 import type { GroupWire, SpaceWire } from './types';
 import { useState } from 'react';
@@ -219,4 +223,53 @@ it('requires a scan interval of at least 10 seconds', async () => {
   fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
   expect(within(dialog).getByText(/10 or more/)).toBeInTheDocument();
   expect(sent('PATCH')).toBeUndefined();
+});
+
+/** The user list fails until `up()`. */
+function usersDown() {
+  let down = true;
+  const answer = vi.mocked(apiMod.api).getMockImplementation()!;
+  vi.mocked(apiMod.api).mockImplementation(async (path, init) => {
+    if (path === '/admin/users' && down) throw new ApiError(500, 'server_error', 'x');
+    if (path.startsWith('/admin/users/')) return []; // sessions, devices and app passwords of one user
+    return answer(path, init);
+  });
+  return () => { down = false; };
+}
+
+it('group dialog: says that the users could not be loaded and loads them on retry', async () => {
+  const up = usersDown();
+  const { wrapper: Wrapper } = testQueryClient();
+  render(<Wrapper><GroupDialog open onOpenChange={() => {}} /></Wrapper>);
+  expect(await screen.findByText("Users couldn't be loaded")).toBeInTheDocument();
+  expect(screen.queryByText('Loading …')).toBeNull();
+  up();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('checkbox', { name: /Anna A/ })).toBeInTheDocument();
+});
+
+it('space dialog: says that the users could not be loaded, still offers the groups, and retries', async () => {
+  const up = usersDown();
+  const { wrapper: Wrapper } = testQueryClient();
+  render(<Wrapper><SpaceDialog open onOpenChange={() => {}} /></Wrapper>);
+  expect(await screen.findByText("Users couldn't be loaded")).toBeInTheDocument();
+  expect(await screen.findByRole('option', { name: 'Marketing' })).toBeInTheDocument();
+  up();
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('option', { name: 'Anna A' })).toBeInTheDocument();
+  expect(screen.queryByText("Users couldn't be loaded")).toBeNull();
+});
+
+it('user page: offers a retry when the users could not be loaded', async () => {
+  const up = usersDown();
+  const { wrapper: Wrapper } = testQueryClient();
+  render(
+    <Wrapper><MemoryRouter initialEntries={['/admin/users/u1']}><TooltipProvider><TopbarProvider>
+      <Routes><Route path="/admin/users/:id" element={<UserDetailPage />} /></Routes>
+    </TopbarProvider></TooltipProvider></MemoryRouter></Wrapper>,
+  );
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  up();
+  fireEvent.click(retry);
+  expect(await screen.findByRole('heading', { name: 'Anna A' })).toBeInTheDocument();
 });
