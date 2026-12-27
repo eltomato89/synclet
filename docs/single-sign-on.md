@@ -89,10 +89,17 @@ Outer proxy example with Caddy and Authelia:
 
 ```
 files.example.com {
+	# Never pass on identity headers sent by the client: copy_headers below only sets the headers
+	# the gate actually returned (e.g. no Remote-Groups for a user without groups).
+	request_header -Remote-User
+	request_header -Remote-Groups
+	request_header -Remote-Email
+	request_header -Remote-Name
+
 	# Everything that authenticates itself (Synclet tokens, share links) or carries no secret
 	# (the SPA's static files) bypasses the SSO gate. /documentserver/*: only with Office (the
 	# Document Server checks its own JWTs).
-	@open path /api/sync/* /api/auth/app/* /api/public/* /s/* /assets/* /favicon.svg /index.html /documentserver/*
+	@open path /api/sync/* /api/auth/app/* /api/auth/logout /api/auth/me /api/shares /api/shares/* /api/trash /api/trash/* /api/health /api/public/* /s/* /assets/* /favicon.svg /index.html /documentserver/*
 	handle @open {
 		reverse_proxy synclet-caddy:80
 	}
@@ -106,11 +113,11 @@ files.example.com {
 }
 ```
 
-For Authentik use its outpost instead: add `handle /outpost.goauthentik.io/* { reverse_proxy authentik-outpost:9000 }` before the other blocks, and `forward_auth authentik-outpost:9000 { uri /outpost.goauthentik.io/auth/caddy; copy_headers X-authentik-username X-authentik-email X-authentik-name X-authentik-groups }` (with the matching header names in the Synclet settings).
+For Authentik use its outpost instead: add `handle /outpost.goauthentik.io/* { reverse_proxy authentik-outpost:9000 }` before the other blocks, strip the Authentik names instead (`request_header -X-authentik-username`, `-X-authentik-email`, `-X-authentik-name`, `-X-authentik-groups`), and use `forward_auth authentik-outpost:9000 { uri /outpost.goauthentik.io/auth/caddy; copy_headers X-authentik-username X-authentik-email X-authentik-name X-authentik-groups }` (with the matching header names in the Synclet settings).
 
-Why these paths bypass: `/s/<token>` is a route of the single-page app, so anonymous visitors of a public share link get the app shell (`index.html`, `/assets/*`, `/favicon.svg`) and then call `/api/public/*`; without the static files the share page does not load. Native apps and sync clients send Synclet tokens to `/api/sync/*` and sign in through `/api/auth/app/*`. **Tradeoff:** the bypass of `/api/auth/app/*` exposes the (rate-limited) password authorize endpoint outside the SSO gate. If you don't want password sign-in reachable that way, turn off password login for users in the SSO settings (admins keep it, by design); the apps then sign in through the browser with an existing SSO session. The `Remote-*` headers are only needed on the web login entry: what must stay behind the gate is `/`, `/login` and `/api/auth/forward`, not the API (the web app also calls `/api/sync/v1/*` with Synclet tokens, which authenticate themselves). The gate must **not** wrap `/documentserver/*` (or the office subdomain): the Document Server loads in an iframe, uses WebSockets and fetches files from Synclet with its own tokens.
+Why these paths bypass: `/s/<token>` is a route of the single-page app, so anonymous visitors of a public share link get the app shell (`index.html`, `/assets/*`, `/favicon.svg`) and then call `/api/public/*`; without the static files the share page does not load. Native apps and sync clients send Synclet tokens to `/api/sync/*`, `/api/shares`, `/api/trash` and `/api/auth/logout` and sign in through `/api/auth/app/*`. **Tradeoff:** the bypass of `/api/auth/app/*` exposes the (rate-limited) password authorize endpoint outside the SSO gate. If you don't want password sign-in reachable that way, turn off password login for users in the SSO settings (admins keep it, by design); the apps then sign in through the browser with an existing SSO session. The `Remote-*` headers are only needed on the web login entry: what must stay behind the gate is `/`, `/login` and `/api/auth/forward`, not the API (the web app also calls `/api/sync/v1/*` with Synclet tokens, which authenticate themselves). The gate must **not** wrap `/documentserver/*` (or the office subdomain): the Document Server loads in an iframe, uses WebSockets and fetches files from Synclet with its own tokens.
 
-nginx and Traefik work the same way with `auth_request` / the `forwardAuth` middleware; copy the four headers to the upstream request. Put the proxy's exact address into `SYNCLET_FORWARD_AUTH_PROXIES` (and `SYNCLET_TRUSTED_PROXIES` for the client IP), enter Caddy's address in the forward-auth trusted proxies as described, and keep the bypass list above.
+nginx and Traefik work the same way with `auth_request` / the `forwardAuth` middleware; remove the four headers from the client's request first, then copy them from the gate's answer to the upstream request. Put the proxy's exact address into `SYNCLET_FORWARD_AUTH_PROXIES` (and `SYNCLET_TRUSTED_PROXIES` for the client IP), enter Caddy's address in the forward-auth trusted proxies as described, and keep the bypass list above.
 
 ## Locked out? Emergency recovery
 
