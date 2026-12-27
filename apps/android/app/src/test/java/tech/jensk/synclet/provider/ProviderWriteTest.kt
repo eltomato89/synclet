@@ -13,6 +13,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -22,6 +23,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import tech.jensk.synclet.core.api.sha256Hex
+import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.testing.D1
 import tech.jensk.synclet.testing.F1
@@ -53,7 +56,7 @@ class ProviderWriteTest : ProviderTestBase() {
         assertEquals(3L, entry.size)
         assertEquals(listOf("srv:u1"), env.scheduled)
         // The working copy lived outside the queue directory and is gone after the hand-over.
-        assertTrue(workFiles().isEmpty())
+        waitUntil { workFiles().isEmpty() }
         assertTrue(env.uploadQueue.copyFile(entry.id).isFile)
     }
 
@@ -63,6 +66,33 @@ class ProviderWriteTest : ProviderTestBase() {
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         assertEquals("new", read("srv:u1/$F1"))
         assertEquals(2, server.requestCount)            // no content download
+    }
+
+    @Test fun aFailedEditStaysTheContentAndIsFlagged() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        write("srv:u1/$F1", "w", "my edit")
+        val id = env.uploadQueue.entries.value.single().id
+        runBlocking { env.uploadQueue.markFailed(id, UploadFailure.INSUFFICIENT_STORAGE, "full") }
+
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+        assertEquals("my edit", read("srv:u1/$F1"))
+        val row = provider.queryDocument("srv:u1/$F1", null)
+        assertTrue(row.moveToFirst())
+        assertEquals("Not uploaded. See Uploads in Synclet.", row.getString(row.getColumnIndexOrThrow(Document.COLUMN_SUMMARY)))
+        assertEquals(7L, row.getLong(row.getColumnIndexOrThrow(Document.COLUMN_SIZE)))
+
+        // A new edit continues it: one upload, still based on the version the user started from.
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+        write("srv:u1/$F1", "w", "my next edit")
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.WAITING, entry.status)
+        assertNull(entry.failure)
+        assertEquals("v3", entry.ifMatch)
+
+        runBlocking { env.uploadQueue.remove(entry.id) }             // discarded: the server's content again
+        val clean = provider.queryDocument("srv:u1/$F1", null)
+        assertTrue(clean.moveToFirst())
+        assertNull(clean.getString(clean.getColumnIndexOrThrow(Document.COLUMN_SUMMARY)))
     }
 
     @Test fun readRightAfterCloseWaitsForTheHandOver() {
@@ -90,6 +120,40 @@ class ProviderWriteTest : ProviderTestBase() {
     // crashedWriterIsNotUploaded also runs on a device (androidTest ProviderWriteDeviceTest): Robolectric 4.17's
     // ShadowParcelFileDescriptor calls the close listener only from close(), never from closeWithError(), so the JVM
     // test crashedWriterDropsTheEditAndNotifies reports the error through the openWritable seam.
+
+    @Test fun anEditIsBasedOnTheVersionOfTheContentItStartedFrom() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3, sha256 = sha256Hex("hello"))))
+        server.enqueue(MockResponse().setBody("HELLO"))                 // changed on the server's disk, same size
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4, sha256 = sha256Hex("HELLO"))))
+        write("srv:u1/$F1", "wa", "HELLO!", append = "!")
+        assertEquals("v4", env.uploadQueue.entries.value.single().ifMatch)
+    }
+
+    @Test fun contentWithoutAKnownVersionIsReadableButNotEditable() {
+        fun respond() {
+            repeat(2) { n ->
+                server.json(itemJson(fileItem(F1, "a.txt", version = 3, sha256 = sha256Hex("hello"))))
+                if (n == 0) server.enqueue(MockResponse().setBody("HELLO"))
+            }
+        }
+        respond()
+        assertEquals("HELLO", read("srv:u1/$F1"))
+        respond()
+        assertThrows(FileNotFoundException::class.java) { provider.openDocument("srv:u1/$F1", "rw", null) }
+        assertTrue(workFiles().isEmpty())
+    }
+
+    @Test fun anOldCachedVersionIsNeverTheBaseOfAnEdit() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        server.enqueue(MockResponse().setBody("hello"))
+        assertEquals("hello", read("srv:u1/$F1"))
+        repeat(2) {
+            server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY).setBody("HELLO"))
+            if (it == 0) assertEquals("hello", read("srv:u1/$F1"))       // reading falls back to it
+            else assertThrows(FileNotFoundException::class.java) { provider.openDocument("srv:u1/$F1", "rw", null) }
+        }
+    }
 
     @Test fun writingAReadOnlyFileIsRefused() {
         server.json(itemJson(fileItem(F1, "a.txt", canWrite = false)))
@@ -212,17 +276,39 @@ class ProviderWriteTest : ProviderTestBase() {
         assertTrue(env.uploadQueue.copyFile(entry.id).isFile)
     }
 
-    @Test fun crashedWriterDropsTheEditAndNotifies() {
+    @Test fun crashedWriterKeepsTheEditAsAFailedEntryAndNotifies() {
         var listener: ParcelFileDescriptor.OnCloseListener? = null
         provider.openWritable = { file, mode, _, l -> listener = l; ParcelFileDescriptor.open(file, mode) }
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument("srv:u1/$F1", "w", null)).use { it.write("half".toByteArray()) }
         listener!!.onClose(IOException("Remote side is dead"))      // what the close channel reports for a crashed writer
-        assertTrue(env.uploadQueue.entries.value.isEmpty())
-        assertTrue(workFiles().isEmpty())
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val notifications = shadowOf(context.getSystemService(NotificationManager::class.java)).allNotifications
-        assertTrue(notifications.any { it.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() == "a.txt" })
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.FAILED, entry.status)
+        assertEquals("a.txt", entry.name)
+        assertEquals("half", env.uploadQueue.copyFile(entry.id).readText())
+        assertTrue(env.scheduled.isEmpty())                         // never uploaded by itself
+        assertFailedNotice("a.txt")
+    }
+
+    @Test fun anEditThatCannotBeQueuedIsKeptAsAFailedEntry() {
+        val blocked = File(env.uploadQueue.copyFile("x").parentFile, "queue.json.tmp")
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        val out = ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument("srv:u1/$F1", "w", null))
+        blocked.mkdirs()                                            // queue.json cannot be written (as on a full disk)
+        out.use { it.write("edit".toByteArray()) }
+        waitUntil { env.uploadQueue.entries.value.isNotEmpty() }
+        val entry = env.uploadQueue.entries.value.single()
+        assertEquals(UploadStatus.FAILED, entry.status)
+        assertEquals("edit", env.uploadQueue.copyFile(entry.id).readText())
+        waitUntil { failedNotices().contains("a.txt") }
+        // Not on disk yet: the record of the edit stays, so a restart finds it.
+        assertEquals(listOf("${entry.id}.json"), workFiles().map { it.name })
+
+        blocked.deleteRecursively()                                 // room again: "Try Again" uploads it as the edit it is
+        runBlocking { env.uploadQueue.retry(entry.id) }
+        val retried = runBlocking { env.uploadQueue.claimNext("srv:u1") }!!
+        assertEquals("v3", retried.ifMatch)
+        assertEquals(4L, retried.size)
     }
 
     @Test fun queuedWriteInASpaceRootNamesTheSpace() {
@@ -236,14 +322,12 @@ class ProviderWriteTest : ProviderTestBase() {
     }
 
     @Test fun clearingAnAccountsWorkCopiesLeavesOtherAccounts() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
         server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
         val writer = provider.openDocument("srv:u1/$F1", "w", null)           // still open while the account signs out
-        val foreign = File(context.cacheDir, "provider-work/other/copy").apply { parentFile!!.mkdirs(); writeText("x") }
-        assertEquals(1, workFiles().count { it != foreign })
-        SyncletDocumentsProvider.clearWorkCopies(context, "srv:u1")
+        val foreign = File(env.dir, "work/other/copy").apply { parentFile!!.mkdirs(); writeText("x") }
+        assertEquals(2, workFiles().count { it != foreign })                  // the copy and its record
+        env.workingCopies.clearAccount("srv:u1")
         assertEquals(listOf(foreign), workFiles())
-        foreign.delete()
     }
 
     @Test fun failedDeleteKeepsTheQueuedEdit() {
@@ -306,16 +390,28 @@ class ProviderWriteTest : ProviderTestBase() {
         assertEquals(0, server.requestCount)
     }
 
+    private fun failedNotices(): List<String?> =
+        shadowOf(ApplicationProvider.getApplicationContext<Context>().getSystemService(NotificationManager::class.java)).allNotifications
+            .map { it.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString() }
+
+    private fun assertFailedNotice(name: String) = assertTrue(failedNotices().contains(name))
+
     private fun workFiles(): List<File> =
-        File(ApplicationProvider.getApplicationContext<Context>().cacheDir, "provider-work").walkTopDown().filter { it.isFile }.toList()
+        File(env.dir, "work").walkTopDown().filter { it.isFile }.toList()
 
     private fun read(id: String) =
         ParcelFileDescriptor.AutoCloseInputStream(provider.openDocument(id, "r", null)).use { it.readBytes().decodeToString() }
 
-    private fun write(id: String, mode: String, text: String) {
-        ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, mode, null)).use { it.write(text.toByteArray()) }
+    /**
+     * Writes [text], or appends [append] so that the content becomes [text], and waits until the close listener is done.
+     * The queue has the edit before the upload is scheduled; notifying the parent folder is the listener's last step.
+     */
+    private fun write(id: String, mode: String, text: String, append: String? = null) {
+        val notified = env.notifier.children.size
+        ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, mode, null)).use { it.write((append ?: text).toByteArray()) }
         waitUntil {
-            runBlocking { env.uploadQueue.pendingReplace("srv:u1", F1) }?.let { env.uploadQueue.copyFile(it.id).readText() == text } == true
+            env.notifier.children.size > notified &&
+                runBlocking { env.uploadQueue.pendingReplace("srv:u1", F1) }?.let { env.uploadQueue.copyFile(it.id).readText() == text } == true
         }
     }
 }

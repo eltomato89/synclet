@@ -49,7 +49,8 @@ function TaskRow({ task, queue }: { task: UploadTask; queue: UploadQueue }) {
   else detail = formatBytes(task.file.size, locale);
 
   async function retry() {
-    if (task.error === 'unauthorized') await refreshSession();
+    // If the server is unreachable, the upload itself reports that.
+    if (task.error === 'unauthorized') await refreshSession().catch(() => false);
     queue.retry(task.id);
   }
 

@@ -388,14 +388,28 @@ final class EnumeratorTests: XCTestCase {
         XCTAssertEqual(anchorMap(observer.anchor), ["personal": "11", Self.teamID: "50"])
     }
 
-    /// Errors of the personal feed still fail the batch (as before).
+    /// Errors of the personal feed still fail the batch (as before): no new anchor is handed
+    /// out, so the system asks again from the old one and misses nothing.
     func testPersonalFeedErrorStillFails() async {
         MockURLProtocol.reset { _ in .error(503, "unavailable") }
         let enumerator = FileProviderEnumerator(containerIdentifier: .workingSet, client: Fixtures.client(), layout: twoSpaces)
         let observer = MockChangeObserver(expectation(description: "error"))
-        enumerator.enumerateChanges(for: observer, from: SyncAnchorCodec.encode(["personal": "10", Self.teamID: "50"]))
+        let anchor = SyncAnchorCodec.encode(["personal": "10", Self.teamID: "50"])
+        enumerator.enumerateChanges(for: observer, from: anchor)
         await fulfillment(of: [observer.finished], timeout: 5)
         XCTAssertNotNil(observer.error)
+        XCTAssertNil(observer.anchor)
+
+        let since = CursorLog()
+        MockURLProtocol.reset { request in
+            since.record(request.query["space"] ?? "personal", request.query["cursor"] ?? "")
+            return .json(200, #"{"changes":[],"cursor":"60","hasMore":false}"#)
+        }
+        let retry = MockChangeObserver(expectation(description: "retry"))
+        enumerator.enumerateChanges(for: retry, from: anchor)
+        await fulfillment(of: [retry.finished], timeout: 5)
+        XCTAssertNil(retry.error)
+        XCTAssertEqual(since.all, ["personal": "10", Self.teamID: "50"])
     }
 
     /// A space that left the layout: the working set reports its folder deleted (the system

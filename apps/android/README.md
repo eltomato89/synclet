@@ -18,7 +18,7 @@ Sign-in happens in the browser (Custom Tab) on your own server, so SSO works; th
 Two Gradle modules:
 
 - `:core` (Android library, no UI): `core/account` (accounts, token vault), `core/api` (sync API client, tus), `core/auth` (browser login), `core/cache` (listing and file cache), `core/events` (live event stream), `core/layout` (spaces and document IDs), `core/upload` (upload queue and worker logic).
-- `:app` (application): `ui/*` (Compose screens: accounts, browser, preview, recent, search, trash, uploads, settings, share links, more), `login` (browser sign-in), `provider` (DocumentsProvider), `share` (share target), `sync` (background work), plus `AppGraph`, the hand-wired dependency container that `SyncletApp` creates once.
+- `:app` (application): `ui/*` (Compose screens: accounts, browser, preview, recent, search, trash, uploads, settings, share links, more), `login` (browser sign-in), `provider` (DocumentsProvider), `share` (share target), `sync` (live updates while the app is in the foreground, late revocation of signed-out devices), plus `AppGraph`, the hand-wired dependency container that `SyncletApp` creates once.
 
 ## Build
 
@@ -66,7 +66,7 @@ Run on a phone and a tablet before a release. Each step lists the expected resul
 8. **Large upload:** upload a video of 200 MB or more and lock the device. Expected: the upload continues with a progress notification. Enable airplane mode during an upload. Expected: it resumes afterwards without a duplicate.
 9. **Storage full:** upload into a space without room (quota or full disk). Expected: "Storage full" with "Try Again".
 10. **Revoked device:** revoke the device in the web admin area. Expected: the app and the Files app show "Sign In Again"; signing in again restores everything and waiting uploads continue.
-11. **Sign out:** sign out. Expected: the root disappears from the Files app and the account's uploads and caches are deleted.
+11. **Sign out:** sign out. Expected: the root disappears from the Files app and the account's uploads and caches are deleted. Repeat in airplane mode. Expected: signed out at once; after going online the device disappears from the server's device list.
 12. **Live updates:** change a file on the web with the app in the foreground. Expected: the view updates within seconds. With the app in the background, the Files app shows the change when opened.
 13. **Tablet (600 dp or wider):** Expected: navigation rail, list on the left, preview on the right.
 14. **Themes and languages:** switch light/dark and German/English. Expected: all screens follow.
@@ -77,7 +77,7 @@ Run on a phone and a tablet before a release. Each step lists the expected resul
 1. Create the upload keystore once with `keytool` (see `keystore.properties.example` for the alias and file name), copy the example to `keystore.properties` and fill it in. Never commit `keystore.properties` or the keystore.
 2. Build: `./build_release.sh <version> [--github <tag>] [--play]`.
    - Writes a signed `Synclet.apk` and `Synclet.aab`; `--github <tag>` attaches the APK to that existing GitHub release (the download links on the website and in the README point at `releases/latest/download/Synclet.apk`); `--play` uploads the AAB to the internal test track, `--play --track alpha` to closed testing. The Play release notes come from `app/src/main/play/release-notes/<locale>/default.txt`; update them before each upload.
-   - **Every GitHub release must carry `Synclet.apk`**: `releases/latest` always points at the newest release, so a release without the APK makes the README and website download links return 404. The workflow `.github/workflows/android.yml` does this automatically: when a release is published it builds the signed APK from the release tag and attaches `Synclet.apk`. Manually: `./build_release.sh <version> --github <tag>`, or run the workflow with a tag (Actions → Android → Run workflow).
+   - **Every GitHub release must carry `Synclet.apk`**: `releases/latest` always points at the newest release, so a release without the APK makes the README and website download links return 404. The workflow `.github/workflows/android.yml` does this automatically: when a release is published it runs the unit tests and lint on the release tag and, only if they pass, builds the signed APK and attaches `Synclet.apk`. Manually: `./build_release.sh <version> --github <tag>`, or run the workflow with a tag (Actions → Android → Run workflow).
    - The workflow signs with three repository secrets: `SYNCLET_ANDROID_KEYSTORE_B64` (`base64 -i synclet-release.jks`), `SYNCLET_KEYSTORE_PASSWORD` and `SYNCLET_KEY_PASSWORD` (alias `synclet`). Set them once with `gh secret set`.
    - `versionCode` is the UTC time as `yyDDDHHmm` (year, day of year, hour, minute), for example `262891230`. It grows monotonically and stays below Play's limit of 2,100,000,000.
 3. Play App Signing: Google manages the app signing key; we sign with the upload key. The same APK goes to GitHub.
@@ -107,6 +107,7 @@ Permission justifications:
 - No offline browsing or pinning of folders.
 - No camera auto-upload.
 - No push notifications: the Files app views are current when you open them.
-- Third-party apps decide when they save: an edit is uploaded when the other app closes the file.
+- An edit whose upload failed stays the file's content on this device: other apps see it with a "Not uploaded" note until you retry or discard it under **More → Uploads**.
+- Third-party apps decide when they save: an edit is uploaded when the other app closes the file. If that app crashes, or hands the file over in a way that hides the close (`detachFd()`), the edit is kept under **More → Uploads**; "Try Again" uploads it as a separate copy. Edits interrupted by the end of the Synclet process are uploaded at the next start, as a separate copy unless the other app had closed the file.
 - Android 15 limits `dataSync` foreground services in time; the upload resumes (tus) when the system stops it.
 - Self-signed certificates are not supported in release builds (system CAs only).

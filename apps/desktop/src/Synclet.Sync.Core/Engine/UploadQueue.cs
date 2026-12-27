@@ -11,7 +11,8 @@ namespace Synclet.Sync.Core.Engine;
 /// One local change to upload. <see cref="Key"/> is the platform's key of the local file (inode, file id or
 /// path); a newer request with the same key replaces a pending one. Without <see cref="ItemId"/> the file is new
 /// (<see cref="ParentId"/> and <see cref="Name"/> required); with it, its content replaces the item's
-/// (<see cref="BaseEtag"/> = the content etag the local file is based on, required).
+/// (<see cref="BaseEtag"/> = the content etag the local file is based on, required); <see cref="ParentId"/> and
+/// <see cref="Name"/> then say where the file is created again when the server no longer has the item.
 /// </summary>
 public sealed record UploadRequest(string Key, string? ItemId, string? ParentId, string? Name, string LocalPath, string? BaseEtag);
 
@@ -44,8 +45,10 @@ public sealed record UploadProgress(UploadRequest Request, string Name, long Byt
 /// reported through <see cref="Blocked"/>.</item>
 /// <item>Any other 4xx except 401, 404, 408, <c>409 name_conflict</c>, a 409 without code (a tus offset mismatch
 /// that outlasted its resyncs), 412, 423 and 429 (e.g. 413, 403, <c>400 invalid_name</c>): given up at once.</item>
-/// <item>Everything else (transport, 5xx, 408, 423, 429, a 404/412 left over, unreadable local file): back off
-/// <c>min(2 s · 2^n, 300 s)</c>, given up after <see cref="MaxAttempts"/> attempts.</item>
+/// <item>Everything else backs off <c>min(2 s · 2^n, 300 s)</c>. What says nothing about the upload itself (no
+/// connection, 5xx, 408, 423, 429, unreadable local file) is retried without limit, so a local edit is never dropped;
+/// from the <see cref="MaxAttempts"/>th attempt on it is reported through <see cref="Blocked"/>, except a missing
+/// connection. A 404, 409 or 412 left over is given up after <see cref="MaxAttempts"/> such answers.</item>
 /// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
 /// </list>
 /// A local file that no longer exists drops its entry. Giving up calls <c>failed</c> (unless a newer request of
@@ -73,6 +76,8 @@ public sealed class UploadQueue
     private readonly object _gate = new();
     // Conflict-copy name per row id, so a retried attempt reuses it (and finds its own earlier copy).
     private readonly ConcurrentDictionary<long, string> _conflictNames = new();
+    // Answers per row id that count towards giving up (a row's Attempts also count unreachable servers).
+    private readonly ConcurrentDictionary<long, int> _refused = new();
     private TaskCompletionSource _wake = NewSignal();
 
     public UploadQueue(ISyncApi api, SyncStateDb db, TimeProvider time, string deviceName, string fallbackDevice)
@@ -88,8 +93,9 @@ public sealed class UploadQueue
     public event Action? Changed;
 
     /// <summary>
-    /// An upload waits for its space (<c>503 space_unavailable</c>) or for server storage (<c>507</c>) and is
-    /// retried every <see cref="BlockedRetry"/>; the platform shows this as a sync problem.
+    /// An upload waits for its space (<c>503 space_unavailable</c>) or for server storage (<c>507</c>), or keeps
+    /// failing for another reason that may pass, and is retried every <see cref="BlockedRetry"/>; the platform shows
+    /// this as a sync problem.
     /// </summary>
     public event Action<UploadRequest, SyncApiException>? Blocked;
 
@@ -98,6 +104,9 @@ public sealed class UploadQueue
     /// completed or given up as decided, so a faulty callback neither stops the dispatcher nor repeats the upload.
     /// </summary>
     public event Action<Exception>? CallbackError;
+
+    /// <summary>A local file is read to hash it (for tests).</summary>
+    internal Action<string>? Hashing { get; set; }
 
     /// <summary>
     /// Progress of the running uploads (on any thread; at every chunk the API client reports, not throttled). The
@@ -122,6 +131,15 @@ public sealed class UploadQueue
         lock (_gate) Store(request);
         Wake();
         Raise(() => Changed?.Invoke());
+    }
+
+    /// <summary>
+    /// Drops the entry of <paramref name="key"/>, if any: its file is not what was queued any more. An attempt that runs
+    /// already finishes (and still reports its result); it is not repeated.
+    /// </summary>
+    public void Cancel(string key)
+    {
+        if (_db.GetUploadByKey(key) is { } row) Remove(row);
     }
 
     /// <summary>
@@ -216,7 +234,8 @@ public sealed class UploadQueue
         }
         catch (SyncApiException e)
         {
-            await RetryOrFailAsync(row, request, e, failed).ConfigureAwait(false);
+            if (IsPassing(e)) Retry(row, request, e, report: !e.IsTransport);
+            else await RetryOrFailAsync(row, request, e, failed).ConfigureAwait(false);
             return;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException
@@ -224,7 +243,7 @@ public sealed class UploadQueue
         {
             // Unreadable or locked local file, or a network/response error that escaped the API client's
             // wrapping (e.g. a timeout surfacing as OperationCanceledException): retried like a transport error.
-            await RetryOrFailAsync(row, request, SyncApiException.Transport(e), failed).ConfigureAwait(false);
+            Retry(row, request, SyncApiException.Transport(e), report: e is IOException or UnauthorizedAccessException);
             return;
         }
 
@@ -253,6 +272,7 @@ public sealed class UploadQueue
             _db.CompleteUpload(row.Id);
         }
         _conflictNames.TryRemove(row.Id, out _);
+        _refused.TryRemove(row.Id, out _);
         Raise(() => Changed?.Invoke());
         Wake();
     }
@@ -274,14 +294,26 @@ public sealed class UploadQueue
     private async Task RetryOrFailAsync(UploadRow row, UploadRequest request, SyncApiException error,
         Func<UploadRequest, SyncApiException, Task> failed)
     {
-        if (row.Attempts + 1 >= MaxAttempts)
-        {
+        if (_refused.AddOrUpdate(row.Id, 1, (_, n) => n + 1) >= MaxAttempts)
             await GiveUpAsync(row, request, error, failed).ConfigureAwait(false);
-            return;
-        }
+        else
+            Retry(row, request, error, report: false);
+    }
+
+    /// <summary>Keeps the entry for another attempt; one that keeps failing is <paramref name="report"/>ed.</summary>
+    private void Retry(UploadRow row, UploadRequest request, SyncApiException error, bool report)
+    {
         var wait = Backoff(row.Attempts);
         if (error.RetryAfter is { } after && after > wait) wait = after < BackoffMax ? after : BackoffMax;
         _db.FailUpload(row.Id, ErrorText(error), _time.GetUtcNow() + wait);
+        if (report && row.Attempts + 1 >= MaxAttempts) Raise(() => Blocked?.Invoke(request, error));
+        Wake();
+    }
+
+    /// <summary>The server is reachable again: entries that wait for their next attempt after a failure are due now.</summary>
+    public void RetryNow()
+    {
+        _db.RetryUploadsNow();
         Wake();
     }
 
@@ -316,6 +348,9 @@ public sealed class UploadQueue
             or HttpStatusCode.PreconditionFailed or HttpStatusCode.Locked or HttpStatusCode.TooManyRequests)
         && !(e.Status == HttpStatusCode.Conflict && e.Code is SyncErrorCodes.NameConflict or null);
 
+    /// <summary>The connection or the server's state, not an answer to this upload: it can succeed later unchanged.</summary>
+    private static bool IsPassing(SyncApiException e) => e.IsTransient || e.Status == HttpStatusCode.RequestTimeout;
+
     private static string ErrorText(SyncApiException e) => e.Code ?? e.Message;
 
     /// <summary>Runs an event handler; its exception goes to <see cref="CallbackError"/> (whose own exception is dropped).</summary>
@@ -335,6 +370,7 @@ public sealed class UploadQueue
     {
         _db.CompleteUpload(row.Id); // a no-op when the row was superseded meanwhile
         _conflictNames.TryRemove(row.Id, out _);
+        _refused.TryRemove(row.Id, out _);
         Raise(() => Changed?.Invoke());
         Wake();
     }
@@ -357,24 +393,41 @@ public sealed class UploadQueue
 
     // ---------------- one attempt ----------------
 
-    private sealed record Local(FileStream File, long Length, string Sha256, DateTimeOffset ModifiedAt)
+    private sealed class Local(FileStream file, long length, DateTimeOffset modifiedAt, IProgress<long> progress, Action hashing)
     {
-        public Stream Rewound()
-        {
-            File.Position = 0;
-            return File;
-        }
+        private string? _sha256;
 
-        public bool Matches(SyncItem? item) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
-            && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
-
-        public bool Matches(ItemRecord? item) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
-            && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
+        public long Length => length;
+        public DateTimeOffset ModifiedAt => modifiedAt;
 
         /// <summary>Reports the bytes the current request sent.</summary>
-        public IProgress<long>? Progress { get; init; }
+        public IProgress<long> Progress => progress;
+
+        public Stream Rewound()
+        {
+            file.Position = 0;
+            return file;
+        }
+
+        public Task<bool> MatchesAsync(SyncItem? item, CancellationToken ct) =>
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+
+        public Task<bool> MatchesAsync(ItemRecord? item, CancellationToken ct) =>
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+
+        private async Task<bool> HasHashAsync(string sha, CancellationToken ct) =>
+            string.Equals(sha, await HashAsync(ct).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Reads the whole file, once per attempt. Not remembered longer: a program can change the content and keep size
+        /// and time.
+        /// </summary>
+        public async Task<string> HashAsync(CancellationToken ct)
+        {
+            if (_sha256 is not null) return _sha256;
+            hashing();
+            return _sha256 = await UploadQueue.HashAsync(Rewound(), length, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Raises <see cref="Progress"/> for one attempt: from <see cref="Begin"/> on, ending once with <see cref="End"/>.</summary>
@@ -419,12 +472,22 @@ public sealed class UploadQueue
         });
         var length = file.Length;
         var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file.SafeFileHandle), TimeSpan.Zero);
-        var local = new Local(file, length, await HashAsync(file, length, ct).ConfigureAwait(false), mtime) { Progress = tracker };
+        var local = new Local(file, length, mtime, tracker, () => Hashing?.Invoke(row.LocalPath));
+        // A small file is read here once: a read error is then reported as one of the file, not of the connection. A large
+        // one is only hashed when its content must be compared.
+        if (length <= SyncApiClient.DirectUploadLimit) await local.HashAsync(ct).ConfigureAwait(false);
         tracker.Begin(length);
 
         if (row.ItemId is null)
-            return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row.ItemId, ct)
+            return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row, ct)
                 .ConfigureAwait(false), null, null);
+
+        // Touched, but the same content, time and base as the server's version (e.g. Windows only lost its in-sync mark).
+        if (_db.GetItem(row.ItemId) is { } known && known.ContentEtag == row.BaseEtag
+            && known.ModifiedAt.ToUnixTimeMilliseconds() == mtime.ToUnixTimeMilliseconds()
+            && await local.MatchesAsync(known, ct).ConfigureAwait(false)
+            && await GetOrNullAsync(row.ItemId, ct).ConfigureAwait(false) is { } same && same.ContentEtag == row.BaseEtag)
+            return new UploadResult(request, same, null, null);
 
         SyncItem? server;
         try
@@ -446,16 +509,16 @@ public sealed class UploadQueue
         if (server is null)
         {
             // Deleted on the server: upload as a new file into the previous folder (or the space root).
-            var item = await UploadNewAsync(local, row.ParentId ?? RootOf(row.ItemId, null), name, row.ItemId, ct)
+            var item = await UploadNewAsync(local, row.ParentId ?? RootOf(row, null), name, row, ct)
                 .ConfigureAwait(false);
             return new UploadResult(request, item, null, null);
         }
-        if (local.Matches(server)) return new UploadResult(request, server, null, null);
+        if (await local.MatchesAsync(server, ct).ConfigureAwait(false)) return new UploadResult(request, server, null, null);
 
         // Changed on both sides: the local content becomes a conflict copy next to the server's version.
         var copyName = _conflictNames.GetOrAdd(row.Id, _ => ConflictNames.Build(server.Name, _deviceName,
             TimeZoneInfo.ConvertTime(_time.GetUtcNow(), _time.LocalTimeZone).DateTime, _fallbackDevice));
-        var copy = await UploadNewAsync(local, server.ParentId ?? row.ParentId ?? RootOf(row.ItemId, null), copyName, row.ItemId, ct)
+        var copy = await UploadNewAsync(local, server.ParentId ?? row.ParentId ?? RootOf(row, null), copyName, row, ct)
             .ConfigureAwait(false);
         return new UploadResult(request, server, copy, row.ItemId);
     }
@@ -467,7 +530,7 @@ public sealed class UploadQueue
     /// before the server reports the clash): the same content → the server's item (fetched, re-checked), other
     /// content → <c>rename</c> at once. A missing parent falls back to the root of its space.
     /// </summary>
-    private async Task<SyncItem> UploadNewAsync(Local local, string parentId, string name, string? itemId, CancellationToken ct)
+    private async Task<SyncItem> UploadNewAsync(Local local, string parentId, string name, UploadRow row, CancellationToken ct)
     {
         while (true)
         {
@@ -476,10 +539,11 @@ public sealed class UploadQueue
                 var clash = false;
                 if (_db.GetItem(parentId) is { Listed: true } && _db.Lookup(parentId, name) is { } sibling)
                 {
-                    var current = sibling.IsFolder || !local.Matches(sibling) ? null : await GetOrNullAsync(sibling.Id, ct).ConfigureAwait(false);
-                    if (local.Matches(current) && current!.ParentId == parentId) return current;
+                    var same = await local.MatchesAsync(sibling, ct).ConfigureAwait(false);
+                    var current = same ? await GetOrNullAsync(sibling.Id, ct).ConfigureAwait(false) : null;
+                    if (await local.MatchesAsync(current, ct).ConfigureAwait(false) && current!.ParentId == parentId) return current;
                     // Taken by other content (a stale mirror at worst costs a "(2)" name); gone on the server: try as usual.
-                    clash = sibling.IsFolder || !local.Matches(sibling) || current?.ParentId == parentId;
+                    clash = !same || current?.ParentId == parentId;
                 }
                 if (!clash)
                 {
@@ -490,14 +554,14 @@ public sealed class UploadQueue
                     }
                     catch (SyncApiException e) when (e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict)
                     {
-                        if (local.Matches(e.Item)) return e.Item!;
+                        if (await local.MatchesAsync(e.Item, ct).ConfigureAwait(false)) return e.Item!;
                     }
                 }
                 return await _api.UploadNewAsync(parentId, name, local.Rewound(), local.Length, local.ModifiedAt,
                     OnConflict.Rename, local.Progress, ct).ConfigureAwait(false);
             }
             catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound
-                                             && RootOf(itemId, parentId) is { } root && root != parentId)
+                                             && RootOf(row, parentId) is { } root && root != parentId)
             {
                 parentId = root;
             }
@@ -516,11 +580,15 @@ public sealed class UploadQueue
         }
     }
 
-    /// <summary>Root of the space the item (or else the folder) belongs to, as far as the mirror knows; else the personal root.</summary>
-    private string RootOf(string? itemId, string? folderId)
+    /// <summary>
+    /// Root of the space the item (or else the folder) belongs to, as far as the mirror knows, else of the space the
+    /// upload was queued for; the personal root when that is gone.
+    /// </summary>
+    private string RootOf(UploadRow row, string? folderId)
     {
-        var spaceId = (itemId is null ? null : _db.GetItem(itemId)?.SpaceId)
+        var spaceId = (row.ItemId is null ? null : _db.GetItem(row.ItemId)?.SpaceId)
                       ?? (folderId is null ? null : _db.GetItem(folderId)?.SpaceId)
+                      ?? row.SpaceId
                       ?? SyncIds.PersonalSpace;
         return _db.GetSpaces().FirstOrDefault(s => s.Id == spaceId)?.RootId ?? SyncIds.PersonalRoot;
     }

@@ -183,7 +183,7 @@ final class LiveAPITests: XCTestCase {
 
     /// The file changed on the server (another client, `v1 → v2`) while this Mac still has
     /// `v1`: `PUT` with `If-Match: v1` → 412 with the server item; the extension's modify path
-    /// then uploads the local content as `"<base> (Konflikt <device> <date>).<ext>"` next to it
+    /// then uploads the local content as `"<base> (Conflict <device> <date>).<ext>"` next to it
     /// and keeps the server version.
     func testStaleReplaceConflictCreatesNamedCopy() async throws {
         let live = try await live()
@@ -220,7 +220,7 @@ final class LiveAPITests: XCTestCase {
         XCTAssertEqual(result.item.syncItem?.contentEtag, web.contentEtag)
 
         let siblings = try await api.children(of: SyncItem.rootID, limit: 1000).items
-        let expectedPrefix = "live-conflict-\(tag) (Konflikt Live-Mac "
+        let expectedPrefix = "live-conflict-\(tag) (\(ConflictNaming.localizedWord) Live-Mac "
         let copies = siblings.filter { $0.name.hasPrefix(expectedPrefix) && $0.name.hasSuffix(").txt") }
         XCTAssertEqual(copies.count, 1, "\(siblings.map(\.name))")
         let copy = try XCTUnwrap(copies.first)

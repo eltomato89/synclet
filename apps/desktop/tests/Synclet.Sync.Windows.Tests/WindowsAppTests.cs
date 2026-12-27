@@ -217,6 +217,13 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Directory.CreateDirectory(Root);
         File.WriteAllText(Path.Combine(Root, "keep.txt"), "x");
         var unregistered = new List<(string Id, string Root)>();
+        var stateFile = Path.Combine(_paths.AccountDirectory(_account), WindowsAccountHost.StateFile);
+        LocalState.Open(stateFile).Dispose();
+        bool RebuildPending()
+        {
+            using var state = LocalState.Open(stateFile);
+            return state.RebuildPending;
+        }
 
         var cleaned = new List<(string Root, bool Dry)>();
         SyncRootCleanupResult Clean(string root, bool dry)
@@ -228,6 +235,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
         var dry = InstallerCommands.UnregisterStoredRoots(_paths, _log, id => id == Id, true, Clean, (id, root) => unregistered.Add((id, root)));
         Assert.Equal(1, dry.Roots);
         Assert.Empty(unregistered); // a dry run changes nothing
+        Assert.False(RebuildPending());
         Assert.Equal([(Root, true)], cleaned);
         cleaned.Clear();
 
@@ -237,6 +245,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
         Assert.Equal(new SyncRootCleanupResult(2, 1, 0, 0), result.Cleanup);
         Assert.Equal([(Root, false)], cleaned);
         Assert.Equal([(Id, Root)], unregistered);
+        Assert.True(RebuildPending()); // with the state kept, the removed stubs are no deletes after a reinstall
         Assert.True(File.Exists(Path.Combine(Root, "keep.txt")));
     }
 

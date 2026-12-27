@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { listenClientFactory, listenConnectionString, usesTransactionPooler } from './pg-listen-client';
+import { skipForEnvironment } from '../../test/skip';
 
 // The parser of the installed `pg` (a transitive dependency), exactly what the client will use.
 const { parse } = createRequire(require.resolve('pg'))('pg-connection-string') as { parse(s: string): { ssl?: unknown } };
@@ -45,6 +46,8 @@ describe('listenConnectionString (Prisma DATABASE_URL → pg)', () => {
   it("detects Prisma's transaction-pooler flag", () => {
     expect(usesTransactionPooler('postgresql://u:p@db/s?pgbouncer=true')).toBe(true);
     expect(usesTransactionPooler('postgresql://u:p@db/s')).toBe(false);
+    // Must not stop the module from loading: Prisma reports the unusable URL when it connects.
+    expect(usesTransactionPooler('postgresql://u:p@db:port/s')).toBe(false);
   });
 });
 
@@ -81,7 +84,7 @@ describe('listenClientFactory', () => {
     if (tls) {
       // The test server offers TLS: nothing to fall back from.
       await first.end();
-      return;
+      return skipForEnvironment('the test database offers TLS: sslmode=prefer fallback');
     }
     const second = make();
     await second.connect();

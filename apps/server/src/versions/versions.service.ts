@@ -9,11 +9,11 @@ import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { APP_CONFIG, AppConfig } from '../config';
 import { splitExt } from '../common/names';
-import { absPath } from '../common/paths';
+import { absPath, isRealDirChain, parentRel } from '../common/paths';
 import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
 import { rethrowStorageError } from '../common/storage-errors';
-import { NO_HARDLINK } from '../files/fs-ops';
+import { mkdirSynced, NO_HARDLINK, syncDir } from '../files/fs-ops';
 import { JournalService, Tx } from '../journal/journal.service';
 import { PrismaService, TX_OPTS } from '../prisma/prisma.service';
 import { UUID } from '../sync/sync-ids';
@@ -132,6 +132,7 @@ export class VersionsService {
     if (!this.config.versions) return null;
     const item = await this.prisma.item.findFirst({ where: { id: itemId, spaceId: space.id, deletedAt: null } });
     if (!item || item.type !== 'file') return null;
+    if (!(await isRealDirChain(space.rootPath, parentRel(item.path)))) return null; // the caller's locked check refuses it
     return this.prepareFile(absPath(space.rootPath, item.path), item.contentHash);
   }
 
@@ -221,6 +222,7 @@ export class VersionsService {
       const dst = await this.freeStorePath(tx, item, dir);
       await this.publish(prep.tmp, dst, dir);
       prep.published = dst;
+      await syncDir(dir); // soon the only copy of this content
       const sha = prep.sha ?? item.contentHash ?? (await sha256File(dst));
       // `by` may come from outside (the office callback's editor id): unknown or malformed -> null.
       const createdBy = by && UUID.test(by) && (await tx.user.findUnique({ where: { id: by }, select: { id: true } })) ? by : null;
@@ -258,7 +260,7 @@ export class VersionsService {
   /** Renames the prepared temp into place; re-creates the item directory if a prune sweep removed it meanwhile. */
   private async publish(tmp: string, dst: string, dir: string): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      await mkdir(dir, { recursive: true });
+      await mkdirSynced(dir);
       try {
         await rename(tmp, dst);
         return;

@@ -1,6 +1,6 @@
 import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import type { AdminUserWire, UnassignedFolder } from '@synclet/shared';
-import type { Prisma, User } from '@prisma/client';
+import { Prisma, type User } from '@prisma/client';
 import * as argon2 from 'argon2';
 import { z } from 'zod';
 import { AuthGuard } from '../auth/auth.guard';
@@ -25,6 +25,7 @@ const PatchBody = z.object({
   password: z.string().min(10).max(200).optional(),
 });
 
+const emailTaken = () => new SyncError('name_conflict', 'email already in use');
 const lastAdmin = () => new SyncError('conflict', 'last admin', undefined, 409);
 
 @Controller('admin')
@@ -82,7 +83,7 @@ export class AdminUsersController {
       if (disabling || body.role === 'user') await this.assertNotLastAdmin(tx, user);
       if (body.email) {
         const email = body.email.toLowerCase();
-        if (await tx.user.findFirst({ where: { email, NOT: { id } } })) throw new SyncError('name_conflict', 'email already in use');
+        if (await tx.user.findFirst({ where: { email, NOT: { id } } })) throw emailTaken();
       }
       await tx.user.update({
         where: { id },
@@ -94,8 +95,12 @@ export class AdminUsersController {
         },
       });
       if (passwordHash) await this.users.setLocalPassword(tx, user, passwordHash);
-      if (disabling || passwordHash) await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'admin' } });
-    }, TX_OPTS);
+      if (disabling || passwordHash) await this.users.endSessions(tx, id);
+    }, TX_OPTS).catch((e) => {
+      // Lost a race against the same email.
+      if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw emailTaken();
+      throw e;
+    });
     return (await this.wires({ id }))[0];
   }
 
@@ -111,7 +116,7 @@ export class AdminUsersController {
       await this.assertNotLastAdmin(tx, user);
       const now = new Date();
       await tx.user.update({ where: { id }, data: { disabledAt: user.disabledAt ?? now } });
-      await tx.session.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: now, revokedReason: 'admin' } });
+      await this.users.endSessions(tx, id);
       await tx.syncDevice.updateMany({ where: { userId: id, revokedAt: null }, data: { revokedAt: now } });
       await tx.shareLink.updateMany({ where: { ownerId: id, revokedAt: null }, data: { revokedAt: now } });
     }, TX_OPTS);

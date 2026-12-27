@@ -7,13 +7,13 @@ import { inflateRawSync } from 'node:zlib';
 // Shared helpers for the specs. Project order (playwright.config.ts): files.spec.ts runs the
 // first-run setup and leaves the administrator; users.setup.ts signs in as it once and creates one
 // account per spec (SPEC_USERS); each spec then signs in once as its own user, so specs never see
-// each other's files and can run in parallel. admin.spec.ts and sso.spec.ts change server-wide
-// state and run last, one after the other. Logins are few on purpose: the server allows 10 per
+// each other's files and can run in parallel. admin-spaces.spec.ts, admin.spec.ts and sso.spec.ts
+// change server-wide state and run last, one after the other. Logins are few on purpose: the server allows 10 per
 // client IP in a burst, then one per 6 s (login, app login); `login` waits out a 429.
 
 export const BASE_URL = process.env.SYNCLET_URL ?? 'http://localhost:8080';
 export const ADMIN = { login: 'e2e', password: 'correct horse battery' };
-export const SPEC_USERS = ['trash', 'share', 'preview', 'search', 'upload', 'versions', 'applogin', 'office', 'owner', 'folders'] as const;
+export const SPEC_USERS = ['trash', 'share', 'preview', 'search', 'upload', 'versions', 'applogin', 'office', 'owner', 'folderupload', 'folderzip'] as const;
 export type SpecUser = (typeof SPEC_USERS)[number];
 export const USER_PASSWORD = 'correct horse battery';
 export const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../apps/server/test/fixtures');

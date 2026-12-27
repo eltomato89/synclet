@@ -8,6 +8,7 @@ import type { IndexSpace } from '../common/types';
 import { FilesService } from '../files/files.service';
 import { SchedulerService } from '../indexer/scheduler.service';
 import { ItemStore } from '../journal/item-store';
+import type { Tx } from '../journal/journal.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { ItemResolver, type Resolved } from '../sync/item-resolver';
 import { toSyncId } from '../sync/sync-ids';
@@ -23,6 +24,8 @@ type Step =
   | { kind: 'abort'; error: string }
   | { kind: 'cancelled' };
 interface ItemRun { step: Step; items: number; bytes: bigint }
+/** Writes a finished item into the operation, within the transaction that copied or deleted it. */
+type RecordDone = (tx: Tx, run: ItemRun) => Promise<void>;
 
 const isAbort = (e: unknown) => (e as Error | null)?.name === 'AbortError';
 const json = (v: unknown) => v as Prisma.InputJsonValue;
@@ -32,7 +35,9 @@ const json = (v: unknown) => v as Prisma.InputJsonValue;
  * operations with SKIP LOCKED – at most one running per user, MAX_PARALLEL_OPERATIONS in total –
  * and works through `sourceIds` from `nextIndex`, one top-level item at a time (each item all or
  * nothing). Rights are checked again per item. A name conflict without a decision parks the
- * operation as `waiting`; `cancelled` (set by the API) stops it between two items or files.
+ * operation as `waiting`. The progress is committed together with a delete or copy, so an operation
+ * resumed after a crash never handles such an item twice (a move finds the item at its target).
+ * `cancelled` (set by the API) stops it between two items or files.
  */
 @Injectable()
 export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy {
@@ -153,8 +158,12 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
 
   /** Progress after a finished item, also for a cancelled operation; false = stop (no longer running). */
   private async saveItemDone(id: string, data: Prisma.OperationUpdateManyMutationInput): Promise<boolean> {
-    await this.prisma.operation.updateMany({ where: { id, status: { in: ['running', 'cancelled'] } }, data });
+    await this.writeItemDone(this.prisma, id, data);
     return (await this.prisma.operation.findUnique({ where: { id }, select: { status: true } }))?.status === 'running';
+  }
+
+  private async writeItemDone(db: Tx, id: string, data: Prisma.OperationUpdateManyMutationInput): Promise<void> {
+    await db.operation.updateMany({ where: { id, status: { in: ['running', 'cancelled'] } }, data });
   }
 
   private async finish(id: string, status: 'done' | 'failed', data: Prisma.OperationUpdateManyMutationInput): Promise<void> {
@@ -183,7 +192,12 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
         progress = this.save(id, { doneBytes: base + copied }).catch(() => {});
       };
       const oneShot = answered?.decision && answered.sourceId === sourceId ? answered : null;
-      const run = await this.runItem(op, sourceId, decision, oneShot, signal, onBytes);
+      const doneData = (run: ItemRun, result: OperationResult): Prisma.OperationUpdateManyMutationInput =>
+        ({ nextIndex: i + 1, doneItems: doneItems + run.items, doneBytes: base + run.bytes, results: json([...results, result]), conflict: Prisma.DbNull });
+      const recordDone: RecordDone = async (tx, run) => {
+        if (run.step.kind === 'result') await this.writeItemDone(tx, id, doneData(run, run.step.result));
+      };
+      const run = await this.runItem(op, sourceId, decision, oneShot, signal, onBytes, recordDone);
       await progress; // a late progress write must not lower the totals saved below
       const step = run.step;
       if (step.kind === 'cancelled') return;
@@ -195,16 +209,17 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
         await this.finish(id, 'failed', { error: step.error, nextIndex: i, doneItems, doneBytes, results: json(results) });
         return;
       }
+      // Recorded even when the operation was cancelled during this item: it is done on disk.
+      const running = await this.saveItemDone(id, doneData(run, step.result));
       results.push(step.result);
       doneItems += run.items;
       doneBytes = base + run.bytes;
-      // Recorded even when the operation was cancelled during this item: it is done on disk.
-      if (!(await this.saveItemDone(id, { nextIndex: i + 1, doneItems, doneBytes, results: json(results), conflict: Prisma.DbNull }))) return;
+      if (!running) return;
     }
     await this.finish(id, 'done', {});
   }
 
-  private async runItem(op: Operation, sourceId: string, decision: ConflictAction | null, oneShot: StoredConflict | null, signal: AbortSignal, onBytes: (n: number) => void): Promise<ItemRun> {
+  private async runItem(op: Operation, sourceId: string, decision: ConflictAction | null, oneShot: StoredConflict | null, signal: AbortSignal, onBytes: (n: number) => void, recordDone: RecordDone): Promise<ItemRun> {
     const user = { id: op.userId };
     let src: Resolved & { item: Item };
     try {
@@ -230,7 +245,7 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
 
     if (op.kind === 'delete') {
       try {
-        await this.files.remove(src.space, src.item.id, op.userId);
+        await this.files.remove(src.space, src.item.id, op.userId, { inTx: (tx) => recordDone(tx, result('done')) });
         return result('done');
       } catch (e) {
         return onError(e);
@@ -262,25 +277,29 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
           return { step: { kind: 'waiting', conflict: await this.conflictOf(src.item, existing, sourceId, bytes, canReplace) }, items, bytes };
         }
         if (action === 'skip') return result('skipped');
-        if (action === 'replace' && op.kind === 'move') {
+        // Names that differ only in case (made on the host) are replaced one by one, each with its own decision.
+        if (action === 'replace' && op.kind === 'move' && (await this.sameNames(existing, src.item.id)) > 0) {
           try {
             await this.files.remove(dst.space, existing.id, op.userId);
           } catch (e) {
             return onError(e);
           }
+          continue;
         }
       }
       try {
         const out = op.kind === 'copy'
           ? await this.files.copy(src.space, dst.space, src.item.id, parentId, {
             onConflict: action === 'keepBoth' ? 'rename' : 'fail', onProgress: onBytes, signal,
+            inTx: (tx, copy) => recordDone(tx, result('done', { resultId: toSyncId(copy) })),
             // Replace trashes the old item only once the copy is complete (a long copy may be cancelled).
             ...(existing && action === 'replace' ? { beforePublish: () => this.trashIfUnchanged(dst.space, existing, op.userId) } : {}),
           })
           : await this.files.update(src.space, src.item.id, {
             parentId, targetSpace: dst.space,
             ...(existing && action === 'keepBoth' ? { name: await this.freeNameIn(dst.space, parentId, name, src.item.type === 'folder') } : {}),
-          });
+            // Trashed together with the move: a move that fails leaves the old item in place.
+          }, existing && action === 'replace' ? { replace: { itemId: existing.id, by: op.userId } } : {});
         return result('done', { resultId: toSyncId(out) });
       } catch (e) {
         // Taken meanwhile (someone created the name in parallel): look again and decide.
@@ -289,6 +308,13 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
       }
     }
     return result('failed', { error: 'name_conflict' });
+  }
+
+  /** Further live items with the name of `item` in its folder, apart from `sourceId`. */
+  private sameNames(item: Item, sourceId: string): Promise<number> {
+    return this.prisma.item.count({
+      where: { spaceId: item.spaceId, parentId: item.parentId, nameKey: item.nameKey, deletedAt: null, id: { notIn: [item.id, sourceId] } },
+    });
   }
 
   /**

@@ -1,4 +1,4 @@
-import type { AdminDeviceWire, AdminSessionWire } from '@synclet/shared';
+import type { AdminSessionWire, SyncDevice } from '@synclet/shared';
 import { ChevronLeft, LogOut, PencilLine } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -11,6 +11,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { StatusMessage } from '@/features/files/EmptyState';
 import { useAuth } from '@/lib/auth';
 import { formatBytes } from '@/lib/format';
+import { AccessTable, DevicesTable } from './AccessTable';
 import { useAdminTitle } from './AdminLayout';
 import { adminErrorKey } from './forms';
 import { formatDateTime, formatRelative, notify, Section, useDescribeUserAgent } from './parts';
@@ -21,11 +22,7 @@ import { IdentityBadges } from './UsersPage';
 type Confirm =
   | { kind: 'session'; session: AdminSessionWire; open: boolean }
   | { kind: 'allSessions'; open: boolean }
-  | { kind: 'device'; device: AdminDeviceWire; open: boolean };
-
-const PLATFORMS: Record<AdminDeviceWire['platform'], string> = {
-  ios: 'iOS', android: 'Android', macos: 'macOS', windows: 'Windows', linux: 'Linux', web: 'Web',
-};
+  | { kind: 'device'; device: SyncDevice; open: boolean };
 
 /** One user's open sessions (web logins) and sync devices, each revocable. */
 export function UserDetailPage() {
@@ -66,7 +63,11 @@ export function UserDetailPage() {
     );
   }
   if (!user && users.error) {
-    return <StatusMessage title={t('admin.users.loadError')} body={t(adminErrorKey(users.error))} />;
+    return (
+      <StatusMessage title={t('admin.users.loadError')} body={t(adminErrorKey(users.error))}>
+        <Button variant="outline" onClick={() => void users.refetch()} disabled={users.isFetching}>{t('common.retry')}</Button>
+      </StatusMessage>
+    );
   }
 
   const self = id === me?.id;
@@ -140,32 +141,11 @@ export function UserDetailPage() {
       </Section>
 
       <Section id="devices" title={t('admin.detail.devices')} description={t('admin.detail.devicesHint')} className="border-t">
-        <AccessTable
+        <DevicesTable
+          devices={devices.data}
           loading={devices.isPending}
           error={devices.error}
-          empty={t('admin.detail.noDevices')}
-          label={t('admin.detail.devices')}
-          head={[t('admin.detail.device'), t('admin.detail.app'), t('admin.detail.lastSeen')]}
-          rows={(devices.data ?? []).map((d) => ({
-            id: d.id,
-            cells: [
-              <span key="n" className="block min-w-0">
-                <span className="block truncate font-medium text-foreground" title={d.name}>{d.name}</span>
-                <span className="block text-xs text-muted-foreground">{PLATFORMS[d.platform] ?? d.platform}</span>
-              </span>,
-              <span key="v" className="tabular-nums">{d.appVersion}</span>,
-              <span key="l" title={d.lastSeenAt ? formatDateTime(d.lastSeenAt, locale) : undefined}>
-                {d.lastSeenAt ? formatRelative(d.lastSeenAt, locale) : t('admin.users.never')}
-              </span>,
-            ],
-            action: (
-              <Button variant="ghost" size="sm" onClick={() => setConfirm({ kind: 'device', device: d, open: true })} className="text-muted-foreground hover:text-destructive"
-                aria-label={t('admin.detail.revokeDeviceFor', { name: d.name })}
-              >
-                {t('admin.detail.revoke')}
-              </Button>
-            ),
-          }))}
+          onRevoke={(device) => setConfirm({ kind: 'device', device, open: true })}
         />
       </Section>
 
@@ -210,46 +190,6 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
     <div className="min-w-0">
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd className="mt-0.5 truncate text-foreground">{children}</dd>
-    </div>
-  );
-}
-
-function AccessTable({ loading, error, empty, label, head, rows }: {
-  loading: boolean;
-  error: unknown;
-  empty: string;
-  label: string;
-  head: [string, string, string];
-  rows: { id: string; cells: ReactNode[]; action: ReactNode }[];
-}) {
-  const { t } = useTranslation();
-  if (loading) {
-    return <div aria-hidden className="flex flex-col gap-2"><Skeleton className="h-10 w-full" /><Skeleton className="h-10 w-full" /></div>;
-  }
-  if (error && !rows.length) return <p className="text-sm text-destructive">{t(adminErrorKey(error))}</p>;
-  if (!rows.length) return <p className="rounded-lg border border-dashed px-4 py-6 text-sm text-muted-foreground">{empty}</p>;
-  return (
-    <div className="overflow-hidden rounded-lg border">
-      <table aria-label={label} className="w-full table-fixed border-separate border-spacing-0 text-sm">
-        <thead className="bg-canvas text-xs text-muted-foreground">
-          <tr className="[&>th]:h-8 [&>th]:border-b [&>th]:px-3 [&>th]:text-left [&>th]:font-medium">
-            <th scope="col">{head[0]}</th>
-            <th scope="col" className="hidden w-36 sm:table-cell">{head[1]}</th>
-            <th scope="col" className="hidden w-36 md:table-cell">{head[2]}</th>
-            <th scope="col" className="w-28"><span className="sr-only">{t('common.more')}</span></th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => (
-            <tr key={r.id} className="h-12 text-muted-foreground tabular-nums [&:not(:last-child)>td]:border-b [&>td]:border-border/70">
-              <td className="min-w-0 px-3">{r.cells[0]}</td>
-              <td className="hidden truncate px-3 sm:table-cell">{r.cells[1]}</td>
-              <td className="hidden truncate px-3 md:table-cell">{r.cells[2]}</td>
-              <td className="px-2 text-right">{r.action}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }

@@ -1,5 +1,5 @@
-import type { OfficeNewFormat, SyncAccount, SyncItem } from '@synclet/shared';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import type { OfficeNewFormat, SyncItem } from '@synclet/shared';
+import { useQueryClient } from '@tanstack/react-query';
 import { ClipboardPaste, FilePlus, FileSpreadsheet, FileText, FolderPlus, FolderUp, LayoutGrid, List, Plus, Presentation, Share2, Upload } from 'lucide-react';
 import { type KeyboardEvent, lazy, type MouseEvent, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -24,6 +24,7 @@ import { errorKey } from '@/features/files/errors';
 import { BrowserContextMenu, canShare, type ItemActions } from '@/features/files/FileActions';
 import { FileGrid } from '@/features/files/FileGrid';
 import { FileList, type MultiSelect } from '@/features/files/FileList';
+import type { FolderData } from '@/features/files/folderChanges';
 import { FolderConflictDialog } from '@/features/files/FolderConflictDialog';
 import { pickedFromInputFiles } from '@/features/files/folderUpload';
 import {
@@ -32,7 +33,6 @@ import {
 import { useRevealParam } from '@/features/files/reveal';
 import { SelectionBar } from '@/features/files/SelectionBar';
 import { type SelectionAction, useSelection } from '@/features/files/selection';
-import { UploadPanel } from '@/features/files/UploadPanel';
 import { getUploadQueue, type UploadQueue } from '@/features/files/uploads';
 import { useFolderUpload } from '@/features/files/useFolderUpload';
 import { MORE_FORMATS, openOfficeTab, PRIMARY_FORMATS, reserveOfficeTab } from '@/features/office/office';
@@ -42,7 +42,7 @@ import { quickLookEntries } from '@/features/preview/navigation';
 import { isPreviewable, syncPreviewSource } from '@/features/preview/source';
 import { ReadOnlyBanner } from '@/features/spaces/ReadOnlyBanner';
 import { markSpaceUnavailable, PERSONAL, spaceIdOfRoot, spaceOfItem } from '@/features/spaces/useSpaces';
-import { ApiError, api } from '@/lib/api';
+import { ApiError } from '@/lib/api';
 
 const NewFolderDialog = lazy(() => import('@/features/files/NewFolderDialog').then((m) => ({ default: m.NewFolderDialog })));
 const RenameDialog = lazy(() => import('@/features/files/RenameDialog').then((m) => ({ default: m.RenameDialog })));
@@ -87,32 +87,8 @@ type DialogState = { kind: 'newFolder' } | { kind: 'newOffice'; format: OfficeNe
 
 export function FilesPage() {
   const { folderId = ROOT_ID } = useParams();
-  const qc = useQueryClient();
-  const [queue] = useState(() => {
-    // Batch refreshes: a burst of finished uploads triggers one refetch per folder.
-    const pending = new Set<string>();
-    let timer: number | undefined;
-    return getUploadQueue((pid) => {
-      pending.add(pid);
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        for (const id of pending) void qc.invalidateQueries({ queryKey: ['folder', id] });
-        pending.clear();
-        void qc.invalidateQueries({ queryKey: ['account'] });
-        void qc.invalidateQueries({ queryKey: ['recent'] });
-        void qc.invalidateQueries({ queryKey: ['search'] });
-      }, 250);
-    });
-  });
-  const account = useQuery({ queryKey: ['account'], queryFn: () => api<SyncAccount>('/sync/v1/account') });
-  useEffect(() => { if (account.data) queue.setMaxUploadBytes(account.data.maxUploadBytes); }, [account.data, queue]);
-
-  return (
-    <>
-      {FOLDER_ID.test(folderId) ? <FolderBrowser key={folderId} folderId={folderId} queue={queue} /> : <NotFound />}
-      <UploadPanel queue={queue} />
-    </>
-  );
+  const queue = getUploadQueue();
+  return FOLDER_ID.test(folderId) ? <FolderBrowser key={folderId} folderId={folderId} queue={queue} /> : <NotFound />;
 }
 
 function NotFoundMessage() {
@@ -226,7 +202,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
 
   // ---- cache helpers: instant feedback, the invalidation refetch confirms ----------------------
   const patchItems = (fn: (list: SyncItem[]) => SyncItem[]) =>
-    qc.setQueryData<{ folder: SyncItem; items: SyncItem[] }>(['folder', folderId], (d) => (d ? { ...d, items: fn(d.items) } : d));
+    qc.setQueryData<FolderData>(['folder', folderId], (d) => (d ? { ...d, items: fn(d.items) } : d));
   const neighborOf = (item: SyncItem) => {
     const i = items.findIndex((x) => x.id === item.id);
     return (items[i + 1] ?? items[i - 1])?.id ?? null;
@@ -237,10 +213,12 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   const onDialogOpenChange = (o: boolean) => { if (!o) setDialog((cur) => (cur ? { ...cur, open: false } : cur)); };
 
   const download = (item: SyncItem) => {
-    mutations.download(item).catch((err: unknown) => notify.error(err instanceof ApiError ? t(errorKey(err)) : t('files.toast.downloadFailed')));
+    const failed = (err: unknown) => notify.error(t(errorKey(err, 'files.toast.downloadFailed')));
+    mutations.download(item, (e) => failed(e.code)).catch(failed);
   };
   const zip = (list: SyncItem[]) => {
-    downloadZip(list).catch(() => notify.error(t('files.bulk.zipFailed')));
+    const failed = (err: unknown) => notify.error(t(errorKey(err, 'files.bulk.zipFailed')));
+    downloadZip(list, (e) => failed(e.code)).catch(failed);
   };
   const open = (item: SyncItem) => {
     if (item.type === 'folder') navigate(folderPath(item.id));

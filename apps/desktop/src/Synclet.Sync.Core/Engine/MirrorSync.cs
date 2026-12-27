@@ -50,6 +50,8 @@ public sealed class MirrorSync
     // the space they were skipped in and their failed attempts; later drains of that space refetch them. Entries of
     // spaces that are no longer stored are dropped. Guarded by _commitLock.
     private readonly Dictionary<string, PendingRefetch> _pendingRefetch = new(StringComparer.Ordinal);
+    // Changes an earlier run committed but its host did not take (ReplayPending); guarded by _commitLock.
+    private IReadOnlyList<(long Seq, string ItemId, ItemRecord? Old)> _unreported;
 
     private sealed class PendingRefetch(string spaceId)
     {
@@ -62,11 +64,12 @@ public sealed class MirrorSync
         _api = api;
         _db = db;
         _host = host;
+        _unreported = db.GetPendingChanges();
     }
 
     /// <summary>
-    /// An <see cref="ISyncHost"/> callback threw (raised on the delivering thread). The notification counts as
-    /// delivered; the mirror state is committed either way.
+    /// An <see cref="ISyncHost"/> callback threw (raised on the delivering thread). The mirror state is committed
+    /// either way; remote changes are reported again after the next start (<see cref="ReplayPending"/>).
     /// </summary>
     public event Action<Exception>? HostCallbackFailed;
 
@@ -75,6 +78,32 @@ public sealed class MirrorSync
     /// the id's next journal entry corrects it. Raised on the delivering thread, like host notifications.
     /// </summary>
     public event Action<string, Exception>? RefetchAbandoned;
+
+    /// <summary>
+    /// Reports the remote changes again that an earlier run committed (their journal entries will not come again) but
+    /// whose host callback did not finish: the process ended in between, or the callback threw. Each item once, from
+    /// the state before its first such change to its current one. Call once at startup, when the host is ready.
+    /// </summary>
+    public void ReplayPending()
+    {
+        lock (_commitLock)
+        {
+            if (_unreported.Count == 0) return;
+            var changes = new List<ItemChange>();
+            // In the order of the latest entries, like a coalesced journal (parents before their children).
+            foreach (var entries in _unreported.GroupBy(u => u.ItemId, StringComparer.Ordinal).OrderBy(g => g.Last().Seq))
+            {
+                var old = entries.First().Old;
+                var now = _db.GetItem(entries.Key);
+                if (old is not null || now is not null) changes.Add(new ItemChange(old, now));
+            }
+            var (first, last) = (_unreported[0].Seq, _unreported[^1].Seq);
+            _unreported = [];
+            if (changes.Count == 0) _db.RemovePendingChanges(first, last);
+            else Enqueue(changes, first, last);
+        }
+        Deliver();
+    }
 
     // ----- listing -----
 
@@ -138,6 +167,7 @@ public sealed class MirrorSync
 
         var items = await FetchChildrenAsync(folderId, ct).ConfigureAwait(false);
         var changes = new List<ItemChange>();
+        long pending = 0;
         lock (_commitLock)
         {
             _db.RunInTransaction(() =>
@@ -156,8 +186,9 @@ public sealed class MirrorSync
                     if (old is not null && _db.GetItem(item.Id) is { } now && now != old) changes.Add(new ItemChange(old, now));
                 }
                 _db.MarkListed(folderId, true);
+                pending = AddPending(changes);
             });
-            Enqueue(changes);
+            Enqueue(changes, pending);
         }
         return _db.GetChildren(folderId);
     }
@@ -271,13 +302,15 @@ public sealed class MirrorSync
             lock (_commitLock)
             {
                 var changes = new List<ItemChange>();
+                long pending = 0;
                 _db.RunInTransaction(() =>
                 {
                     changes = Apply(rounds, Stale);
                     foreach (var r in rounds) _db.SetCursor(r.SpaceId, r.Cursor);
                     foreach (var id in removed) _db.DeleteSpace(id);
+                    pending = AddPending(changes);
                 });
-                Enqueue(changes);
+                Enqueue(changes, pending);
                 // Writes up to the snapshot matter to no later drain (their snapshots are newer).
                 foreach (var id in _written.Where(w => w.Value <= since).Select(w => w.Key).ToList()) _written.Remove(id);
                 if (removed.Count > 0)
@@ -389,6 +422,7 @@ public sealed class MirrorSync
             {
                 var changes = new List<ItemChange>();
                 var resolved = new List<string>();
+                long pendingChanges = 0;
                 _db.RunInTransaction(() =>
                 {
                     // Folders first, so a refetched child finds its refetched parent.
@@ -404,9 +438,10 @@ public sealed class MirrorSync
                         }
                         resolved.Add(id);
                     }
+                    pendingChanges = AddPending(changes);
                 });
                 foreach (var id in resolved.Concat(rejected.Keys)) _pendingRefetch.Remove(id);
-                Enqueue(changes);
+                Enqueue(changes, pendingChanges);
                 foreach (var (id, e) in errors.OrderBy(e => e.Key, StringComparer.Ordinal))
                 {
                     if (e is SyncApiException { IsAuthFailure: true } || !_pendingRefetch.TryGetValue(id, out var pending))
@@ -640,6 +675,7 @@ public sealed class MirrorSync
                 lock (_commitLock)
                 {
                     var reported = new List<ItemChange>();
+                    long pending = 0;
                     foreach (var c in changes)
                         if ((c.Op == SyncIds.Upsert ? c.Item?.Id : c.Id) is { } written) _written[written] = ++_writeGen;
                     _db.RunInTransaction(() =>
@@ -653,8 +689,11 @@ public sealed class MirrorSync
                                 reported.Add(new ItemChange(old, null));
                             }
                         }
+                        // Own writes are not remembered: the platform already holds that state, and its startup scan
+                        // compares it with the mirror.
+                        if (!local) pending = AddPending(reported);
                     });
-                    Enqueue(local ? reported.Select(c => c with { Local = true }).ToList() : reported);
+                    Enqueue(local ? reported.Select(c => c with { Local = true }).ToList() : reported, pending);
                 }
             }
         }
@@ -717,10 +756,25 @@ public sealed class MirrorSync
         return spaces.Select((s, i) => new SpaceView(s, names[i])).ToList();
     }
 
-    /// <summary>Queues a notification; called inside the gate right after the commit, so the queue is in commit order.</summary>
-    private void Enqueue(List<ItemChange> changes)
+    /// <summary>Remembers the changes until the host took them; inside the transaction that commits them. Returns the last entry (0: none).</summary>
+    private long AddPending(List<ItemChange> changes) =>
+        _db.AddPendingChanges(changes.Select(c => ((c.New ?? c.Old)!.Id, c.Old)));
+
+    /// <summary>
+    /// Queues a notification; called inside the gate right after the commit, so the queue is in commit order.
+    /// <paramref name="pending"/> is what <see cref="AddPending"/> returned for these changes (0: not remembered).
+    /// </summary>
+    private void Enqueue(List<ItemChange> changes, long pending) => Enqueue(changes, pending - changes.Count + 1, pending);
+
+    /// <summary>Queues a notification; the pending entries go once the host callback returned without an error.</summary>
+    private void Enqueue(List<ItemChange> changes, long first, long last)
     {
-        if (changes.Count > 0) _outbox.Enqueue(() => _host.OnRemoteChanged(changes));
+        if (changes.Count == 0) return;
+        _outbox.Enqueue(() =>
+        {
+            _host.OnRemoteChanged(changes);
+            if (last > 0) _db.RemovePendingChanges(first, last);
+        });
     }
 
     /// <summary>

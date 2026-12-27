@@ -7,7 +7,7 @@ const listeners = new Set<(r: AuthResponse | null) => void>();
 
 export function setAccessToken(t: string | null) { accessToken = t; if (!t) session = null; }
 export function getAccessToken() { return accessToken; }
-/** The last session seen by this tab (from login, setup, refresh or another tab), if any. */
+/** The last session seen by this tab (from login, setup or refresh), if any. */
 export function getSession() { return session; }
 export function onAuthChange(fn: (r: AuthResponse | null) => void) { listeners.add(fn); return () => listeners.delete(fn); }
 
@@ -27,27 +27,31 @@ function emit(r: AuthResponse | null) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Cross-tab coordination. The server rotates the refresh token on every use and revokes ALL
-// sessions when a rotated token is reused, so tabs must never refresh concurrently with the
-// same cookie. Refreshes are serialised with a Web Lock; results and logouts are shared over a
-// BroadcastChannel so a tab waiting for the lock can adopt a token another tab just obtained.
+// Cross-tab coordination. The server rotates the refresh token on every use, so refreshes are
+// serialised with a Web Lock (plain http has none; the server then tolerates concurrent refreshes for
+// a few seconds). Logins and logouts are announced on a BroadcastChannel. It carries signals only,
+// never a token: every script of this origin can listen, including the pages of a Document Server
+// below /documentserver. After a login each tab fetches its own session with the refresh cookie.
 // ---------------------------------------------------------------------------------------------
 const CHANNEL_NAME = 'synclet-auth';
 const LOCK_NAME = 'synclet-refresh';
-/** A token broadcast this recently before our refresh started is considered fresh enough. */
-const ADOPT_WINDOW_MS = 5_000;
+/** A login announced this recently before our own sign-in attempt has already set a session cookie. */
+const RECENT_LOGIN_MS = 5_000;
 
-type AuthMessage = { type: 'session'; at: number; auth: AuthResponse } | { type: 'logout' };
+type AuthMessage = { type: 'login' } | { type: 'logout' };
 
-let lastShared: { at: number; auth: AuthResponse } | null = null;
+/** When another tab last announced a login (0 = never, or logged out since). */
+let otherTabLoginAt = 0;
 const channel: BroadcastChannel | null = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(CHANNEL_NAME);
 channel?.addEventListener('message', (e: MessageEvent<AuthMessage>) => {
   const msg = e.data;
-  if (msg?.type === 'session') {
-    lastShared = { at: msg.at, auth: msg.auth };
-    emit(msg.auth);
+  if (msg?.type === 'login') {
+    otherTabLoginAt = Date.now();
+    // A refresh already running may have sent the cookie this login has just replaced: run after it.
+    const running: Promise<unknown> = refreshing ?? Promise.resolve();
+    void running.catch(() => {}).then(refresh).catch(() => { /* transient: the next request retries */ });
   } else if (msg?.type === 'logout') {
-    lastShared = null;
+    otherTabLoginAt = 0;
     emit(null);
   }
 });
@@ -56,15 +60,12 @@ function post(msg: AuthMessage) {
   try { channel?.postMessage(msg); } catch { /* channel closed */ }
 }
 
-/** Tells other tabs about a new session (after login, setup or refresh). */
-export function broadcastSession(auth: AuthResponse) {
-  lastShared = { at: Date.now(), auth };
-  post({ type: 'session', at: lastShared.at, auth });
-}
+/** Tells other tabs that this one signed in (login, setup, forward-auth). */
+export function broadcastLogin() { post({ type: 'login' }); }
 
 /** Tells other tabs that the user logged out. */
 export function broadcastLogout() {
-  lastShared = null;
+  otherTabLoginAt = 0;
   post({ type: 'logout' });
 }
 
@@ -80,47 +81,48 @@ function withRefreshLock<T>(fn: () => Promise<T>): Promise<T> {
  * Rejects with ApiError `network` / `server_error` on transient failures; the session is kept.
  */
 async function refresh(): Promise<boolean> {
-  refreshing ??= (async () => {
-    const requestedAt = Date.now();
-    const tokenBefore = accessToken;
-    return withRefreshLock(async () => {
-      // Another tab may have refreshed while we waited for the lock: use its token instead of
-      // presenting a refresh cookie it has already rotated.
-      if (lastShared && lastShared.at >= requestedAt - ADOPT_WINDOW_MS && lastShared.auth.accessToken !== tokenBefore) {
-        emit(lastShared.auth);
-        return true;
-      }
-      let res: Response;
-      try {
-        res = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' });
-      } catch (e) {
-        throw new ApiError(0, 'network', e instanceof Error ? e.message : 'network error');
-      }
-      if (res.status === 401 || res.status === 403) { emit(null); return false; }
-      if (!res.ok) throw new ApiError(res.status, 'server_error', res.statusText || 'refresh failed');
-      const body = (await res.json()) as AuthResponse;
-      emit(body);
-      broadcastSession(body);
-      return true;
-    });
-  })().finally(() => { refreshing = null; });
+  refreshing ??= withRefreshLock(requestRefresh).finally(() => { refreshing = null; });
   return refreshing;
+}
+
+/** An unanswered sign-out counts as failed after this time. */
+const LOGOUT_TIMEOUT_MS = 15_000;
+
+/**
+ * Ends the session on the server; only the server can revoke and clear the httpOnly refresh cookie.
+ * Runs after a refresh in progress (here or in another tab), which would replace that cookie.
+ * Rejects when the server did not confirm: the session is then still valid.
+ */
+export async function endSession(): Promise<void> {
+  await refreshing?.catch(() => { /* transient: the sign-out request finds out itself */ });
+  await withRefreshLock(() => api('/auth/logout', { method: 'POST', signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS) }));
+}
+
+/** The refresh request itself; the caller holds the refresh lock. */
+async function requestRefresh(): Promise<boolean> {
+  let res: Response;
+  try {
+    res = await fetch('/api/auth/refresh', { method: 'POST', credentials: 'include' });
+  } catch (e) {
+    throw new ApiError(0, 'network', e instanceof Error ? e.message : 'network error');
+  }
+  if (res.status === 401 || res.status === 403) { emit(null); return false; }
+  if (!res.ok) throw new ApiError(res.status, 'server_error', res.statusText || 'refresh failed');
+  emit((await res.json()) as AuthResponse);
+  return true;
 }
 
 /**
  * Forward-auth bootstrap: asks the server to sign in with the identity headers of the trusted reverse
  * proxy (`POST /auth/forward`). Every success creates a new server session, so callers use it only
  * when no session exists. Runs under the refresh lock, so tabs loading at the same time create one
- * session: a tab that waited adopts the session another tab has just obtained.
+ * session: a tab that waited uses the session cookie another tab has just obtained.
  * Resolves `true` when signed in, `false` otherwise (proxy headers missing/untrusted, network error).
  */
 export async function forwardLogin(): Promise<boolean> {
   const requestedAt = Date.now();
   return withRefreshLock(async () => {
-    if (lastShared && lastShared.at >= requestedAt - ADOPT_WINDOW_MS) {
-      emit(lastShared.auth);
-      return true;
-    }
+    if (otherTabLoginAt >= requestedAt - RECENT_LOGIN_MS) return requestRefresh().catch(() => false);
     let res: Response;
     try {
       res = await fetch('/api/auth/forward', { method: 'POST', credentials: 'include' });
@@ -131,12 +133,16 @@ export async function forwardLogin(): Promise<boolean> {
     const body = (await res.json().catch(() => null)) as AuthResponse | null;
     if (!body?.accessToken) return false;
     emit(body);
-    broadcastSession(body);
+    broadcastLogin();
     return true;
   });
 }
 
-export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}, retried = false): Promise<T> {
+/**
+ * Sends an API request with the session's access token, renewing an expired one once.
+ * Resolves for successful responses only; everything else rejects with ApiError (or AbortError).
+ */
+export async function apiFetch(path: string, init: RequestInit & { json?: unknown } = {}, retried = false): Promise<Response> {
   const { json, headers, ...rest } = init;
   let res: Response;
   try {
@@ -155,13 +161,18 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
     throw new ApiError(0, 'network', e instanceof Error ? e.message : 'network error');
   }
   if (res.status === 401 && !retried && !path.startsWith('/auth/')) {
-    if (await refresh()) return api<T>(path, init, true);
+    if (await refresh()) return apiFetch(path, init, true);
   }
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as Partial<SyncErrorBody>;
     const fallbackCode = res.status >= 500 ? 'server_error' : 'unknown';
     throw new ApiError(res.status, body.code ?? fallbackCode, body.message ?? res.statusText, body.item);
   }
+  return res;
+}
+
+export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
+  const res = await apiFetch(path, init);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

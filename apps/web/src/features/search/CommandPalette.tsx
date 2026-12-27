@@ -5,6 +5,7 @@ import { Dialog as DialogPrimitive } from 'radix-ui';
 import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useMatch, useNavigate } from 'react-router';
+import { Button } from '@/components/ui/button';
 import { DialogOverlay, DialogPortal } from '@/components/ui/dialog';
 import { Skeleton } from '@/components/ui/skeleton';
 import { FileIcon, fileKind, kindStyle } from '@/features/files/FileIcon';
@@ -125,7 +126,8 @@ function PaletteBody({ scope, userId, close }: { scope: PaletteScope | null; use
   const [query, setQuery] = useState('');
   const [inFolder, setInFolder] = useState(false);
   const [recents, setRecents] = useState(() => readRecentSearches(userId));
-  const [active, setActive] = useState(-1);
+  /** The option chosen with the arrow keys or the mouse; null (or gone from the list) = the default one. */
+  const [activeKey, setActiveKey] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const folderId = inFolder && scope ? scope.id : null;
@@ -138,9 +140,14 @@ function PaletteBody({ scope, userId, close }: { scope: PaletteScope | null; use
   const options: Option[] = typed
     ? [...groups.names, ...groups.contents].map((hit) => ({ kind: 'hit', key: hit.item.id, hit }))
     : recents.map((q) => ({ kind: 'recent', key: `recent:${q}`, query: q }));
-  const optionKeys = options.map((o) => o.key).join('\n');
-  // A new result list starts on its first entry; recent searches start unselected.
-  useEffect(() => { setActive(typed && optionKeys ? 0 : -1); }, [optionKeys, typed]);
+  // A new result list starts on its first entry; recent searches start unselected. Loading more keeps the choice.
+  const found = options.findIndex((o) => o.key === activeKey);
+  const active = found >= 0 ? found : typed && options.length > 0 ? 0 : -1;
+  const setActive = (i: number) => setActiveKey(options[i]?.key ?? null);
+  const listKey = JSON.stringify([typed, search.settledQuery, folderId, search.stale]);
+  useEffect(() => { setActiveKey(null); }, [listKey]);
+  const listKeyRef = useRef(listKey);
+  useEffect(() => { listKeyRef.current = listKey; }, [listKey]);
 
   const optionId = (i: number) => `${baseId}-opt-${i}`;
   const activeId = active >= 0 ? optionId(active) : undefined;
@@ -160,11 +167,23 @@ function PaletteBody({ scope, userId, close }: { scope: PaletteScope | null; use
     navigate(revealUrl(o.hit.item));
   }
 
+  /** Loads the next page and goes on at its first match; the button may be gone then, so the input takes the focus. */
+  async function loadMore() {
+    if (search.isFetching) return;
+    const known = new Set(hits.map((h) => h.item.id));
+    const { data, isError } = await search.fetchNextPage();
+    if (isError || !data || listKeyRef.current !== listKey) return;
+    const now = groupHits(data.hits);
+    const next = [...now.names, ...now.contents].find((h) => !known.has(h.item.id));
+    if (next) setActiveKey(next.item.id);
+    inputRef.current?.focus();
+  }
+
   function onKeyDown(e: KeyboardEvent<HTMLInputElement>) {
     if (e.nativeEvent.isComposing) return;
     switch (e.key) {
-      case 'ArrowDown': setActive((a) => stepActive(a, 1, options.length)); break;
-      case 'ArrowUp': setActive((a) => stepActive(a, -1, options.length)); break;
+      case 'ArrowDown': setActive(stepActive(active, 1, options.length)); break;
+      case 'ArrowUp': setActive(stepActive(active, -1, options.length)); break;
       case 'Enter': {
         const o = options[active];
         if (!o) return;
@@ -287,6 +306,14 @@ function PaletteBody({ scope, userId, close }: { scope: PaletteScope | null; use
       )}
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t p-1.5">
         {isList ? <div id={listboxId} role="listbox" aria-label={t('search.results')}>{body}</div> : body}
+        {isList && typed && search.hasNextPage && !search.stale && (
+          <div className="flex flex-col items-center gap-1 px-2.5 py-2">
+            {search.isFetchNextPageError && <p role="alert" className="text-xs text-destructive">{t(errorKey(search.error))}</p>}
+            <Button type="button" variant="ghost" size="sm" aria-disabled={search.isFetching} onClick={() => void loadMore()}>
+              {t(search.isFetchingNextPage ? 'common.loading' : search.isFetchNextPageError ? 'common.retry' : 'search.loadMore')}
+            </Button>
+          </div>
+        )}
       </div>
       <footer className={cn('flex shrink-0 items-center gap-4 border-t bg-muted/40 px-4 py-2 text-xs text-muted-foreground', !footerExtras && 'max-sm:hidden')}>
         <span className="flex items-center gap-1.5 max-sm:hidden"><Kbd>↑</Kbd><Kbd>↓</Kbd>{t('search.hintMove')}</span>

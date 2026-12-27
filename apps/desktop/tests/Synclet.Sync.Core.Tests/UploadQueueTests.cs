@@ -234,6 +234,60 @@ public sealed class UploadQueueTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Replace_with_the_unchanged_server_content_sends_nothing()
+    {
+        var item = _server.AddFile("root", "a.txt", "same");
+        _db.UpsertItems([item]);
+        var path = LocalFile("a.txt", "same");
+        File.SetLastWriteTimeUtc(path, item.ModifiedAt.UtcDateTime);
+        Queue.Enqueue(Replace("k1", item, path));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal((item.Id, "v1"), (result.Item.Id, result.Item.ContentEtag));
+        Assert.Equal([$"item {item.Id}"], _server.Calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Large_file_is_hashed_only_when_its_content_must_be_compared(bool conflict)
+    {
+        var item = _server.AddFile("root", "a.bin", "old");
+        var path = Path.Combine(_dir, "a.bin");
+        await using (var file = File.Create(path)) file.SetLength(SyncApiClient.DirectUploadLimit + 1);
+        var hashed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Queue.Hashing = hashed.Enqueue;
+        Queue.Enqueue(Replace("k1", item, path, conflict ? "v0" : null));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(conflict, result.ConflictCopy is not null);
+        Assert.Equal(SyncApiClient.DirectUploadLimit + 1, (result.ConflictCopy ?? result.Item).Size);
+        Assert.Empty(hashed); // the server's version has another size
+    }
+
+    [Fact]
+    public async Task Large_file_with_the_content_of_the_server_is_not_sent_again()
+    {
+        var path = Path.Combine(_dir, "a.bin");
+        await using (var file = File.Create(path)) file.SetLength(SyncApiClient.DirectUploadLimit + 1);
+        var item = _server.AddFile("root", "a.bin", new string('\0', (int)SyncApiClient.DirectUploadLimit + 1));
+        var hashed = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        Queue.Hashing = hashed.Enqueue;
+        Queue.Enqueue(Replace("k1", item, path, "v0"));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Null(result.ConflictCopy);
+        Assert.Equal("v1", result.Item.ContentEtag);
+        Assert.Single(hashed);
+    }
+
+    [Fact]
     public async Task Replace_of_deleted_file_uploads_as_new()
     {
         var folder = _server.AddFolder("root", "Akten");
@@ -275,16 +329,72 @@ public sealed class UploadQueueTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Transient_errors_back_off_and_give_up_after_10()
+    public async Task Replace_whose_folder_left_the_mirror_too_stays_in_its_space()
     {
+        var space = _server.AddSpace("Team");
+        var root = _server.RootOf(space);
+        var folder = _server.AddFolder(root, "sub");
+        var item = _server.AddFile(folder.Id, "a.txt", "old");
+        _db.ReplaceSpaces((await _server.GetAccountAsync(Ct)).Spaces);
+        _db.UpsertItems([_server[root], folder, item]);
+        Queue.Enqueue(Replace("k1", item, LocalFile("a.txt", "new")));
+        _server.Delete(folder.Id);
+        _db.DeleteSubtree(folder.Id);
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal(root, result.Item.ParentId);
+    }
+
+    [Theory]
+    [InlineData(0, false)] // no connection: the account's state shows it
+    [InlineData(500, true)]
+    [InlineData(503, true)]
+    [InlineData(429, true)]
+    public async Task Server_or_connection_errors_are_never_given_up(int status, bool reported)
+    {
+        var failing = true;
         _server.BeforeCall = c =>
         {
-            if (c.StartsWith("upload", StringComparison.Ordinal)) throw Error(HttpStatusCode.ServiceUnavailable, null);
+            if (failing && c.StartsWith("upload", StringComparison.Ordinal))
+                throw status == 0 ? SyncApiException.Transport(new HttpRequestException("offline")) : Error((HttpStatusCode)status, null);
+        };
+        var blocked = 0;
+        Queue.Blocked += (_, _) => Interlocked.Increment(ref blocked);
+        Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
+
+        Run();
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300, 300 })
+        {
+            await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(seconds), Ct);
+            Assert.Equal(1, Queue.Pending);
+            if (seconds < 300) Assert.Equal(0, Volatile.Read(ref blocked));
+            _clock.Advance(TimeSpan.FromSeconds(seconds));
+        }
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(300), Ct);
+        Assert.False(_failed.Reader.TryRead(out _));
+        Assert.Equal(reported, Volatile.Read(ref blocked) > 0);
+
+        failing = false;
+        _clock.Advance(TimeSpan.FromSeconds(300));
+        Assert.Equal("lokal", _server.ContentText((await NextResultAsync()).Item.Id));
+        await WaitEmptyAsync();
+    }
+
+    [Fact]
+    public async Task Repeated_not_found_is_given_up_after_10_whatever_failed_before()
+    {
+        var calls = 0;
+        _server.BeforeCall = c =>
+        {
+            if (!c.StartsWith("upload", StringComparison.Ordinal)) return;
+            throw ++calls <= 2 ? Error(HttpStatusCode.BadGateway, null) : Error(HttpStatusCode.NotFound, SyncErrorCodes.NotFound);
         };
         Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
 
         Run();
-        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300 })
+        foreach (var seconds in new[] { 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300 })
         {
             await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(seconds), Ct);
             Assert.Equal(1, Queue.Pending);
@@ -293,8 +403,8 @@ public sealed class UploadQueueTests : IAsyncDisposable
         var (request, error) = await NextFailureAsync();
 
         Assert.Equal("k1", request.Key);
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, error.Status);
-        Assert.Equal(10, Uploads("upload"));
+        Assert.Equal(HttpStatusCode.NotFound, error.Status);
+        Assert.Equal(12, Uploads("upload"));
         await WaitEmptyAsync();
         Assert.Empty(_db.NextDueUploads(DateTimeOffset.MaxValue, 10));
     }
@@ -328,17 +438,13 @@ public sealed class UploadQueueTests : IAsyncDisposable
     [Fact]
     public async Task Too_large_fails_immediately()
     {
-        _server.BeforeCall = c =>
-        {
-            if (c.StartsWith("upload", StringComparison.Ordinal))
-                throw Error(HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge);
-        };
+        _server.MaxUploadBytes = 4;
         Queue.Enqueue(New("k1", "root", "Bericht.docx", LocalFile("Bericht.docx", "lokal")));
 
         Run();
         var (_, error) = await NextFailureAsync();
 
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, error.Status);
+        Assert.Equal((HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge), (error.Status, error.Code));
         Assert.Equal(1, Uploads("upload"));
         await WaitEmptyAsync();
     }
@@ -398,6 +504,30 @@ public sealed class UploadQueueTests : IAsyncDisposable
         lock (blocked) Assert.Equal(Enumerable.Repeat($"k1 {(int)status} {code}", MaxAttemptsPlus2), blocked);
         Assert.False(_failed.Reader.TryRead(out _));
         await WaitEmptyAsync();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Upload_waits_until_the_server_has_space_again(bool replace)
+    {
+        var item = _server.AddFile("root", "a.txt", "old");
+        _server.FreeBytes = 4;
+        var path = LocalFile("a.txt", "local");
+        Queue.Enqueue(replace ? Replace("k1", item, path) : New("k1", "root", "new.txt", path));
+
+        Run();
+        await _clock.WaitForTimerAsync(UploadQueue.BlockedRetry, Ct);
+        Assert.Equal(SyncErrorCodes.InsufficientStorage, _db.GetUploadByKey("k1")!.LastError);
+        Assert.Equal("old", _server.ContentText(item.Id));
+
+        _server.FreeBytes = 5;
+        _clock.Advance(UploadQueue.BlockedRetry);
+        var result = await NextResultAsync();
+
+        Assert.Equal("local", _server.ContentText(result.Item.Id));
+        Assert.Equal(0, _server.FreeBytes);
+        Assert.False(_failed.Reader.TryRead(out _));
     }
 
     private const int MaxAttemptsPlus2 = UploadQueue.MaxAttempts + 2;
@@ -574,6 +704,22 @@ public sealed class UploadQueueTests : IAsyncDisposable
         var result = await NextResultAsync();
 
         Assert.Equal("lokal", _server.ContentText(result.Item.Id));
+    }
+
+    [Fact]
+    public async Task Cancelled_entry_is_not_uploaded()
+    {
+        Queue.Enqueue(New("k1", "root", "a.txt", LocalFile("a.txt", "a")));
+        Queue.Enqueue(New("k2", "root", "b.txt", LocalFile("b.txt", "b")));
+        Queue.Cancel("k1");
+        Queue.Cancel("unknown");
+
+        Run();
+        var result = await NextResultAsync();
+        await WaitEmptyAsync();
+
+        Assert.Equal("k2", result.Request.Key);
+        Assert.Equal(["upload root/b.txt fail"], _server.Calls);
     }
 
     [Fact]

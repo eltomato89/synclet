@@ -4,6 +4,14 @@ import kotlinx.serialization.Serializable
 
 // DTOs of Sync API v1 (docs/sync/SYNC_API.md). Unknown fields are ignored by [SyncJson].
 
+private val SYNC_ID = Regex("[A-Za-z0-9_-]{1,64}")
+
+/**
+ * Item ids (`root`, `f_<uuid>` …) become directory names in the caches, so an id from the server must
+ * not contain anything a path could. In a decoder the failure ends up as [SyncError.InvalidResponse].
+ */
+fun requireSyncId(id: String) = require(SYNC_ID.matches(id)) { "not an item id" }
+
 @Serializable
 data class Capabilities(
     val read: Boolean = true, val write: Boolean = false, val rename: Boolean = false,
@@ -24,6 +32,8 @@ data class SyncItem(
     val documentId: String? = null, val capabilities: Capabilities = Capabilities(),
     val preview: PreviewInfo? = null, val spaceId: String? = null,
 ) {
+    init { requireSyncId(id) }
+
     val isFolder: Boolean get() = type == "folder"
     val isSpaceRoot: Boolean get() = kind == "root"
     val space: String get() = spaceId ?: SyncSpace.PERSONAL
@@ -50,14 +60,8 @@ data class SyncAccount(
     val userId: String, val email: String? = null, val displayName: String,
     val organizationId: String, val organizationName: String = "Synclet", val slug: String,
     val canWrite: Boolean = true, val spaces: List<SyncSpace> = emptyList(), val quotaBytes: Long = 0,
-    val usedBytes: Long = 0, val maxUploadBytes: Long = 0, val cursor: String = "0",
+    val usedBytes: Long = 0, val cursor: String = "0",
 )
-
-@Serializable
-data class OfficeCapabilities(val enabled: Boolean = false, val url: String? = null)
-
-@Serializable
-data class ServerCapabilities(val versions: Boolean = false, val office: OfficeCapabilities = OfficeCapabilities())
 
 @Serializable
 data class ChildrenPage(val items: List<SyncItem>, val nextPageToken: String? = null, val cursor: String)
@@ -67,6 +71,8 @@ data class CursorResponse(val cursor: String)
 
 @Serializable
 data class SyncChange(val op: String, val item: SyncItem? = null, val id: String? = null) {
+    init { id?.let(::requireSyncId) }
+
     val itemId: String get() = item?.id ?: id ?: error("change without id")
 }
 

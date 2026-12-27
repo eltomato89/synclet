@@ -1,0 +1,55 @@
+name: Deploy files
+
+# Checks deploy/: every documented combination of the compose files with .env.example, and the Caddyfiles against stub
+# servers (scripts/caddy-office-test.sh). The images are built and started in e2e.yml, which also runs for deploy/.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - deploy/**
+      - docs/single-sign-on.md # its proxy example is tested by the script
+      - scripts/caddy-office-test.sh
+      - .github/workflows/deploy.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: deploy-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: compose files and Caddyfiles
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - name: Compose files
+        working-directory: deploy
+        run: |
+          sh -n server-entrypoint.sh
+          config() { echo "== $*"; docker compose --env-file "$RUNNER_TEMP/.env" "$@" config --quiet; }
+          sed 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci/' .env.example > "$RUNNER_TEMP/.env"
+          config -f compose.yml
+          config -f compose.yml -f compose.build.yml
+          config -f compose.dev.yml
+          { echo COMPOSE_PROFILES=office; echo OFFICE_JWT_SECRET=ci-secret-0123456789abcdef0123456789; echo SYNCLET_PUBLIC_URL=https://files.example.com; } >> "$RUNNER_TEMP/.env"
+          config -f compose.yml
+          { echo SYNCLET_OFFICE_SITE_ADDRESS=office.example.com; echo SYNCLET_OFFICE_PUBLIC_URL=https://office.example.com; } >> "$RUNNER_TEMP/.env"
+          config -f compose.yml -f compose.office.yml
+          config -f compose.yml -f compose.build.yml -f compose.office.yml
+      - name: Caddyfiles
+        run: bash scripts/caddy-office-test.sh

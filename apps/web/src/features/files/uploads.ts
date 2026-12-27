@@ -48,12 +48,10 @@ export interface TusUpload {
 export interface UploadTransport {
   /** tus `Upload` constructor. */
   Upload: new (file: File, options: tus.UploadOptions) => TusUpload;
-  /** `tus.isSupported`; false falls back to one raw POST per file. */
-  supported: boolean;
   /** Pause before asking again when the "publish again" PATCH answered 423/5xx (ms). */
   publishRetryMs?: number;
 }
-const defaultTransport: UploadTransport = { Upload: tus.Upload, supported: tus.isSupported, publishRetryMs: 1500 };
+const defaultTransport: UploadTransport = { Upload: tus.Upload, publishRetryMs: 1500 };
 
 const statusCode = (status: number) => STATUS_CODES[status] ?? (status >= 500 ? 'server_error' : 'unknown');
 
@@ -99,8 +97,8 @@ export function tokenExpiry(token: string | null): number | null {
 }
 
 /**
- * Forgets every stored tus upload (fingerprint → upload URL, file name). Called on logout: on a
- * shared machine the next user must not see the previous user's file names in localStorage.
+ * Forgets every stored tus upload (fingerprint → upload URL, file name). Called when a session ends:
+ * on a shared machine the next user must not see the previous user's file names in localStorage.
  */
 export function clearUploadFingerprints(): void {
   try {
@@ -116,7 +114,7 @@ export function clearUploadFingerprints(): void {
 /**
  * Thrown from `onBeforeRequest` when there is no usable session, so the request is never sent.
  * Sending it would end in a 401, and a HEAD answered 401 makes tus-js-client forget the stored
- * upload: the task fails instead, and Retry (after a re-login) resumes from the server offset.
+ * upload: the task fails instead, and Retry resumes from the server offset.
  */
 export class SessionUnavailableError extends Error {
   constructor(readonly code: 'unauthorized' | 'network') { super(`session unavailable (${code})`); }
@@ -127,9 +125,8 @@ const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms); });
 /**
  * Upload queue with at most three parallel uploads. Every file goes through tus (resumable,
  * 16 MiB chunks, automatic retries); after a page reload, uploading the same file into the same
- * folder again resumes from the server's offset (tus fingerprints in localStorage). Browsers
- * without tus support fall back to one raw POST per file. A 401 refreshes the session and
- * retries; if that does not help the task fails with `unauthorized`.
+ * folder again resumes from the server's offset (tus fingerprints in localStorage). A 401
+ * refreshes the session and retries; if that does not help the task fails with `unauthorized`.
  */
 export class UploadQueue {
   private tasks: UploadTask[] = [];
@@ -185,6 +182,16 @@ export class UploadQueue {
     this.tasks = this.tasks.filter((t) => t.groupId !== id);
     this.groups = this.groups.filter((g) => g.id !== id);
     this.pump();
+  }
+
+  /** Removes everything; uploads in flight are aborted and folder uploads stop. */
+  reset() {
+    for (const abort of this.aborts.values()) abort();
+    this.aborts.clear();
+    this.tasks = [];
+    this.groups = [];
+    this.maxBytes = 0;
+    this.emit();
   }
 
   retry(id: number) {
@@ -283,8 +290,7 @@ export class UploadQueue {
   private start(t: UploadTask) {
     if (this.maxBytes > 0 && t.file.size > this.maxBytes) { this.fail(t, 'too_large'); return; }
     t.status = 'uploading';
-    if (this.transport.supported) this.startTus(t);
-    else this.startRaw(t);
+    this.startTus(t);
   }
 
   // ---- tus ------------------------------------------------------------------------------------
@@ -427,7 +433,9 @@ export class UploadQueue {
       if (item) return item;
       if (res.status === 401 && this.refresh && !refreshed) {
         refreshed = true;
-        if (await this.refresh().catch(() => false)) continue;
+        try {
+          if (await this.refresh()) continue;
+        } catch { return 'network'; }
         return 'unauthorized';
       }
       if (res.status !== 423 && res.status < 500) return bodyCode(body) ?? statusCode(res.status);
@@ -436,56 +444,25 @@ export class UploadQueue {
     }
     return lastCode;
   }
-
-  // ---- raw POST fallback ----------------------------------------------------------------------
-
-  private startRaw(t: UploadTask, refreshed = false) {
-    t.status = 'uploading';
-    const xhr = new XMLHttpRequest();
-    this.aborts.set(t.id, () => xhr.abort());
-    const qs = `parentId=${encodeURIComponent(t.parentId)}&name=${encodeURIComponent(t.file.name)}&onConflict=rename`;
-    xhr.open('POST', `/api/sync/v1/items/upload?${qs}`);
-    const tok = this.token();
-    if (tok) xhr.setRequestHeader('Authorization', `Bearer ${tok}`);
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    xhr.setRequestHeader('X-Synclet-Modified-At', new Date(t.file.lastModified).toISOString());
-    xhr.upload.onprogress = (e) => { t.progress = e.total ? e.loaded / e.total : 0; this.emit(); };
-    xhr.onload = () => {
-      this.aborts.delete(t.id);
-      if (xhr.status >= 200 && xhr.status < 300) {
-        try {
-          this.succeed(t, JSON.parse(xhr.responseText) as SyncItem);
-        } catch {
-          this.fail(t, 'server_error'); // 2xx with an unexpected body (proxy page, truncated response)
-        }
-      } else if (xhr.status === 401 && !refreshed && this.refresh) {
-        t.progress = 0;
-        void this.refresh().then((ok) => {
-          if (!this.alive(t)) return; // cancelled meanwhile
-          if (ok) this.startRaw(t, true); else this.fail(t, 'unauthorized');
-          this.pump();
-        }, () => {
-          // Transient refresh failure (network/5xx): fail the task instead of leaving it stuck in `uploading`.
-          if (!this.alive(t)) return;
-          this.fail(t, 'network');
-          this.pump();
-        });
-        return;
-      } else {
-        this.fail(t, bodyCode(xhr.responseText) ?? STATUS_CODES[xhr.status] ?? 'unknown');
-      }
-      this.pump();
-    };
-    xhr.onerror = () => { this.aborts.delete(t.id); this.fail(t, 'network'); this.pump(); };
-    xhr.send(t.file);
-  }
 }
 
 let queue: UploadQueue | null = null;
-export function getUploadQueue(onDone: (parentId: string) => void): UploadQueue {
-  queue ??= new UploadQueue(getAccessToken, onDone, refreshSession);
+const doneListeners = new Set<(parentId: string) => void>();
+
+/** The upload queue of this tab; it outlives the pages that add to it. */
+export function getUploadQueue(): UploadQueue {
+  queue ??= new UploadQueue(getAccessToken, (parentId) => doneListeners.forEach((l) => l(parentId)), refreshSession);
   return queue;
 }
+
+/** Calls `fn` with the target folder of every finished upload; returns the unsubscribe function. */
+export function onUploadDone(fn: (parentId: string) => void): () => void {
+  doneListeners.add(fn);
+  return () => { doneListeners.delete(fn); };
+}
+
+/** Cancels and forgets all uploads of this tab (the session ended). */
+export function resetUploads(): void { queue?.reset(); }
 
 export function useUploads(q: UploadQueue) {
   return useSyncExternalStore(q.subscribe, () => q.snapshot());

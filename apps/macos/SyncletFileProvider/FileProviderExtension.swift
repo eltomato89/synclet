@@ -30,11 +30,7 @@ final class FileProviderExtension: SyncletReplicatedExtension, @unchecked Sendab
     /// A problem of a create/modify or a conflict copy ⇒ the app's "Letzte Probleme".
     override func report(_ problem: SyncProblem) {
         guard let appGroup = Self.sharedConfiguration.appGroup else { return }
-        let store = AccountStore(appGroup: appGroup)
-        guard let account = store.account(key16: key16) else { return }   // signed out meanwhile
-        ErrorLog(container: store.directory).append(ErrorLogEntry(
-            date: Date(), accountKey: account.key, fileName: problem.fileName, message: problem.message(),
-            code: problem.code.rawValue, itemIdentifier: problem.itemIdentifier, detail: problem.detail))
+        ErrorLog.record(problem, key16: key16, accounts: AccountStore(appGroup: appGroup))
     }
 
     override func fetchThumbnails(for itemIdentifiers: [NSFileProviderItemIdentifier], requestedSize size: CGSize,

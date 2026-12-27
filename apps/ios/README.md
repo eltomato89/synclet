@@ -134,8 +134,9 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
    → After a few seconds the web shows the new version (modification date, version + 1).
 6. **Conflict copy:** Put the device in airplane mode, change the same file on the device (Files app);
    change the same file in the web; turn airplane mode off.
-   → Both versions are kept: one is named "<name> (Conflict <device> <date>)", visible in the web and in
-   the app.
+   → Both versions are kept: one is named "<name> (Conflict <device> <date>)" ("Konflikt" on a German device), visible in the web and in
+   the app. "Sync Problems" ("More" tab, iPad sidebar) names the copy and has a badge until it is opened;
+   a quiet notification with the same text is in Notification Center.
 7. **Foreground refresh:** With the app in the foreground on a folder, create, rename and delete a
    file there in the web.
    → The list in the app follows within a few seconds without pulling to refresh.
@@ -146,6 +147,8 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
    folder → "Upload".
    → The three photos arrive in the chosen folder (web and app); "Uploads" shows them as
    "Uploaded".
+   → When an attachment cannot be read (for example a photo that is only in iCloud, in airplane mode), the
+   sheet stays open and names it ("2 of 3 added. Couldn’t add: …"); the app lists it under "Sync Problems".
 10. **Share extension from Safari:** Open a PDF in Safari → Share → "Synclet" → choose a folder.
     → The PDF is in the chosen folder.
 11. **Upload with the device locked:** In the app, "+" → "Photos" → choose a video of about 200 MB, lock
@@ -163,6 +166,10 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
     → Account B's Synclet location disappears from the Files app; its uploads disappear from
     "Uploads". Previously opened files and thumbnails are deleted from the device (Settings →
     cache size 0, or thumbnails reload the next time they are opened).
+    Repeat with airplane mode on, after changing a file in the Files app and queueing an upload.
+    → Both files are in "On My iPhone" → "Synclet" → "Synclet – Saved <date time>", and the app offers
+    to share that folder. If a change cannot be copied, the sign-out stops with a message and the
+    account stays (iOS has no way to keep them when the location is removed, so the app copies them before).
 15. **iPad:** Steps 2–7 on an iPad; additionally Split View with a second app, and rotation.
     → Sidebar with accounts and "My Files"/"Recent"/"Search"/"Trash"/"Uploads", content
     on the right; the layout stays usable in Split View and when rotating (narrow width: tab bar as

@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import type { Item } from '@prisma/client';
 import type { OfficeEditorConfig, OfficeNewFormat } from '@synclet/shared';
+import { hkdfSync } from 'node:crypto';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
@@ -18,7 +19,8 @@ import { toSyncId, UUID } from '../sync/sync-ids';
 // Euro-Office (ONLYOFFICE-compatible Document Server) integration:
 // a signed editor config for the browser, plus file download and save callback for the
 // Document Server. The latter two have no user login; they carry short-lived file tokens signed
-// with OFFICE_JWT_SECRET, and the callback body must additionally be signed by the Document Server.
+// with a key derived from OFFICE_JWT_SECRET, and the callback body must additionally be signed by
+// the Document Server with OFFICE_JWT_SECRET itself.
 
 type DocumentType = 'word' | 'cell' | 'slide' | 'pdf';
 
@@ -45,6 +47,10 @@ export const TEMPLATE_DIR = path.join(__dirname, '../../assets/office-templates'
 const SAVE_STATUSES = new Set([2, 6]);
 
 const CONTENT_TOKEN_TTL = '1d';
+/** The Document Server reads the config when the editor opens; its content token lasts as long. */
+const EDITOR_CONFIG_TTL = '1d';
+/** `iss` of the editor config: signed with the shared secret, but never by the Document Server. */
+const ISSUER = 'synclet';
 /** The final callback only arrives after the last editor closed, possibly much later. */
 const CALLBACK_TOKEN_TTL = '7d';
 
@@ -120,14 +126,19 @@ export class OfficeService {
   /** Throws 503 office_disabled when office editing is not configured. */
   assertEnabled(): void { this.secret(); }
 
-  private sign(payload: object, expiresIn?: string): string {
-    return this.jwt.sign(payload, { secret: this.secret(), algorithm: 'HS256', ...(expiresIn ? { expiresIn: expiresIn as never } : {}) });
+  /** Key of Synclet's own file tokens, so they can never pass for something the Document Server signed. */
+  private fileTokenKey(): string {
+    return Buffer.from(hkdfSync('sha256', this.secret(), '', 'synclet:office-file-token', 32)).toString('hex');
   }
 
-  /** Verifies an HS256 JWT signed with the shared secret; null when invalid or expired. */
-  private verify<T extends object>(token: string, opts: { ignoreExpiration?: boolean } = {}): T | null {
+  private sign(payload: object, secret: string, expiresIn: string): string {
+    return this.jwt.sign(payload, { secret, algorithm: 'HS256', expiresIn: expiresIn as never });
+  }
+
+  /** Verifies an HS256 JWT signed with `secret`; null when invalid or expired. */
+  private verify<T extends object>(token: string, secret: string, opts: { ignoreExpiration?: boolean } = {}): T | null {
     try {
-      return this.jwt.verify<T>(token, { secret: this.secret(), algorithms: ['HS256'], ignoreExpiration: opts.ignoreExpiration === true });
+      return this.jwt.verify<T>(token, { secret, algorithms: ['HS256'], ignoreExpiration: opts.ignoreExpiration === true });
     } catch {
       return null;
     }
@@ -136,7 +147,7 @@ export class OfficeService {
   /** File token of `item` for a session opened by `user` (`view`: read access only). */
   fileToken(item: Item, user: { id: string }, p: FileTokenPurpose, view = false): string {
     const claims: FileToken = { i: item.id, s: item.spaceId, u: user.id, p, ...(view ? { m: 'view' as const } : {}) };
-    return this.sign(claims, p === 'callback' ? CALLBACK_TOKEN_TTL : CONTENT_TOKEN_TTL);
+    return this.sign(claims, this.fileTokenKey(), p === 'callback' ? CALLBACK_TOKEN_TTL : CONTENT_TOKEN_TTL);
   }
 
   /**
@@ -145,7 +156,10 @@ export class OfficeService {
    */
   verifyFileToken(token: string | undefined, syncId: string, p: FileTokenPurpose, opts: { allowExpired?: boolean } = {}): FileToken & { expired: boolean } {
     this.assertEnabled();
-    const claims = token ? this.verify<FileToken & { exp?: number }>(token, { ignoreExpiration: opts.allowExpired }) : null;
+    const read = (secret: string) => (token ? this.verify<FileToken & { exp?: number }>(token, secret, { ignoreExpiration: opts.allowExpired }) : null);
+    // Sessions opened before the update have a callback token signed with the shared secret itself;
+    // refusing it would lose their final save (the body still needs the Document Server's signature).
+    const claims = read(this.fileTokenKey()) ?? (p === 'callback' ? read(this.secret()) : null);
     if (!claims || claims.p !== p || typeof claims.i !== 'string' || typeof claims.u !== 'string' || syncId !== `f_${claims.i}`
       || (claims.s !== undefined && typeof claims.s !== 'string')) {
       throw new SyncError('forbidden', 'invalid file token');
@@ -192,7 +206,7 @@ export class OfficeService {
     return {
       documentServerUrl: trimSlash(this.config.officeUrl as string),
       editable: edit,
-      config: { ...config, token: this.sign(config) },
+      config: { ...config, token: this.sign({ ...config, iss: ISSUER }, this.secret(), EDITOR_CONFIG_TTL) },
     };
   }
 
@@ -244,8 +258,8 @@ export class OfficeService {
     const bodyToken = typeof (body as { token?: unknown })?.token === 'string' ? (body as { token: string }).token : undefined;
     const bearer = authHeader?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
     const signed = bodyToken ?? bearer;
-    const verified = signed ? this.verify<Record<string, unknown>>(signed) : null;
-    if (!verified) throw new SyncError('forbidden', 'callback not signed by the document server');
+    const verified = signed ? this.verify<Record<string, unknown>>(signed, this.secret()) : null;
+    if (!verified || verified.iss === ISSUER) throw new SyncError('forbidden', 'callback not signed by the document server');
     const data = (verified.payload && typeof verified.payload === 'object' ? verified.payload : verified) as Record<string, unknown>;
     const status = Number(data.status);
     if (!SAVE_STATUSES.has(status)) return { error: 0 };

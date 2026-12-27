@@ -1,10 +1,11 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir as mkdirFs, rename, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import * as yauzl from 'yauzl';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
 import { AuthService } from '../auth/auth.service';
 import type { IndexUser } from '../common/types';
-import { ZIP_TICKET_TTL_MS } from './zip-tickets';
+import { MAX_ZIP_TICKETS_PER_USER, ZIP_TICKET_TTL_MS, ZipTickets } from './zip-tickets';
+import { ZipController } from './zip.controller';
 
 /** Entry names and file contents of a ZIP (same helper as in public-shares.e2e.spec.ts). */
 function unzip(buf: Buffer): Promise<Map<string, string>> {
@@ -82,6 +83,71 @@ describe('multi-item ZIP download', () => {
     const f2 = await upload(y.id, 'n.txt', '2');
     const both = await fetchZip((await ticket([f1.id, f2.id])).json().url);
     expect(await unzip(both.rawPayload)).toEqual(new Map([['n.txt', '1'], ['n (2).txt', '2']]));
+  });
+
+  it('limits concurrent ZIP downloads per user and overall; a refused ticket still works later', async () => {
+    const a = await upload('root', 'a.txt', 'a');
+    const slots = ctx.app.get(ZipController).slots;
+    const reply = { header: () => reply } as never;
+    slots.zipPerShare = 1;
+    const release = slots.acquireZip(alice.id, reply);
+    const { url } = (await ticket([a.id])).json();
+    const busy = await fetchZip(url);
+    expect(busy.statusCode).toBe(503);
+    expect(busy.headers['retry-after']).toBe('30');
+    release();
+    expect((await fetchZip(url)).statusCode).toBe(200);
+    // The slot is free again after the download.
+    expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(200);
+    slots.zipGlobal = 1;
+    const other = slots.acquireZip('someone else', reply);
+    expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(503);
+    other();
+  });
+
+  it('leaves out files behind a folder or file swapped for a symlink to outside the space', async () => {
+    const docs = await mkdir('root', 'Docs');
+    await upload(docs.id, 'a.txt', 'mine');
+    const b = await upload('root', 'b.txt', 'mine too');
+    const ok = await upload('root', 'ok.txt', 'ok');
+    const root = path.join(ctx.config.dataRoot, 'alice');
+    const outside = path.join(ctx.config.dataRoot, 'bob');
+    await mkdirFs(outside);
+    for (const n of ['a.txt', 'b.txt']) await writeFile(path.join(outside, n), 'secret');
+    await rename(path.join(root, 'Docs'), path.join(root, '.synclet-tmp-aside'));
+    await symlink('../bob', path.join(root, 'Docs'));
+    await rename(path.join(root, 'b.txt'), path.join(root, '.synclet-tmp-aside2'));
+    await symlink('../bob/b.txt', path.join(root, 'b.txt'));
+    const res = await fetchZip((await ticket([docs.id, b.id, ok.id])).json().url);
+    expect(res.statusCode).toBe(200);
+    expect(await unzip(res.rawPayload)).toEqual(new Map([['Docs/', ''], ['ok.txt', 'ok']]));
+  });
+
+  it('an item inside another selected folder is refused, and left out when it was moved there later', async () => {
+    const docs = await mkdir('root', 'Docs');
+    const sub = await mkdir(docs.id, 'Sub');
+    const deep = await upload(sub.id, 'b.txt', 'bb');
+    const twin = await mkdir('root', 'Docs2'); // only shares the prefix
+    for (const ids of [[docs.id, sub.id], [deep.id, docs.id], [deep.id, sub.id]]) {
+      const res = await ticket(ids);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe('invalid_request');
+    }
+    const t = (await ticket([twin.id, docs.id])).json();
+    expect((await api('PATCH', `/items/${twin.id}`, { payload: { parentId: docs.id } })).statusCode).toBe(200);
+    expect([...(await unzip((await fetchZip(t.url)).rawPayload)).keys()]).toEqual(['Docs/', 'Docs/Docs2/', 'Docs/Sub/', 'Docs/Sub/b.txt']);
+  });
+
+  it('keeps a limited number of unused tickets per user; the oldest gives way', async () => {
+    const a = await upload('root', 'a.txt', 'a');
+    const bob = await createTestUser(ctx, 'bob');
+    const bobs = await ctx.app.get(ZipTickets).issue(bob.id, [a.id]);
+    const urls: string[] = [];
+    for (let i = 0; i <= MAX_ZIP_TICKETS_PER_USER; i++) urls.push((await ticket([a.id])).json().url);
+    expect((await fetchZip(urls[0])).statusCode).toBe(404);
+    expect((await fetchZip(urls[1])).statusCode).toBe(200);
+    expect((await fetchZip(urls.at(-1)!)).statusCode).toBe(200);
+    expect(ctx.app.get(ZipTickets).userOf(bobs.token)).toBe(bob.id);
   });
 
   it('expired, unknown and foreign items', async () => {

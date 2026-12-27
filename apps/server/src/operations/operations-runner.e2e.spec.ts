@@ -1,20 +1,22 @@
-import { readFile, readdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
 import { AuthService } from '../auth/auth.service';
 import { InsufficientStorageError } from '../common/storage-errors';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { FilesService } from '../files/files.service';
+import * as fsOps from '../files/fs-ops';
 import { IndexerService } from '../indexer/indexer.service';
 import { SchedulerService } from '../indexer/scheduler.service';
+import { JournalService } from '../journal/journal.service';
 import { OperationsRunner } from './operations.runner';
 
 describe('OperationsRunner', () => {
   let ctx: TestContext; let alice: IndexUser; let token: string; let team: IndexSpace; let runner: OperationsRunner; let files: FilesService;
-  const api = (method: string, url: string, opts: { payload?: unknown; body?: string; as?: string } = {}) =>
+  const api = (method: string, url: string, opts: { payload?: unknown; body?: string; as?: string; headers?: Record<string, string> } = {}) =>
     ctx.app.inject({
       method: method as 'GET', url: `/api/sync/v1${url}`,
-      headers: { authorization: `Bearer ${opts.as ?? token}`, ...(opts.body !== undefined ? { 'content-type': 'application/octet-stream' } : {}) },
+      headers: { authorization: `Bearer ${opts.as ?? token}`, ...opts.headers, ...(opts.body !== undefined ? { 'content-type': 'application/octet-stream' } : {}) },
       ...(opts.body !== undefined ? { body: opts.body } : opts.payload !== undefined ? { payload: opts.payload as object } : {}),
     });
   const tokenOf = async (u: IndexUser) => ctx.app.get(AuthService).signAccess(await ctx.prisma.user.findUniqueOrThrow({ where: { id: u.id } }));
@@ -214,6 +216,86 @@ describe('OperationsRunner', () => {
     expect(await ctx.prisma.trashEntry.count()).toBe(0);
   });
 
+  describe('move+replace that fails leaves the existing item in place', () => {
+    const waitingMove = async () => {
+      const old = await upload(teamRoot(), 'a.txt', 'old');
+      const a = await upload('root', 'a.txt', 'new-content');
+      const { id } = await start({ kind: 'move', itemIds: [a.id], targetId: teamRoot() });
+      await runner.idle();
+      expect((await op(id)).status).toBe('waiting');
+      return { id, a, old };
+    };
+    const replace = async (id: string) => {
+      await api('POST', `/operations/${id}/resolve`, { payload: { action: 'replace', applyToAll: false } });
+      await runner.idle();
+      await files.pendingTrash();
+      return op(id);
+    };
+    const untouched = async (old: { id: string }) => {
+      expect(await readFile(path.join(team.rootPath, 'a.txt'), 'utf8')).toBe('old');
+      expect((await ctx.prisma.item.findUniqueOrThrow({ where: { id: old.id.slice(2) } })).deletedAt).toBeNull();
+      expect(await ctx.prisma.trashEntry.count()).toBe(0);
+      expect(await readFile(path.join(ctx.config.dataRoot, 'alice', 'a.txt'), 'utf8')).toBe('new-content');
+      for (const root of [team.rootPath, path.join(ctx.config.dataRoot, 'alice')]) expect((await readdir(root)).filter((n) => n.startsWith('.synclet-'))).toEqual([]);
+      expect(await files.stagedIds()).toEqual(new Set());
+    };
+    const exdevOnce = () => {
+      const real = files.moveOps.moveNoReplace;
+      files.moveOps.moveNoReplace = jest.fn().mockRejectedValueOnce(Object.assign(new Error('EXDEV'), { code: 'EXDEV' })).mockImplementation(real);
+    };
+    afterEach(() => jest.restoreAllMocks());
+
+    it('source missing on disk', async () => {
+      const { id, old } = await waitingMove();
+      await rm(path.join(ctx.config.dataRoot, 'alice', 'a.txt'));
+      expect((await replace(id)).results[0]).toMatchObject({ outcome: 'failed', error: 'not_found' });
+      await writeFile(path.join(ctx.config.dataRoot, 'alice', 'a.txt'), 'new-content');
+      await untouched(old);
+    });
+
+    it('target disk full while copying between file systems', async () => {
+      const { id, old } = await waitingMove();
+      exdevOnce();
+      jest.spyOn(fsOps, 'copyTree').mockRejectedValue(Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }));
+      expect(await replace(id)).toMatchObject({ status: 'failed', error: 'storage_full' });
+      await untouched(old);
+    });
+
+    it('source changed while it was copied between file systems', async () => {
+      const { id, a, old } = await waitingMove();
+      exdevOnce();
+      files.moveOps.afterCopy = async () => { await api('PUT', `/items/${a.id}/content`, { body: 'newer' , headers: { 'if-match': '*' } }); };
+      const done = await replace(id);
+      expect(done.results[0]).toMatchObject({ outcome: 'failed', error: 'conflict' });
+      await writeFile(path.join(ctx.config.dataRoot, 'alice', 'a.txt'), 'new-content');
+      await untouched(old);
+    });
+
+    it('a failure after the file was already moved', async () => {
+      const { id, old } = await waitingMove();
+      const store = ctx.app.get(JournalService);
+      const real = store.record.bind(store);
+      jest.spyOn(store, 'record').mockImplementation(async (tx, space, items, kind) => {
+        if (space === alice.id) throw new Error('database gone');
+        return real(tx, space, items, kind);
+      });
+      expect((await replace(id)).results[0]).toMatchObject({ outcome: 'failed' });
+      await untouched(old);
+    });
+
+    it.each(['same file system', 'other file system'])('and one that works replaces it (%s)', async (how) => {
+      const { id, a } = await waitingMove();
+      if (how === 'other file system') exdevOnce();
+      expect(await replace(id)).toMatchObject({ status: 'done', results: [{ outcome: 'done', resultId: a.id }] });
+      expect(await readFile(path.join(team.rootPath, 'a.txt'), 'utf8')).toBe('new-content');
+      expect(await names('root')).toEqual([]);
+      const [entry] = await ctx.prisma.trashEntry.findMany();
+      expect(entry).toMatchObject({ name: 'a.txt', originalPath: 'a.txt', spaceId: team.id, deletedBy: alice.id });
+      expect(await readFile(entry.storePath, 'utf8')).toBe('old');
+      expect(await files.stagedIds()).toEqual(new Set());
+    });
+  });
+
   it('a vanished source fails only that item', async () => {
     const t = await mkdir('root', 'T');
     const a = await upload('root', 'a.txt', 'a');
@@ -277,6 +359,52 @@ describe('OperationsRunner', () => {
     await runner.idle();
     expect(await op(id)).toMatchObject({ status: 'done', doneItems: 2 });
     expect(await names(teamRoot())).toEqual(['a.txt', 'b.txt']);
+  });
+
+  describe('a crash right after an item was committed', () => {
+    /** The process dies before the runner's own progress write; then the server starts again. */
+    const crashAfterFirstItem = async (payload: unknown) => {
+      const r = runner as unknown as { saveItemDone(...args: unknown[]): Promise<boolean> };
+      jest.spyOn(r, 'saveItemDone').mockResolvedValueOnce(false);
+      const { id } = await start(payload);
+      await runner.idle();
+      expect((await op(id)).status).toBe('running');
+      expect(await runner.recover()).toBe(1);
+      runner.kick();
+      await runner.idle();
+      return op(id);
+    };
+
+    it('delete: the item in the trash is reported as done', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const b = await upload('root', 'b.txt', 'b');
+      const done = await crashAfterFirstItem({ kind: 'delete', itemIds: [a.id, b.id] });
+      expect(done).toMatchObject({ status: 'done', doneItems: 2, doneBytes: 3, results: [{ sourceId: a.id, name: 'a.txt', outcome: 'done' }, { sourceId: b.id, outcome: 'done' }] });
+      await files.pendingTrash();
+      expect(await ctx.prisma.trashEntry.count()).toBe(2);
+    });
+
+    it('copy: the item is not copied again and does not conflict with its own copy', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const b = await upload('root', 'b.txt', 'b');
+      const done = await crashAfterFirstItem({ kind: 'copy', itemIds: [a.id, b.id], targetId: teamRoot() });
+      expect(done).toMatchObject({ status: 'done', doneItems: 2, doneBytes: 3, conflict: null });
+      expect(done.results.map((x: { outcome: string }) => x.outcome)).toEqual(['done', 'done']);
+      expect(await names(teamRoot())).toEqual(['a.txt', 'b.txt']);
+      const copied = await ctx.prisma.item.findFirstOrThrow({ where: { spaceId: team.id, name: 'a.txt', deletedAt: null } });
+      expect(done.results[0].resultId).toBe(`f_${copied.id}`);
+      // Into the source folder, where a second run would silently make one more copy.
+      const again = await crashAfterFirstItem({ kind: 'copy', itemIds: [a.id], targetId: 'root' });
+      expect(again.status).toBe('done');
+      expect(await names('root')).toEqual(['a (2).txt', 'a.txt', 'b.txt']);
+    });
+
+    it('move: the item is reported as done', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const done = await crashAfterFirstItem({ kind: 'move', itemIds: [a.id], targetId: teamRoot() });
+      expect(done).toMatchObject({ status: 'done', results: [{ sourceId: a.id, outcome: 'done', resultId: a.id }] });
+      expect(await names(teamRoot())).toEqual(['a.txt']);
+    });
   });
 
   it('runs one operation per user and at most two at a time', async () => {

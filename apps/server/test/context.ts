@@ -1,14 +1,15 @@
 import { Test } from '@nestjs/testing';
-import { FastifyAdapter, NestFastifyApplication } from '@nestjs/platform-fastify';
+import type { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { mkdir, mkdtemp, rm, writeFile, stat } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { AppModule } from '../src/app.module';
-import { configureApp } from '../src/bootstrap';
+import { configureApp, httpAdapter } from '../src/bootstrap';
 import { AppConfig, loadConfig } from '../src/config';
 import { PrismaService } from '../src/prisma/prisma.service';
 import type { IndexSpace, IndexUser } from '../src/common/types';
+import { skipForEnvironment } from './skip';
 
 export interface TestContext {
   app: NestFastifyApplication;
@@ -23,16 +24,22 @@ export async function resetDb(prisma: PrismaService) {
   );
 }
 
+export const TEST_SETUP_TOKEN = 'test-setup-token';
+
 export async function createTestApp(overrides: Partial<AppConfig> = {}): Promise<TestContext> {
   const dataRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-data-'));
   const metaRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-meta-'));
   // Never the real /teams and /storage of the test host.
   const teamsRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-teams-'));
   const storageRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-storage-'));
-  const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, background: false, updateCheck: false, ...overrides };
+  const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, setupToken: TEST_SETUP_TOKEN, background: false, updateCheck: false, ...overrides };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();
-  const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+  const app = moduleRef.createNestApplication<NestFastifyApplication>(httpAdapter(config));
   await configureApp(app);
+  // Specs that are not about the setup token leave it out of their POST /api/setup.
+  app.getHttpAdapter().getInstance().addHook('preHandler', async (req) => {
+    if (req.url === '/api/setup' && req.body && typeof req.body === 'object') req.body = { setupToken: TEST_SETUP_TOKEN, ...req.body };
+  });
   await app.init();
   await app.getHttpAdapter().getInstance().ready();
   const prisma = app.get(PrismaService);
@@ -87,7 +94,7 @@ async function detectCaseSensitive(): Promise<boolean> {
 export function itIfCaseSensitive(name: string, fn: () => Promise<void>) {
   it(name, async () => {
     if (!(await detectCaseSensitive())) {
-      console.warn(`skipped on case-insensitive FS: ${name}`);
+      skipForEnvironment(`case-insensitive file system: ${name}`);
       return;
     }
     await fn();

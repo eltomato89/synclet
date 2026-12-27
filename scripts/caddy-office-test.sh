@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks the office routing of deploy/Caddyfile (+ Caddyfile.office) against a stub Document
+# Checks the forward-auth headers and the office routing of deploy/Caddyfile (+ Caddyfile.office) against a stub Document
 # Server: /documentserver on/off, prefix stripping and forwarded headers, the welcome/example
 # block (incl. path tricks) and the subdomain mode. Needs Docker; touches only its own containers
 # and network. CADDY_IMAGE selects the Caddy image (default caddy:2.11-alpine, as in the web image).
@@ -10,9 +10,10 @@ ID=$$
 NET=synclet-caddytest-$ID
 UP=synclet-caddytest-up-$ID
 MAIN=synclet-caddytest-main-$ID
+API=synclet-caddytest-api-$ID
 WORK=$(mktemp -d)
 cleanup() {
-  docker rm -f "$MAIN" "$UP" >/dev/null 2>&1 || true
+  docker rm -f "$MAIN" "$UP" "$API" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
@@ -23,13 +24,17 @@ printf ':80 {\n\trespond "up {uri} {header.X-Forwarded-Host} {header.X-Forwarded
 docker network create "$NET" >/dev/null
 docker run -d --name "$UP" --network "$NET" --network-alias office -v "$WORK/up.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
 
+# The stub Synclet server echoes the forward-auth headers it would see.
+printf ':3000 {\n\trespond "api user=[{header.Remote-User}] custom=[{header.X-Custom-User}] peer=[{header.X-Synclet-Forward-Auth-Peer}]"\n}\n' > "$WORK/api.caddy"
+docker run -d --name "$API" --network "$NET" --network-alias server -v "$WORK/api.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
+
 PORT=
 start() { # env assignments for the main Caddy
   docker rm -f "$MAIN" >/dev/null 2>&1 || true
   local envs=()
   for e in "$@"; do envs+=(-e "$e"); done
   docker run -d --name "$MAIN" --network "$NET" -p 127.0.0.1::80 "${envs[@]}" \
-    -v "$ROOT/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+    -v "${MAIN_CONFIG:-$ROOT/deploy/Caddyfile}:/etc/caddy/Caddyfile:ro" \
     -v "$ROOT/deploy/Caddyfile.office:/etc/caddy/office/on/office.caddy:ro" "$IMAGE" >/dev/null
   PORT=$(docker port "$MAIN" 80/tcp | head -1 | sed 's/.*://')
   for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && return 0; sleep 0.2; done
@@ -47,6 +52,28 @@ check() { # <expected status> <expected body substring or -> <path> [curl args..
     echo "ok   $p $*"
   fi
 }
+
+echo "# CSP: the origin of SYNCLET_OFFICE_PUBLIC_URL only (a source with a path would match that exact path)"
+csp() { # <SYNCLET_OFFICE_PUBLIC_URL> <expected origin> <expected websocket origin>
+  local got want
+  start "SYNCLET_OFFICE_PUBLIC_URL=$1"
+  got=$(curl -s -o /dev/null -D - "http://127.0.0.1:$PORT/" | tr -d '\r' | sed -n 's/^[Cc]ontent-[Ss]ecurity-[Pp]olicy: //p' | tr -s ' ' | sed 's/ ;/;/g')
+  want="default-src 'self'; script-src 'self'${2:+ $2}; connect-src 'self'${2:+ $2}${3:+ $3}; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob:${2:+ $2}; style-src"
+  if [[ "$got" == "$want"* ]]; then echo "ok   CSP with '$1'"; else echo "FAIL CSP with '$1': got '$got', want '$want...'"; FAILS=$((FAILS + 1)); fi
+}
+csp '' '' ''
+csp https://office.example.com https://office.example.com wss://office.example.com
+csp https://office.example.com/ds https://office.example.com wss://office.example.com
+csp http://office.example.com:8081/ds/ http://office.example.com:8081 ws://office.example.com:8081
+
+echo "# forward-auth headers: untrusted peers are stripped and marked, whatever they send"
+SPOOF=(-H 'Remote-User: admin' -H 'X-Custom-User: admin' -H 'X-Synclet-Forward-Auth-Peer: trusted')
+start SYNCLET_FORWARD_AUTH_PROXIES=
+check 200 "api user=[] custom=[admin] peer=[untrusted]" /api/auth/forward "${SPOOF[@]}"
+start SYNCLET_FORWARD_AUTH_PROXIES=192.0.2.7/32
+check 200 "api user=[] custom=[admin] peer=[untrusted]" /api/auth/forward "${SPOOF[@]}" -H 'X-Forwarded-For: 192.0.2.7'
+start SYNCLET_FORWARD_AUTH_PROXIES=0.0.0.0/0
+check 200 "api user=[admin] custom=[admin] peer=[trusted]" /api/auth/forward "${SPOOF[@]}"
 
 echo "# office off (default)"
 start SYNCLET_OFFICE_ENABLED= SYNCLET_CADDY_OFFICE=
@@ -81,7 +108,28 @@ echo "# office on its own subdomain (compose.office.yml)"
 start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost
 check 404 - /documentserver/healthcheck
 check 200 "up /healthcheck office.localhost http" /healthcheck -H 'Host: office.localhost'
+for p in /welcome /welcome/ /Welcome/index.html //welcome/ /%77elcome/ /x/../welcome/ '/welcome;x/' /example /example/ /admin /admin/ /admin%00/; do
+  check 404 - "$p" -H 'Host: office.localhost'
+done
+check 200 "up /cache/files/data/k/output.docx?md5=x" '/cache/files/data/k/output.docx?md5=x' -H 'Host: office.localhost'
+start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost SYNCLET_OFFICE_WELCOME=on
+check 200 "up /welcome/" /welcome/ -H 'Host: office.localhost'
 start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost SYNCLET_TRUSTED_PROXIES=0.0.0.0/0
 check 200 "up /healthcheck office.localhost https" /healthcheck -H 'Host: office.localhost' -H 'X-Forwarded-Proto: https'
+
+echo "# the outer proxy example of docs/single-sign-on.md: client-sent identity headers never get through"
+docker rm -f "$API" >/dev/null
+{ # stand-ins: an SSO gate that answers with the user only (no groups), and the inner Caddy
+  printf ':9091 {\n\theader Remote-User fred\n\trespond 200\n}\n'
+  printf ':80 {\n\trespond "inner user=[{header.Remote-User}] groups=[{header.Remote-Groups}] email=[{header.Remote-Email}] name=[{header.Remote-Name}]"\n}\n'
+} > "$WORK/api.caddy"
+docker run -d --name "$API" --network "$NET" --network-alias authelia --network-alias synclet-caddy -v "$WORK/api.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
+awk '/^files\.example\.com \{/{on=1} on{print} on&&/^}/{exit}' "$ROOT/docs/single-sign-on.md" | sed 's/^files\.example\.com/:80/' > "$WORK/outer.caddy"
+MAIN_CONFIG="$WORK/outer.caddy" start X=
+SPOOF=(-H 'Remote-User: admin' -H 'Remote-Groups: admins' -H 'Remote-Email: a@b.c' -H 'Remote-Name: Admin')
+check 200 "inner user=[fred] groups=[] email=[] name=[]" /api/auth/forward "${SPOOF[@]}"
+for p in /api/sync/v1/account /api/shares /api/shares/s1 /api/trash /api/trash/t1 /api/auth/logout /api/auth/me /api/health /s/token; do
+  check 200 "inner user=[] groups=[] email=[] name=[]" "$p" "${SPOOF[@]}" # not behind the gate
+done
 
 [ "$FAILS" = 0 ] && echo "all checks passed" || { echo "$FAILS check(s) failed"; exit 1; }

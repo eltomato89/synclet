@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Generates apps/ios/Synclet.xcodeproj and runs the app's unit tests (scheme Synclet) on a
 # private iOS simulator that is deleted afterwards.
+# Arguments are passed on to xcodebuild (CI: CODE_SIGNING_ALLOWED=NO).
 # IOS_DEVICE overrides the simulator device type (default "iPhone 18 Pro").
 set -euo pipefail
 cd "$(dirname "$0")/../apps/ios"
@@ -13,7 +14,7 @@ LOG="${DERIVED:-.build/test-dd}.log"
 mkdir -p "$(dirname "$LOG")"
 set +e
 xcodebuild test -scheme Synclet -destination "id=$UDID" -derivedDataPath "${DERIVED:-.build/test-dd}" \
-    -collect-test-diagnostics never >"$LOG" 2>&1
+    -collect-test-diagnostics never "$@" >"$LOG" 2>&1
 STATUS=$?
 set -e
 # Failures and compile errors first, then the summary.

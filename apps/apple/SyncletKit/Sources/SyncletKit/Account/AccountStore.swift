@@ -188,6 +188,13 @@ public final class AccountStore: Sendable {
         return try? Self.decoder().decode(StoredAccount.self, from: data)
     }
 
+    /// Whether there certainly is no account for this domain. `false` when the store cannot be
+    /// read or holds an account file that does not decode: that account is not gone.
+    func hasNoAccount(key16: String) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: accountsDirectory.path) else { return false }
+        return !names.contains(key16) || !FileManager.default.fileExists(atPath: accountFile(key16: key16).path)
+    }
+
     /// Inserts or replaces the account with the same key. A replaced account keeps its
     /// `addedAt` and its state directory (spaces, pins); a new one starts with an empty
     /// directory (leftovers of an earlier sign-in are removed).

@@ -90,13 +90,35 @@ final class AccountsModelTests: XCTestCase {
         let stored = try await harness.accounts.add(server: URL(string: "https://files.example.test")!, tokens: harness.tokens(server))
         AuthFailureSignal.report(container: harness.accounts.container, key16: stored.key16, post: false)
 
-        await harness.accounts.signOut(key: stored.key)
+        try await harness.accounts.signOut(key: stored.key)
 
         XCTAssertTrue(harness.accounts.isEmpty)
         XCTAssertEqual(harness.domains.removeCalls, [stored.key16])
         XCTAssertNil(harness.manager.credentials.token(for: stored.key))
         XCTAssertNil(AuthFailureSignal.pending(container: harness.accounts.container, key16: stored.key16))
         XCTAssertTrue(MockURLProtocol.requests.contains { $0.method == "DELETE" && $0.path == "/api/sync/v1/devices/current" })
+    }
+
+    func testSignOutReportsWhereChangesWereKept() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["files.example.test": server])
+        let stored = try await harness.accounts.add(server: URL(string: "https://files.example.test")!, tokens: harness.tokens(server))
+        harness.domains.preservedLocation = URL(filePath: "/tmp/kept")
+        let kept = try await harness.accounts.signOut(key: stored.key)
+        XCTAssertEqual(kept?.path, "/tmp/kept")
+    }
+
+    func testFailedSignOutKeepsTheAccount() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["files.example.test": server])
+        let stored = try await harness.accounts.add(server: URL(string: "https://files.example.test")!, tokens: harness.tokens(server))
+        harness.domains.failRemove = true
+        do {
+            try await harness.accounts.signOut(key: stored.key)
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(harness.accounts.entries.map(\.id), [stored.key])
+        XCTAssertEqual(harness.accounts.entries.first?.status, .ok)
     }
 
     func testPendingChangesForTheSignOutWarning() async {

@@ -3,6 +3,7 @@ package tech.jensk.synclet.core.upload
 import android.content.Context
 import android.os.SystemClock
 import androidx.work.CoroutineWorker
+import androidx.work.Worker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import kotlinx.coroutines.CancellationException
@@ -24,6 +25,10 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         } catch (e: Exception) {
             return Result.retry()
         }
+        return env.uploadQueue.transferring(accountKey) { transferAll(env, accountKey) }
+    }
+
+    private suspend fun transferAll(env: UploadEnvironment, accountKey: String): Result {
         val queue = env.uploadQueue
         queue.load()
         queue.prune()                             // finished entries vanish after 24 h even without new uploads
@@ -41,7 +46,7 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
             } catch (e: Exception) {
                 // Unexpected (not a SyncError): never leave the entry stuck in UPLOADING.
                 unexpected = true
-                UploadOutcome.Retry(e.message ?: e.javaClass.simpleName)
+                UploadOutcome.Retry(e.message ?: e.javaClass.simpleName, accountWide = true)
             }
             when (outcome) {
                 is UploadOutcome.Done -> {
@@ -51,21 +56,25 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
                 }
                 is UploadOutcome.Failed -> {
                     queue.markFailed(entry.id, outcome.failure, outcome.message)
+                    env.onUploadFailed(entry)
                     UploadNotifications.failed(applicationContext, entry.name)
                     if (outcome.failure == UploadFailure.SIGNED_OUT) break   // the rest waits for the next sign-in
                 }
                 is UploadOutcome.Retry -> {
-                    val attempts = queue.markRetry(entry.id, outcome.message)
+                    val attempts = queue.markRetry(entry.id, outcome.message, backOff = !outcome.accountWide)
                     if (attempts >= MAX_ATTEMPTS) {
                         queue.markFailed(entry.id, if (unexpected) UploadFailure.OTHER else UploadFailure.NETWORK, outcome.message)
+                        env.onUploadFailed(entry)
                         UploadNotifications.failed(applicationContext, entry.name)
-                    } else {
+                    } else if (outcome.accountWide) {
                         return Result.retry()
                     }
                 }
                 UploadOutcome.Removed -> Unit
             }
         }
+        // Not Result.retry(): uploads added meanwhile are appended to this work and would wait for its backoff.
+        queue.nextAttemptIn(accountKey)?.let { UploadScheduler.scheduleRetry(applicationContext, accountKey, it) }
         queue.prune()
         return Result.success()
     }
@@ -114,5 +123,14 @@ class UploadWorker(context: Context, params: WorkerParameters) : CoroutineWorker
         const val KEY_SENT = "sent"
         const val MAX_ATTEMPTS = 10
         private const val PROGRESS_INTERVAL_MS = 750L
+    }
+}
+
+/** Starts [UploadWorker] once a backed-off entry may be tried again. */
+class UploadRetryWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
+    override fun doWork(): Result {
+        val accountKey = inputData.getString(UploadWorker.KEY_ACCOUNT) ?: return Result.failure()
+        UploadScheduler.schedule(applicationContext, accountKey)
+        return Result.success()
     }
 }

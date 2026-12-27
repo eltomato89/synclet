@@ -1,7 +1,11 @@
 import cookie from '@fastify/cookie';
-import type { NestFastifyApplication } from '@nestjs/platform-fastify';
+import { FastifyAdapter, type NestFastifyApplication } from '@nestjs/platform-fastify';
 import type { Readable } from 'node:stream';
+import type { AppConfig } from './config';
 import { SyncErrorFilter } from './common/sync-error';
+
+/** The HTTP adapter of the server; the tests use it too. */
+export const httpAdapter = (config: Pick<AppConfig, 'trustProxy'>) => new FastifyAdapter({ trustProxy: config.trustProxy, bodyLimit: 10 * 1024 * 1024 });
 
 export async function configureApp(app: NestFastifyApplication): Promise<void> {
   app.setGlobalPrefix('api');

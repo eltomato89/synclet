@@ -30,10 +30,11 @@ pnpm --filter @synclet/sync-contract typecheck
 | Variable | Meaning |
 |---|---|
 | `SYNCLET_URL` | Server origin, without `/api` (required) |
-| `SYNCLET_TOKEN` | A device token (`syd_…`) or a web access token (JWT, valid 15 min) |
+| `SYNCLET_TOKEN` | A web access token (JWT, valid 15 min) or a device token (`syd_…`, used as it is; the registration tests are skipped) |
 | `SYNCLET_USER`, `SYNCLET_PASSWORD` | Password login (also enables the password-based app login test) |
-| `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
+| `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_SETUP_TOKEN`: the server's setup token; `SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
 | `SYNCLET_CONTRACT_LENIENT=1` | Allow response properties that `openapi.yaml` does not document (default: strict, they fail) |
+| `SYNCLET_CONTRACT_DESTRUCTIVE=1` | Also run the test of `DELETE /trash`, which **empties the account's whole personal trash**. Only for throwaway accounts; on by itself when `SYNCLET_SETUP=1` created the account |
 | `SYNCLET_SKIP_THUMBNAILS=1` | Skip the thumbnail test (no derivatives worker running) |
 | `SYNCLET_THUMBNAIL_TIMEOUT_MS` | How long to poll for a thumbnail (default 60000) |
 | `SYNCLET_EVENTS_PING_SECONDS` | Ping interval of the server under test (default 25); the event-stream test waits that long plus 5 s for a `: ping`. Start the server with a small value (e.g. `2`) for fast runs |
@@ -47,7 +48,8 @@ The global setup registers a device (`sync-contract <random>`, platform `linux`,
 `contract-<random>`. All test data lives below that folder. The teardown deletes the folder,
 removes its trash entries (and those of items deleted inside it) for good, revokes the device and
 logs out the web session the suite's password login opened; the app-login test logs out its
-session too. Apart from the user's `lastLoginAt`, nothing else is touched; runs are independent of
+session too. Apart from the user's `lastLoginAt`, nothing else is touched (unless `SYNCLET_CONTRACT_DESTRUCTIVE=1`
+is set or `SYNCLET_SETUP=1` created the account: then the personal trash is emptied); runs are independent of
 each other and can be repeated.
 
 **Team folder (spaces test):** when the suite's web token belongs to an administrator (password
@@ -65,6 +67,7 @@ a cursor ahead of the server), disabling users, password-login settings.
 
 ## Conditional tests
 
+- **Empty trash** (`DELETE /trash`) runs only on a throwaway account, see `SYNCLET_CONTRACT_DESTRUCTIVE`.
 - **Versions** run when `GET /sync/v1/capabilities` reports `versions: true`; with versions off
   (or a server without the capabilities route) only the "disabled → 404" behavior is checked.
 - **Thumbnails** need the derivatives worker (`node dist/main.worker.js`, or the `worker` service
@@ -92,5 +95,5 @@ export DATABASE_URL=postgresql://synclet:synclet@localhost:5434/synclet_contract
 export SYNCLET_DATA_ROOT=$(mktemp -d) SYNCLET_META_ROOT=$(mktemp -d) PORT=3190
 pnpm prisma migrate deploy
 node dist/main.js &  node dist/main.worker.js &
-cd ../.. && SYNCLET_URL=http://localhost:3190 SYNCLET_SETUP=1 SYNCLET_USER=contract SYNCLET_PASSWORD=contract-password pnpm test:contract
+cd ../.. && SYNCLET_URL=http://localhost:3190 SYNCLET_SETUP=1 SYNCLET_SETUP_TOKEN=contract SYNCLET_USER=contract SYNCLET_PASSWORD=contract-password pnpm test:contract
 ```

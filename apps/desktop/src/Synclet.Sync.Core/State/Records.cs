@@ -19,7 +19,10 @@ public sealed record ItemRecord(
     SyncCapabilities Capabilities,
     bool Listed);
 
-/// <summary>A queued upload. <see cref="Key"/> identifies the target (one pending row per key).</summary>
+/// <summary>
+/// A queued upload. <see cref="Key"/> identifies the target (one pending row per key), <see cref="SpaceId"/> the space it
+/// was queued for (null: unknown).
+/// </summary>
 public sealed record UploadRow(
     long Id,
     string Key,
@@ -31,4 +34,5 @@ public sealed record UploadRow(
     string? BaseEtag,
     int Attempts,
     DateTimeOffset NextAttemptAt,
-    string? LastError);
+    string? LastError,
+    string? SpaceId);

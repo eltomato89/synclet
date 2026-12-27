@@ -1,7 +1,9 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import { pkceChallenge } from '../auth/app-login.service';
+import { AuthService } from '../auth/auth.service';
 import { hashToken } from '../auth/crypto';
 import { DevicesService } from '../auth/devices.service';
 import { SharesService } from '../shares/shares.service';
@@ -107,6 +109,26 @@ describe('admin backend', () => {
     expect((await call('PATCH', '/admin/users/not-a-uuid', adminToken, {})).statusCode).toBe(404);
   });
 
+  it('an email taken by a concurrent change answers 409, not 500', async () => {
+    const { user: anna } = await mkUser('anna');
+    const { user: bob } = await mkUser('bob');
+    let patch!: ReturnType<typeof call>;
+    await ctx.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: bob.id }, data: { email: 'same@x.org' } });
+      // Does not see the uncommitted email and waits at the unique index until this commits.
+      patch = call('PATCH', `/admin/users/${anna.id}`, adminToken, { email: 'same@x.org' });
+      for (let i = 0; i < 100; i++) {
+        const [{ n }] = await ctx.prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        if (n > 0) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('the PATCH never waited for the lock');
+    }, { timeout: 10_000 });
+    const res = await patch;
+    expect(res.statusCode).toBe(409);
+    expect(res.json().code).toBe('name_conflict');
+  });
+
   it('delete keeps the folder and revokes sessions, devices and shares', async () => {
     const { user, token } = await mkUser('anna');
     await writeFile(path.join(ctx.config.dataRoot, 'anna', 'keep.txt'), 'x');
@@ -154,6 +176,33 @@ describe('admin backend', () => {
     }
   });
 
+  it('never takes over an existing folder without being asked, and never a symlink', async () => {
+    const data = ctx.config.dataRoot;
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'synclet-outside-'));
+    await symlink(outside, path.join(data, 'bob'));
+    await mkdir(path.join(data, 'photos'));
+    await writeFile(path.join(data, 'photos', 'keep.txt'), 'x');
+    await writeFile(path.join(data, 'afile'), 'x');
+    const create = (username: string, extra: object = {}) => call('POST', '/admin/users', adminToken, { username, displayName: username, password: 'another long password', ...extra });
+    try {
+      expect((await create('bob')).statusCode).toBe(400);
+      expect((await create('afile')).statusCode).toBe(400);
+      const existing = await create('photos');
+      expect([existing.statusCode, existing.json().code]).toEqual([409, 'name_conflict']);
+      expect(await ctx.prisma.user.count()).toBe(1);
+      expect((await create('photos', { adoptExistingFolder: true })).statusCode).toBe(201);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves no folder behind when the user cannot be created', async () => {
+    await mkUser('anna', { email: 'anna@example.com' });
+    const res = await call('POST', '/admin/users', adminToken, { username: 'berta', displayName: 'B', password: 'another long password', email: 'anna@example.com' });
+    expect(res.statusCode).toBe(409);
+    expect(await readdir(ctx.config.dataRoot)).not.toContain('berta');
+  });
+
   it('lists and revokes sessions and devices of another user', async () => {
     const { user, token } = await mkUser('anna');
     const other = await mkUser('bob');
@@ -180,6 +229,40 @@ describe('admin backend', () => {
     expect((await call('GET', `/admin/users/${user.id}/devices`)).json()).toEqual([]);
   });
 
+  it.each([
+    ['a password reset', (id: string) => call('PATCH', `/admin/users/${id}`, adminToken, { password: 'yet another password' })],
+    ['revoking all sessions', (id: string) => call('DELETE', `/admin/users/${id}/sessions`)],
+  ])('%s also ends access tokens, preview tokens and app sign-in codes already handed out', async (_what, end) => {
+    const { user, token } = await mkUser('anna');
+    const auth = ctx.app.get(AuthService);
+    const item = await ctx.prisma.item.create({ data: { spaceId: user.id, type: 'file', name: 'a.txt', nameKey: 'a.txt', path: 'a.txt', size: 1n, mtime: new Date() } });
+    await writeFile(path.join(ctx.config.dataRoot, 'anna', 'a.txt'), 'x');
+    const dt = await auth.signDownloadToken(user.id, `f_${item.id}`, 3600, user.id);
+    const content = () => ctx.app.inject({ method: 'GET', url: `/api/sync/v1/items/f_${item.id}/content?dt=${dt}` });
+    const verifier = 'v'.repeat(43);
+    const pkce = { clientId: 'ios', redirectUri: 'synclet://oauth', codeChallenge: pkceChallenge(verifier), codeChallengeMethod: 'S256' };
+    const cookie = (await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'anna', password: 'another long password' } })).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = () => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: cookie } });
+    expect((await refresh()).statusCode).toBe(200); // just rotated: would still be in the grace period
+    const authorize = () => call('POST', '/auth/app/authorize/session', token, pkce);
+    const code = (await authorize()).json().code as string;
+    expect(code).toBeTruthy();
+    expect((await content()).statusCode).toBe(200);
+
+    expect((await end(user.id)).statusCode).toBeLessThan(300);
+    expect((await call('GET', '/auth/me', token)).statusCode).toBe(401);
+    expect((await call('POST', '/sync/v1/devices', token, { name: 'x', platform: 'linux', appVersion: '1' })).statusCode).toBe(401);
+    expect((await authorize()).statusCode).toBe(401);
+    expect((await content()).statusCode).toBe(401);
+    expect((await refresh()).statusCode).toBe(401);
+    const exchanged = await ctx.app.inject({ method: 'POST', url: '/api/auth/app/token', payload: { code, codeVerifier: verifier, clientId: pkce.clientId, redirectUri: pkce.redirectUri } });
+    expect(exchanged.statusCode).toBe(400);
+    // Signing in again works; a login that verified the old state cannot slip a session in afterwards.
+    const stale = await ctx.prisma.user.findUniqueOrThrow({ where: { id: user.id } });
+    expect((await call('GET', '/auth/me', (await auth.issue(stale)).access.accessToken)).statusCode).toBe(200);
+    await expect(auth.issue({ ...stale, tokenEpoch: stale.tokenEpoch - 1 })).rejects.toMatchObject({ code: 'unauthorized' });
+  });
+
   it('revoking one session does not trigger reuse detection: the user stays signed in elsewhere', async () => {
     const { user } = await mkUser('anna');
     const login = async () => (await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'anna', password: 'another long password' } }))
@@ -195,6 +278,7 @@ describe('admin backend', () => {
     expect(rb.statusCode).toBe(200);
     expect((await refresh(rb.cookies.find((c) => c.name === 'synclet_refresh')!.value)).statusCode).toBe(200);
     // A rotated token is still treated as theft.
+    await ctx.prisma.session.updateMany({ where: { revokedReason: 'rotated' }, data: { revokedAt: new Date(Date.now() - 60_000) } }); // past the grace period
     expect((await refresh(b)).statusCode).toBe(401);
     expect(await ctx.prisma.session.count({ where: { userId: user.id, revokedAt: null } })).toBe(0);
   });
@@ -305,9 +389,12 @@ describe('admin backend', () => {
       ctx = await createTestApp({ officeUrl: 'https://office.example.com', officeInternalUrl: 'http://office.internal' });
       const res = await ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery' } });
       adminToken = res.json().accessToken;
-      const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('true', { status: 200 }));
+      const cancelled = jest.fn();
+      const body = new ReadableStream({ start: (c) => c.enqueue(Buffer.from('true')), cancel: cancelled });
+      const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
       try {
         expect((await call('GET', '/admin/status')).json().office).toEqual({ enabled: true, reachable: true });
+        expect(cancelled).toHaveBeenCalledTimes(1); // the unread body does not keep the connection
         expect((await call('GET', '/admin/status')).json().office.reachable).toBe(true);
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(fetchMock.mock.calls[0][0]).toBe('http://office.internal/healthcheck');

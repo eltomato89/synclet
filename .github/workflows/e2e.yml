@@ -1,0 +1,78 @@
+name: End-to-end
+
+# Builds the images from the checkout, starts a throwaway stack (scripts/e2e-fresh.sh) and runs the Playwright suite
+# in Chromium and the Sync API conformance suite (packages/sync-contract) against it. The nightly run (and a manual one
+# with "office") adds the Euro-Office Document Server, which is too big for every pull request.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/server/**
+      - apps/web/**
+      - packages/**
+      - e2e/**
+      - deploy/**
+      - scripts/e2e-fresh.sh
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.base.json
+      - .github/workflows/e2e.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      office:
+        description: Also run the office test (Document Server, big image)
+        type: boolean
+        default: false
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
+      office:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: e2e-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  e2e:
+    name: Playwright and sync contract
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0; version from packageManager in package.json
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install Chromium
+        run: pnpm --filter @synclet/e2e exec playwright install --with-deps chromium
+      - name: Playwright and contract suites
+        run: bash scripts/e2e-fresh.sh
+        env:
+          E2E_LOGS: '1' # server log when it fails
+          E2E_OFFICE: ${{ (github.event_name == 'schedule' || inputs.office) && '1' || '0' }}
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: playwright-traces
+          path: e2e/test-results
+          if-no-files-found: ignore
+          retention-days: 7

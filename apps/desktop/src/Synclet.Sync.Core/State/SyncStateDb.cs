@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Data.Sqlite;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Naming;
@@ -11,8 +13,8 @@ namespace Synclet.Sync.Core.State;
 /// </summary>
 public sealed class SyncStateDb : IDisposable, ITusStateStore
 {
-    /// <summary>1: initial layout. 2: <c>pin_exclusions</c>.</summary>
-    public const int SchemaVersion = 2;
+    /// <summary>1: initial layout. 2: <c>pin_exclusions</c>. 3: <c>pending_changes</c>.</summary>
+    public const int SchemaVersion = 4;
     public static readonly TimeSpan TusRetention = TimeSpan.FromHours(24);
 
     private const string ItemColumns =
@@ -89,18 +91,22 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
             CREATE TABLE IF NOT EXISTS uploads(
               id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, item_id TEXT NULL,
               parent_id TEXT NULL, name TEXT NULL, local_path TEXT NOT NULL, base_etag TEXT NULL,
-              attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, last_error TEXT NULL);
+              attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, last_error TEXT NULL,
+              space_id TEXT NULL);
             CREATE TABLE IF NOT EXISTS tus(
               key TEXT PRIMARY KEY, location TEXT NOT NULL, length INTEGER NOT NULL,
               modified_at INTEGER NOT NULL, created_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pending_changes(
+              seq INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, old TEXT NULL);
             """);
 
         var existing = Scalar("SELECT value FROM meta WHERE key='schema'");
         var version = existing is null ? 0 : int.Parse(existing, System.Globalization.CultureInfo.InvariantCulture);
         if (version > SchemaVersion)
             throw new InvalidOperationException($"State database schema {existing} is newer than supported {SchemaVersion}.");
-        // Migrations only add tables, which the CREATE ... IF NOT EXISTS above already did; 1 → 2 added pin_exclusions
-        // (empty: no exclusions before). Then the version is recorded.
+        // New tables were added by the CREATE ... IF NOT EXISTS above already: 1 → 2 pin_exclusions and 2 → 3
+        // pending_changes (both start empty). 3 → 4 added uploads.space_id. Then the version is recorded.
+        if (version is > 0 and < 4) Exec("ALTER TABLE uploads ADD COLUMN space_id TEXT NULL");
         if (version < SchemaVersion)
             Exec("INSERT INTO meta(key, value) VALUES('schema', $v) ON CONFLICT(key) DO UPDATE SET value=$v",
                 ("$v", SchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture)));
@@ -303,6 +309,32 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
         return chain;
     }
 
+    // ----- changes the host has not taken yet -----
+
+    /// <summary>
+    /// Remembers that the platform still has to be told of these items' changes (called in the transaction that
+    /// commits them). Only the id and the state before are kept: a replay reports the then current state.
+    /// Returns the last sequence number, 0 when nothing was added.
+    /// </summary>
+    internal long AddPendingChanges(IEnumerable<(string ItemId, ItemRecord? Old)> changes) => RunInTransaction(() =>
+    {
+        long last = 0;
+        foreach (var (id, old) in changes)
+            last = long.Parse(Scalar("INSERT INTO pending_changes(item_id, old) VALUES($i, $o) RETURNING seq", ("$i", id),
+                ("$o", old is null ? null : JsonSerializer.Serialize(old, StateJsonContext.Default.ItemRecord)))!,
+                System.Globalization.CultureInfo.InvariantCulture);
+        return last;
+    });
+
+    /// <summary>The changes not removed yet, oldest first.</summary>
+    internal IReadOnlyList<(long Seq, string ItemId, ItemRecord? Old)> GetPendingChanges() =>
+        Query("SELECT seq, item_id, old FROM pending_changes ORDER BY seq", r => (r.GetInt64(0), r.GetString(1),
+            r.IsDBNull(2) ? null : JsonSerializer.Deserialize(r.GetString(2), StateJsonContext.Default.ItemRecord)));
+
+    /// <summary>The platform took the changes <paramref name="first"/> to <paramref name="last"/>.</summary>
+    internal void RemovePendingChanges(long first, long last) =>
+        Exec("DELETE FROM pending_changes WHERE seq BETWEEN $f AND $l", ("$f", first), ("$l", last));
+
     // ----- pins -----
 
     public void Pin(string itemId, string spaceId) =>
@@ -338,20 +370,25 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     /// <summary>
     /// Queues an upload; an existing row with the same <paramref name="key"/> is replaced by a row with a NEW id
     /// (attempts and error reset, due immediately), so completing or failing the superseded id does nothing.
+    /// The space of the item (or folder) is stored too, as the mirror may have dropped both when the upload runs.
     /// Returns the row id.
     /// </summary>
     public long EnqueueUpload(string key, string kind, string? itemId, string? parentId, string? name, string localPath,
         string? baseEtag) => RunInTransaction(() =>
     {
+        var space = Scalar("""
+            SELECT COALESCE((SELECT space_id FROM items WHERE id=$item), (SELECT space_id FROM items WHERE id=$parent),
+              (SELECT space_id FROM uploads WHERE key=$key))
+            """, ("$item", itemId), ("$parent", parentId), ("$key", key));
         // Delete + insert (not upsert): the replacement gets a new id, so Complete/FailUpload of the superseded
         // id are no-ops and cannot drop the newer edit.
         Exec("DELETE FROM uploads WHERE key=$key", ("$key", key));
         Exec("""
-            INSERT INTO uploads(key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error)
-            VALUES($key, $kind, $item, $parent, $name, $path, $etag, 0, $now, NULL)
+            INSERT INTO uploads(key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error, space_id)
+            VALUES($key, $kind, $item, $parent, $name, $path, $etag, 0, $now, NULL, $space)
             """,
             ("$key", key), ("$kind", kind), ("$item", itemId), ("$parent", parentId), ("$name", name), ("$path", localPath),
-            ("$etag", baseEtag), ("$now", Ms(_time.GetUtcNow())));
+            ("$etag", baseEtag), ("$now", Ms(_time.GetUtcNow())), ("$space", space));
         return long.Parse(Scalar("SELECT id FROM uploads WHERE key=$key", ("$key", key))!);
     });
 
@@ -361,23 +398,23 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     /// </summary>
     public IReadOnlyList<UploadRow> NextDueUploads(DateTimeOffset now, int max) =>
         Query("""
-            SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error
+            SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error, space_id
             FROM uploads WHERE next_attempt_at <= $now ORDER BY next_attempt_at, id LIMIT $max
             """,
             r => new UploadRow(r.GetInt64(0), r.GetString(1), r.GetString(2), NullableString(r, 3), NullableString(r, 4),
                 NullableString(r, 5), r.GetString(6), NullableString(r, 7), r.GetInt32(8), FromMs(r.GetInt64(9)),
-                NullableString(r, 10)),
+                NullableString(r, 10), NullableString(r, 11)),
             ("$now", Ms(now)), ("$max", max));
 
     /// <summary>The queued upload of <paramref name="key"/>, or null (uses the unique index on <c>key</c>).</summary>
     public UploadRow? GetUploadByKey(string key) =>
         Query("""
-            SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error
+            SELECT id, key, kind, item_id, parent_id, name, local_path, base_etag, attempts, next_attempt_at, last_error, space_id
             FROM uploads WHERE key=$key
             """,
             r => new UploadRow(r.GetInt64(0), r.GetString(1), r.GetString(2), NullableString(r, 3), NullableString(r, 4),
                 NullableString(r, 5), r.GetString(6), NullableString(r, 7), r.GetInt32(8), FromMs(r.GetInt64(9)),
-                NullableString(r, 10)),
+                NullableString(r, 10), NullableString(r, 11)),
             ("$key", key)).FirstOrDefault();
 
     /// <summary>Postpones an upload without counting an attempt (the target is unavailable, not the upload broken).</summary>
@@ -391,6 +428,10 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     public void FailUpload(long id, string error, DateTimeOffset nextAttemptAt) =>
         Exec("UPDATE uploads SET attempts=attempts+1, last_error=$e, next_attempt_at=$t WHERE id=$id",
             ("$e", error), ("$t", Ms(nextAttemptAt)), ("$id", id));
+
+    /// <summary>Uploads that failed and wait for their next try are due at once; deferred ones keep their time.</summary>
+    public void RetryUploadsNow() =>
+        Exec("UPDATE uploads SET next_attempt_at=$now WHERE attempts>0 AND next_attempt_at>$now", ("$now", Ms(_time.GetUtcNow())));
 
     public int PendingUploadCount() => int.Parse(Scalar("SELECT COUNT(*) FROM uploads")!);
 
@@ -410,3 +451,7 @@ public sealed class SyncStateDb : IDisposable, ITusStateStore
     private void PurgeTus() =>
         Exec("DELETE FROM tus WHERE created_at < $cutoff", ("$cutoff", Ms(_time.GetUtcNow() - TusRetention)));
 }
+
+/// <summary>Source-generated JSON metadata of what the state database stores as JSON.</summary>
+[JsonSerializable(typeof(ItemRecord))]
+internal sealed partial class StateJsonContext : JsonSerializerContext;

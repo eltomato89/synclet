@@ -3,7 +3,9 @@ package tech.jensk.synclet.core.upload
 import java.io.File
 import java.time.ZonedDateTime
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tech.jensk.synclet.core.api.ErrorCodes
@@ -11,11 +13,13 @@ import tech.jensk.synclet.core.api.OnConflict
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
+import tech.jensk.synclet.core.api.sha256Hex
 
 sealed interface UploadOutcome {
     data class Done(val item: SyncItem, val conflictCopyName: String?) : UploadOutcome
     data class Failed(val failure: UploadFailure, val message: String?) : UploadOutcome
-    data class Retry(val message: String?) : UploadOutcome
+    /** [accountWide]: the server or the network is the problem, so the account's other uploads would fail as well. */
+    data class Retry(val message: String?, val accountWide: Boolean = false) : UploadOutcome
     data object Removed : UploadOutcome
 }
 
@@ -29,6 +33,10 @@ class Uploader(
     private val threshold: Long = 32L shl 20,
     private val now: () -> ZonedDateTime = ZonedDateTime::now,
 ) {
+    private companion object {
+        /** Rate limit, restart, or a proxy without its server. */
+        val SERVER_BUSY = setOf(429, 502, 503, 504)
+    }
     private val tus = TusClient(api)
     private class RemovedSignal : Exception()
 
@@ -60,6 +68,7 @@ class Uploader(
         entry.conflictCopyName?.let { copyName ->
             return UploadOutcome.Done(create(entry, copy, copyName, entry.parentId, onProgress), copyName)
         }
+        if (entry.asCopy) return uploadAsCopy(entry, copy, entry.parentId, onProgress)
         if (entry.itemId == null || entry.ifMatch == null) return UploadOutcome.Failed(UploadFailure.OTHER, "replace without base")
         val (itemId, ifMatch) = resolveBase(entry) ?: return UploadOutcome.Retry("waiting for the previous upload of this file")
         return try {
@@ -68,16 +77,10 @@ class Uploader(
             UploadOutcome.Done(item, null)
         } catch (e: SyncError.Http) {
             when {
+                // Our own content: an earlier attempt was applied but its response got lost.
+                e.status == 412 && e.item?.let { holds(it, itemId, copy) } == true -> UploadOutcome.Done(e.item, null)
                 // Changed on the server meanwhile: keep our content as a conflict copy next to it (§6.3).
-                e.status == 412 && e.code == ErrorCodes.CONFLICT -> {
-                    val copyName = ConflictNaming.name(entry.name, deviceName, conflictWord, now())
-                    val parentId = e.item?.parentId ?: entry.parentId
-                    // Persist the decision first: an interrupted copy upload must resume as the conflict copy.
-                    val fresh = queue.update(entry.id) {
-                        it.copy(conflictCopyName = copyName, parentId = parentId, tusUrl = null, tusOffset = 0, sent = 0)
-                    } ?: throw RemovedSignal()
-                    UploadOutcome.Done(create(fresh, copy, copyName, parentId, onProgress), copyName)
-                }
+                e.status == 412 && e.code == ErrorCodes.CONFLICT -> uploadAsCopy(entry, copy, e.item?.parentId ?: entry.parentId, onProgress)
                 // The file was deleted meanwhile: the content is not lost, it comes back as a new file (Spec-Klärung 9).
                 e.status == 404 && e.code == ErrorCodes.NOT_FOUND -> {
                     val fresh = queue.update(entry.id) { it.copy(tusUrl = null, tusOffset = 0, sent = 0) } ?: throw RemovedSignal()
@@ -86,6 +89,19 @@ class Uploader(
                 else -> throw e
             }
         }
+    }
+
+    private suspend fun holds(item: SyncItem, itemId: String, copy: File): Boolean = withContext(Dispatchers.IO) {
+        item.id == itemId && item.size == copy.length() && item.sha256.equals(sha256Hex(copy), ignoreCase = true)
+    }
+
+    private suspend fun uploadAsCopy(entry: UploadEntry, copy: File, parentId: String, onProgress: (Long) -> Unit): UploadOutcome {
+        val copyName = ConflictNaming.name(entry.name, deviceName, conflictWord, now())
+        // Persist the decision first: an interrupted copy upload must resume as the conflict copy.
+        val fresh = queue.update(entry.id) {
+            it.copy(conflictCopyName = copyName, parentId = parentId, tusUrl = null, tusOffset = 0, sent = 0)
+        } ?: throw RemovedSignal()
+        return UploadOutcome.Done(create(fresh, copy, copyName, parentId, onProgress), copyName)
     }
 
     /**
@@ -114,7 +130,7 @@ class Uploader(
         var offset = 0L
         if (url != null) {
             offset = try {
-                tus.head(url)
+                checked(tus.head(url), length)
             } catch (e: SyncError.Http) {
                 if (e.status == 404 || e.status == 410) { url = null; 0L } else throw e
             }
@@ -147,7 +163,7 @@ class Uploader(
                     409, 423 -> {                                // offset mismatch / being published: re-read the offset
                         if (++busy > 3) throw e
                         delay(1_000)
-                        offset = tus.head(uploadUrl)
+                        offset = checked(tus.head(uploadUrl), length)
                         continue
                     }
                     else -> throw e
@@ -158,16 +174,19 @@ class Uploader(
                 is TusPatchResult.Completed -> return result.item
                 is TusPatchResult.Offset -> {
                     if (chunk == 0L || result.offset <= base) throw SyncError.InvalidResponse("tus: no progress at offset $base")
-                    offset = result.offset
+                    offset = checked(result.offset, length)
                     queue.update(entry.id) { it.copy(tusOffset = offset, sent = offset) } ?: throw RemovedSignal()
                 }
             }
         }
     }
 
+    private fun checked(offset: Long, length: Long): Long =
+        if (offset in 0..length) offset else throw SyncError.InvalidResponse("tus: Upload-Offset $offset outside the file ($length)")
+
     private fun map(e: SyncError): UploadOutcome = when (e) {
         is SyncError.SignInRequired -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, null)
-        is SyncError.Transport -> UploadOutcome.Retry(e.message)
+        is SyncError.Transport -> UploadOutcome.Retry(e.message, accountWide = true)
         is SyncError.InvalidResponse -> UploadOutcome.Failed(UploadFailure.OTHER, e.message)
         is SyncError.Http -> when {
             e.status == 401 -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, e.serverMessage)
@@ -177,7 +196,8 @@ class Uploader(
             e.status == 507 -> UploadOutcome.Failed(UploadFailure.INSUFFICIENT_STORAGE, e.serverMessage)
             e.status == 503 && e.code == ErrorCodes.SPACE_UNAVAILABLE -> UploadOutcome.Failed(UploadFailure.SPACE_UNAVAILABLE, e.serverMessage)
             e.status == 400 && e.code == ErrorCodes.INVALID_NAME -> UploadOutcome.Failed(UploadFailure.INVALID_NAME, e.serverMessage)
-            e.status == 423 || e.status == 429 || e.status >= 500 -> UploadOutcome.Retry(e.serverMessage)
+            e.status in SERVER_BUSY -> UploadOutcome.Retry(e.serverMessage, accountWide = true)
+            e.status == 423 || e.status >= 500 -> UploadOutcome.Retry(e.serverMessage)
             else -> UploadOutcome.Failed(UploadFailure.OTHER, e.serverMessage ?: "HTTP ${e.status}")
         }
     }

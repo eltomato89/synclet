@@ -22,26 +22,23 @@ export function invalidateAfterTrashChange(qc: QueryClient) {
 
 export function useTrashMutations() {
   const qc = useQueryClient();
-  const drop = (ids: string[] | 'all') => qc.setQueryData<TrashEntryWire[]>(
-    TRASH_KEY,
-    // Emptying removes only the personal space's entries; other spaces' entries stay listed.
-    (list) => list?.filter((e) => (ids === 'all' ? (e.spaceId ?? PERSONAL) !== PERSONAL : !ids.includes(e.id))),
-  );
+  const drop = (gone: (e: TrashEntryWire) => boolean) => qc.setQueryData<TrashEntryWire[]>(TRASH_KEY, (list) => list?.filter((e) => !gone(e)));
   const settled = () => invalidateAfterTrashChange(qc);
   return {
     restore: useMutation({
       mutationFn: (entry: Pick<TrashEntryWire, 'id'>) => api<RestoreResult>(`/trash/${entry.id}/restore`, { method: 'POST' }),
-      onSuccess: (_r, entry) => drop([entry.id]),
+      onSuccess: (_r, entry) => drop((e) => e.id === entry.id),
       onSettled: settled,
     }),
     deleteForever: useMutation({
       mutationFn: (entry: Pick<TrashEntryWire, 'id'>) => api<void>(`/trash/${entry.id}`, { method: 'DELETE' }),
-      onSuccess: (_r, entry) => drop([entry.id]),
+      onSuccess: (_r, entry) => drop((e) => e.id === entry.id),
       onSettled: settled,
     }),
     empty: useMutation({
-      mutationFn: () => api<{ removed: number }>('/trash', { method: 'DELETE' }),
-      onSuccess: () => drop('all'),
+      /** Empties the trash of one space; the others keep their entries. */
+      mutationFn: (spaceId: string) => api<{ removed: number }>(spaceId === PERSONAL ? '/trash' : `/trash?space=${encodeURIComponent(spaceId)}`, { method: 'DELETE' }),
+      onSuccess: (_r, spaceId) => drop((e) => (e.spaceId ?? PERSONAL) === spaceId),
       onSettled: settled,
     }),
   };

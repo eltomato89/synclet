@@ -26,8 +26,6 @@ export interface PreviewSource {
   mime: string | null;
   /** Inline content URL (no attachment disposition). */
   contentUrl: string;
-  /** Attachment download, or null when downloads are not allowed. */
-  downloadUrl: string | null;
   /** Server-rendered WebP thumbnail, or null when there is none (yet). */
   thumbnailUrl(size: 256 | 1024): string | null;
   /** True when the original may be shown in an `<img>`. */
@@ -38,7 +36,8 @@ export interface PreviewSource {
   loadText?(signal: AbortSignal): Promise<PreviewText>;
 }
 
-const extOf = (name: string) => {
+/** Lower-case extension without the dot, '' if there is none. */
+export const extOf = (name: string) => {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
 };
@@ -66,7 +65,6 @@ export async function syncPreviewSource(item: SyncItem): Promise<PreviewSource> 
     size: item.size,
     mime: item.mime,
     contentUrl,
-    downloadUrl: `${contentUrl}&download=1`,
     thumbnailUrl: (size) => (preview.thumbnail ? thumbnailUrlFor(item, token, size) : null),
     rasterSafe: isRasterSafe(item.name),
     language: preview.language,

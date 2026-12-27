@@ -8,6 +8,7 @@ using Synclet.Sync.Core.Api;
 
 namespace Synclet.Desktop.UI.Tests;
 
+[Collection("Strings")]
 public class StringsTests
 {
     private static Dictionary<string, string> Load(CultureInfo culture)

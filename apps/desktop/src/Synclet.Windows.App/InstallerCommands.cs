@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Synclet.Sync.Core.Accounts;
+using Synclet.Sync.Placeholders;
 using Synclet.Sync.Windows;
 
 namespace Synclet.Windows.App;
@@ -136,6 +137,7 @@ internal static class InstallerCommands
             var root = paths.SyncRootPath(account);
             try
             {
+                if (!dryRun) MarkRebuild(paths, account, log);
                 total = total.Add(cleanup(root, dryRun));
                 if (!dryRun) unregister(id, root);
                 roots++;
@@ -146,5 +148,24 @@ internal static class InstallerCommands
             }
         }
         return new(roots, total);
+    }
+
+    /// <summary>
+    /// Before the online-only files go: should the state be kept, the next start must not take them for deleted by the
+    /// user (<see cref="LocalState.RebuildPending"/>). Best effort; a start that has to register the root again sets it too.
+    /// </summary>
+    private static void MarkRebuild(AppPaths paths, Account account, ISyncLog log)
+    {
+        var file = Path.Combine(paths.DataDirectory, account.Key16, WindowsAccountHost.StateFile);
+        if (!File.Exists(file)) return;
+        try
+        {
+            using var state = LocalState.Open(file);
+            state.RebuildPending = true;
+        }
+        catch (Exception e)
+        {
+            log.Warn($"--unregister-roots: marking the state of {account.Key16} failed.", e);
+        }
     }
 }

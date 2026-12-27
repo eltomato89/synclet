@@ -1,9 +1,11 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { AuthService } from '../auth/auth.service';
+import { IndexerService } from '../indexer/indexer.service';
 import { FilesService } from './files.service';
+import * as fsOps from './fs-ops';
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
 
@@ -127,6 +129,17 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
     });
     const temps = async () => [...(await readdir(team.rootPath)), ...(await readdir(home()))].filter((n) => n.startsWith('.synclet-'));
 
+    it('a host edit that was not indexed before the move is still found by the next scan', async () => {
+      const f = (await api('POST', '/items/upload?parentId=root&name=h.txt', { body: 'old' })).json();
+      const abs = path.join(home(), 'h.txt');
+      await writeFile(abs, 'new'); // same size
+      await utimes(abs, new Date(), new Date(Date.now() + 5000));
+      expect((await api('PATCH', `/items/${f.id}`, { payload: { parentId: `r_${team.id}` } })).statusCode).toBe(200);
+      await ctx.app.get(IndexerService).fullScan(team);
+      const row = await ctx.prisma.item.findFirstOrThrow({ where: { id: f.id.slice(2) } });
+      expect(row).toMatchObject({ spaceId: team.id, version: 2, contentHash: null });
+    });
+
     it('the copied rows get the new inodes: the next PUT with If-Match v1 succeeds', async () => {
       const f = (await api('POST', '/items/upload?parentId=root&name=i.txt', { body: 'one' })).json();
       expect((await api('PATCH', `/items/${f.id}`, { payload: { parentId: `r_${team.id}` } })).statusCode).toBe(200);
@@ -147,7 +160,7 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       };
       const res = await api('PATCH', `/items/${folder.id}`, { payload: { parentId: `r_${team.id}` } });
       expect(res.statusCode).toBe(409);
-      expect(res.json().code).toBe('conflict');
+      expect(res.json()).toMatchObject({ code: 'conflict', item: { id: folder.id } });
       expect(await readFile(path.join(home(), 'W', 'w.txt'), 'utf8')).toBe('newer');
       expect(await exists(path.join(team.rootPath, 'W'))).toBe(false);
       expect((await ctx.prisma.item.findFirstOrThrow({ where: { id: folder.id.slice(2) } })).spaceId).toBe(alice.id);
@@ -157,6 +170,24 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       files.moveOps.moveNoReplace = jest.fn().mockRejectedValueOnce(exdev()).mockImplementation(real);
       expect((await api('PATCH', `/items/${folder.id}`, { payload: { parentId: `r_${team.id}` } })).statusCode).toBe(200);
       expect(await readFile(path.join(team.rootPath, 'W', 'w.txt'), 'utf8')).toBe('newer');
+    });
+
+    it('a full disk at the target → 507 insufficient_storage, source intact', async () => {
+      const f = (await api('POST', '/items/upload?parentId=root&name=full.txt', { body: 'mine' })).json();
+      const copy = jest.spyOn(fsOps, 'copyTree').mockImplementation(async (_src, dst) => {
+        await writeFile(dst, 'mi'); // partial copy
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      });
+      try {
+        const res = await api('PATCH', `/items/${f.id}`, { payload: { parentId: `r_${team.id}` } });
+        expect(res.statusCode).toBe(507);
+        expect(res.json().code).toBe('insufficient_storage');
+      } finally {
+        copy.mockRestore();
+      }
+      expect(await readFile(path.join(home(), 'full.txt'), 'utf8')).toBe('mine');
+      expect((await ctx.prisma.item.findFirstOrThrow({ where: { id: f.id.slice(2) } })).spaceId).toBe(alice.id);
+      expect(await temps()).toEqual([]);
     });
 
     it('a failure at publish (name taken meanwhile) → 409, source intact, temp copy removed', async () => {
@@ -171,6 +202,36 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       expect(await readFile(path.join(team.rootPath, 'n.txt'), 'utf8')).toBe('theirs');
       expect(await temps()).toEqual([]);
     });
+  });
+
+  it.each([['renamed', false], ['copied across file systems', true]])('never moves out of or into a folder swapped for a symlink (%s)', async (_name, exdev) => {
+    const files = ctx.app.get(FilesService);
+    const real = files.moveOps.moveNoReplace;
+    const outside = path.join(ctx.config.dataRoot, 'bob');
+    await mkdir(outside);
+    await writeFile(path.join(outside, 'a.txt'), 'secret');
+    const docs = (await api('POST', '/items', { payload: { parentId: 'root', type: 'folder', name: 'Docs' } })).json();
+    const a = (await api('POST', `/items/upload?parentId=${docs.id}&name=a.txt`, { body: 'mine' })).json();
+    const b = (await api('POST', '/items/upload?parentId=root&name=b.txt', { body: 'mine' })).json();
+    const target = (await api('POST', '/items', { payload: { parentId: `r_${team.id}`, type: 'folder', name: 'Target' } })).json();
+    await rename(path.join(home(), 'Docs'), path.join(home(), '.synclet-tmp-aside'));
+    await symlink(outside, path.join(home(), 'Docs'));
+    await rename(path.join(team.rootPath, 'Target'), path.join(team.rootPath, '.synclet-tmp-aside'));
+    await symlink(outside, path.join(team.rootPath, 'Target'));
+    try {
+      for (const [id, parentId] of [[a.id, `r_${team.id}`], [docs.id, `r_${team.id}`], [b.id, target.id]]) {
+        if (exdev) files.moveOps.moveNoReplace = jest.fn().mockRejectedValueOnce(Object.assign(new Error('EXDEV'), { code: 'EXDEV' })).mockImplementation(real);
+        const res = await api('PATCH', `/items/${id}`, { payload: { parentId } });
+        expect([id, res.statusCode, res.json().code]).toEqual([id, 404, 'not_found']);
+      }
+    } finally {
+      files.moveOps.moveNoReplace = real;
+    }
+    expect(await readdir(outside)).toEqual(['a.txt']);
+    expect(await readFile(path.join(outside, 'a.txt'), 'utf8')).toBe('secret');
+    expect(await readFile(path.join(home(), 'b.txt'), 'utf8')).toBe('mine');
+    expect((await readdir(team.rootPath)).sort()).toEqual(['.synclet-tmp-aside', 'Target']);
+    expect(await ctx.prisma.item.count({ where: { spaceId: team.id, deletedAt: null } })).toBe(1);
   });
 
   it('an existing version folder at the target is merged, nothing overwritten', async () => {

@@ -15,6 +15,7 @@
     <string name="error_server">Server error (%1$s).</string>
     <string name="error_unexpected">Something went wrong.</string>
     <string name="upload_error_target_gone">Destination folder deleted</string>
+    <string name="upload_error_incomplete">The other app did not finish saving. “Try Again” uploads what it wrote as a separate copy.</string>
     <string name="upload_error_source_missing">The file to upload is gone.</string>
     <string name="upload_error_signed_out">Sign In Again</string>
     <string name="name_error_empty">Enter a name.</string>

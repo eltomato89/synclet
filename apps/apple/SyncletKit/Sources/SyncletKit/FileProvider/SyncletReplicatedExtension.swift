@@ -148,7 +148,11 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
     }
 
-    open func invalidate() {}
+    /// Running operations; a replaced or removed extension instance must not go on working.
+    let tasks = TaskRegistry()
+
+    /// Cancels what is still running (an interrupted large upload resumes at its next attempt).
+    open func invalidate() { tasks.cancelAll() }
 
     /// A user-visible problem of a create/modify (``ErrorMapping/problem(for:fileName:itemIdentifier:)``)
     /// or a conflict copy. The platform subclass records it for the app (default: nothing).
@@ -190,7 +194,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
 
     /// Runs the operation as a `Task`; cancelling the `Progress` cancels the task.
     private func run(_ progress: Progress, _ operation: @escaping @Sendable () async -> Void) -> Progress {
-        let task = Task { await operation() }
+        let task = tasks.run(operation)
         progress.cancellationHandler = { task.cancel() }
         return progress
     }
@@ -263,7 +267,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// Downloads the content into a temp file (streamed, resumed after network errors by
     /// ``RangeDownloader``) and returns the matching item. If the content changes meanwhile
     /// (ETag ≠ `contentEtag`), it is loaded again up to twice; after that the state of the
-    /// downloaded file wins.
+    /// downloaded file wins. An incomplete file is never handed over.
     func download(_ id: String, client: SyncAPIClient, progress: Progress) async throws -> (url: URL, item: SyncItem) {
         let directory = temporaryDirectory()
         let downloader = RangeDownloader(api: client)
@@ -282,8 +286,12 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                 try? FileManager.default.removeItem(at: destination)
                 throw CocoaError(.fileReadUnknown)
             }
-            if result.etag == nil || item.contentEtag == nil || result.etag == item.contentEtag {
-                return (destination, item)
+            let sameVersion = result.etag == nil || item.contentEtag == nil || result.etag == item.contentEtag
+            let complete = try result.isComplete(for: item)
+            if sameVersion, complete { return (destination, item) }
+            if attempt == 2, !complete {
+                try? FileManager.default.removeItem(at: destination)
+                throw SyncDownloadResult.incompleteError
             }
             if attempt == 2 {
                 // Report the state of the file – the newer version arrives with the changes.
@@ -308,8 +316,14 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         return run(progress) { [self] in
             do {
                 let context = try context()
+                if options.contains(.mayAlreadyExist), url == nil, Self.isDatalessFile(template.value) {
+                    // Without a match the system removes the placeholder (it has no content).
+                    let existing = try await existingFile(for: template.value, context: context)
+                    guard let existing else { return done.value(nil, [], false, nil) }
+                    done.value(await context.withPolicy(FileProviderItem(existing, layout: context.layout)), [], false, nil)
+                    return
+                }
                 let created = try await create(template: template.value, contents: url, modifiedAt: modifiedAt,
-                                               mayAlreadyExist: options.contains(.mayAlreadyExist),
                                                context: context, progress: progressBox.value,
                                                resumeKey: Self.resumeKey(template.value.itemIdentifier,
                                                                          contentVersion: template.value.itemVersion?.contentVersion))
@@ -324,6 +338,27 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
     }
 
+    /// A file re-imported from the disk (`.mayAlreadyExist`) without contents was never
+    /// downloaded: only the server has them. An empty file has a size.
+    static func isDatalessFile(_ template: NSFileProviderItem) -> Bool {
+        let type: UTType = template.contentType ?? .data
+        return ![.folder, .directory, .symbolicLink, .aliasFile, .package].contains { type.conforms(to: $0) }
+            && !ItemMapping.isIgnoredName(template.filename) && (template.documentSize ?? nil)?.int64Value != 0
+    }
+
+    /// The server's file of the template's name in its parent, if there is one.
+    func existingFile(for template: NSFileProviderItem, context: Context) async throws -> SyncItem? {
+        let parentID = try context.layout.serverParentId(for: template.parentItemIdentifier)
+        let wanted = TransferEngine.nameKey(template.filename)
+        var pageToken: String?
+        repeat {
+            let page = try await context.client.children(of: parentID, pageToken: pageToken)
+            if let match = page.items.first(where: { !$0.isFolder && TransferEngine.nameKey($0.name) == wanted }) { return match }
+            pageToken = page.nextPageToken
+        } while pageToken != nil
+        return nil
+    }
+
     /// Creates a folder or uploads a new file in the template's parent.
     ///
     /// - The root container is read-only (``SpaceLayoutError/readOnlyTopLevel``); a space
@@ -332,7 +367,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// - A folder of the same name is merged. A file of the same name with identical content
     ///   (sha256) is reused (resume, or a re-create by the system); otherwise the server
     ///   picks a free name `"<base> (2).<ext>"`.
-    func create(template: NSFileProviderItem, contents url: URL?, modifiedAt: Date?, mayAlreadyExist: Bool,
+    func create(template: NSFileProviderItem, contents url: URL?, modifiedAt: Date?,
                 context: Context, progress: Progress?, resumeKey: String? = nil) async throws -> SyncItem {
         let client = context.client
         let parentID = try context.layout.serverParentId(for: template.parentItemIdentifier)
@@ -409,10 +444,13 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     ///   `CocoaError(.featureUnsupported)`; other fields are ignored.
     /// - Moving into the root container → ``SpaceLayoutError/readOnlyTopLevel``.
     /// - `412` (PUT, or tus replace at creation or completion): the local content is uploaded as a conflict copy
-    ///   `"<base> (Konflikt <device> <date>).<ext>"` into the same folder and the server
+    ///   `"<base> (Conflict <device> <date>).<ext>"` into the same folder and the server
     ///   state is returned (`shouldFetchContent`). If the server state already has the local
     ///   content (size + sha256: our own attempt whose response was lost), it is returned
     ///   as is – no copy.
+    ///   The same without a known base version, before anything is written.
+    /// - `412` on PATCH (`If-Match`: the base version): nothing is renamed or moved, the
+    ///   server state is returned.
     /// - `404` on PUT (deleted remotely, changed locally): the local content is uploaded as
     ///   a new file into the parent, then `noSuchItem` lets the system drop the old item.
     /// - Unsupported fields (tags, last used, favorites, extended attributes, dates without
@@ -431,6 +469,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         }
 
         let id = try serverID(item.itemIdentifier, layout: layout)
+        let baseEtag = ItemMapping.contentEtag(from: baseVersion)
         var current: SyncItem?
 
         // 1. Metadata
@@ -443,7 +482,14 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         let hasNewContent = changedFields.contains(.contents) && newContents != nil
         if newName != nil || newParent != nil {
             do {
-                current = try await client.updateItem(id: id, name: newName, parentID: newParent)
+                // `etag` and `contentEtag` of a file are the same (§4.4); a folder's content version is its etag.
+                current = try await client.updateItem(id: id, name: newName, parentID: newParent, ifMatch: baseEtag)
+            } catch SyncAPIError.conflict(let serverItem) {
+                // Changed on the server since `baseVersion`: nothing was renamed, the server's
+                // state wins (it may be our own earlier attempt whose response was lost). New
+                // local content goes on to step 2, where the same stale base keeps it as a copy.
+                current = serverItem
+                Log.fileProvider.info("rename/move of \(id, privacy: .public) rejected: changed on the server")
             } catch SyncAPIError.notFound {
                 // 404 is ambiguous on PATCH (§8.2): the item or the target folder is gone.
                 // Only a 404 of the probe means "item gone"; any other error (network, 5xx)
@@ -469,61 +515,66 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         let type: UTType = item.contentType ?? .data
         let isFolder = current?.isFolder ?? (type.conforms(to: .folder) || type.conforms(to: .directory))
         if changedFields.contains(.contents), let newContents, !isFolder {
-            var ifMatch = ItemMapping.contentEtag(from: baseVersion)
-            if ifMatch == nil {
-                do {
-                    let server = try await client.item(id: id)
-                    current = server
-                    ifMatch = server.contentEtag ?? server.etag
-                } catch SyncAPIError.notFound {
-                    return try await recreateDeleted(item: item, contents: newContents, parentID: newParent,
-                                                     context: context, progress: progress)
-                }
-            }
-            let modifiedAt = item.contentModificationDate ?? nil
-            let transfers = transfers(context)
             do {
-                current = try await transfers.replace(file: newContents, itemId: id, baseEtag: ifMatch ?? "*",
-                                                      modifiedAt: modifiedAt, progress: progress)
-            } catch SyncAPIError.conflict(let serverItem) {
-                let server: SyncItem
-                if let serverItem {
-                    server = serverItem
-                } else {
-                    server = try await client.item(id: id)
+                var server: SyncItem?
+                if let baseEtag {
+                    do {
+                        let updated = try await transfers(context).replace(file: newContents, itemId: id, baseEtag: baseEtag,
+                                                                           modifiedAt: item.contentModificationDate ?? nil,
+                                                                           progress: progress)
+                        return (FileProviderItem(updated, layout: layout), false)
+                    } catch SyncAPIError.conflict(let current) {
+                        server = current
+                    }
                 }
-                // The server already has exactly our content: our own earlier attempt was
-                // published but its response was lost, and the system retried with the old
-                // base version. That is not a conflict – no copy, no problem.
-                if try await Self.hasSameContent(server, as: newContents) {
-                    Log.fileProvider.info("412 on \(id, privacy: .public) with identical content: lost response, no conflict copy")
-                    return (FileProviderItem(server, layout: layout), false)
-                }
-                let copyName = ConflictNaming.name(original: server.name, device: context.deviceName, date: now())
-                let parentID = server.parentId ?? newParent ?? (try? layout.serverParentId(for: item.parentItemIdentifier))
-                    ?? SyncItem.rootID
-                // Keyed by the item, not the name, and `nameMayChange`: the copy's name contains
-                // the minute, so a retry after the minute boundary resumes the same upload and
-                // keeps the name of its first attempt (also when the original was renamed on the
-                // server meanwhile – the copy then keeps the old base name).
-                let copy = try await transfers.upload(file: newContents, newIn: parentID, name: copyName,
-                                               modifiedAt: modifiedAt, progress: nil,
-                                               resumeKey: Self.resumeKey(NSFileProviderItemIdentifier("conflict:" + item.itemIdentifier.rawValue),
-                                                                         contentVersion: baseVersion.contentVersion),
-                                               reuseIdentical: false, nameMayChange: true)
-                Log.fileProvider.info("conflict on \(id, privacy: .public): uploaded copy \(copy.name, privacy: .private)")
-                report(SyncProblem(code: .conflictCopy, fileName: server.name,
-                                   itemIdentifier: layout.providerIdentifier(forServerID: copy.id).rawValue, detail: copy.name))
-                signalWorkingSet()
-                return (FileProviderItem(server, layout: layout), true)
+                // Without a base version nothing shows what the change is based on: never
+                // overwrite, compare with the server's content like after a 412.
+                if server == nil { server = try await client.item(id: id) }
+                return try await resolveConflict(with: server!, item: item, contents: newContents, baseVersion: baseVersion,
+                                                 parentID: newParent, context: context)
             } catch SyncAPIError.notFound {
                 return try await recreateDeleted(item: item, contents: newContents, parentID: newParent,
                                                  context: context, progress: progress)
             }
         }
 
-        if let current { return (FileProviderItem(current, layout: layout), false) }
-        return (FileProviderItem(try await client.item(id: id), layout: layout), false)
+        let server: SyncItem
+        if let current { server = current } else { server = try await client.item(id: id) }
+        // Newer content than the system has (a rejected rename): it must not take its own for this version.
+        let isNewer = !server.isFolder && baseEtag != nil && server.contentEtag != baseEtag
+        return (FileProviderItem(server, layout: layout), isNewer)
+    }
+
+    /// The server has other content than the one a local change is based on: the local content
+    /// becomes a conflict copy next to `server`, unless both are the same.
+    private func resolveConflict(with server: SyncItem, item: NSFileProviderItem, contents: URL,
+                                 baseVersion: NSFileProviderItemVersion, parentID newParent: String?,
+                                 context: Context) async throws -> (item: FileProviderItem, shouldFetchContent: Bool) {
+        let layout = context.layout
+        // The server already has exactly our content: our own earlier attempt was
+        // published but its response was lost, and the system retried with the old
+        // base version. That is not a conflict – no copy, no problem.
+        if try await Self.hasSameContent(server, as: contents) {
+            Log.fileProvider.info("conflict on \(server.id, privacy: .public) with identical content: no conflict copy")
+            return (FileProviderItem(server, layout: layout), false)
+        }
+        let copyName = ConflictNaming.name(original: server.name, device: context.deviceName, date: now())
+        let parentID = server.parentId ?? newParent ?? (try? layout.serverParentId(for: item.parentItemIdentifier))
+            ?? SyncItem.rootID
+        // Keyed by the item, not the name, and `nameMayChange`: the copy's name contains
+        // the minute, so a retry after the minute boundary resumes the same upload and
+        // keeps the name of its first attempt (also when the original was renamed on the
+        // server meanwhile – the copy then keeps the old base name).
+        let copy = try await transfers(context).upload(
+            file: contents, newIn: parentID, name: copyName, modifiedAt: item.contentModificationDate ?? nil, progress: nil,
+            resumeKey: Self.resumeKey(NSFileProviderItemIdentifier("conflict:" + item.itemIdentifier.rawValue),
+                                      contentVersion: baseVersion.contentVersion),
+            reuseIdentical: false, nameMayChange: true)
+        Log.fileProvider.info("conflict on \(server.id, privacy: .public): uploaded copy \(copy.name, privacy: .private)")
+        report(SyncProblem(code: .conflictCopy, fileName: server.name,
+                           itemIdentifier: layout.providerIdentifier(forServerID: copy.id).rawValue, detail: copy.name))
+        signalWorkingSet()
+        return (FileProviderItem(server, layout: layout), true)
     }
 
     /// `server` is a file with the size and sha256 of the local file at `url`.
@@ -565,9 +616,10 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                          completionHandler: @escaping (Error?) -> Void) -> Progress {
         let done = UncheckedBox(completionHandler)
         let recursive = options.contains(.recursive)
+        let versionBox = UncheckedBox(version)
         return run(Progress(totalUnitCount: 1)) { [self] in
             do {
-                try await delete(identifier, recursive: recursive, context: context())
+                try await delete(identifier, baseVersion: versionBox.value, recursive: recursive, context: context())
                 done.value(nil)
             } catch {
                 done.value(ErrorMapping.fileProviderError(error))
@@ -579,11 +631,13 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// folder is refused (`directoryNotEmpty`). The root container and space folders
     /// cannot be deleted (`CocoaError(.featureUnsupported)`).
     ///
-    /// Unconditional: `DELETE /items/:id` takes no `If-Match` (SYNC_API.md §8.3), so a local
-    /// delete also removes a newer remote version this Mac has not seen yet, and a recursive
-    /// folder delete removes children added remotely meanwhile. Both stay recoverable from
-    /// the server trash (§8.4).
-    func delete(_ identifier: NSFileProviderItemIdentifier, recursive: Bool, context: Context) async throws {
+    /// Conditional on the version the system knows (`If-Match`, SYNC_API.md §8.3): when the
+    /// server has a newer one, nothing is deleted and the system gets that item back
+    /// (`deletionRejected`). A folder's etag covers its name and place, not its contents
+    /// (§4.4): a recursive delete still takes children added remotely meanwhile; they stay
+    /// recoverable from the server trash (§8.4).
+    func delete(_ identifier: NSFileProviderItemIdentifier, baseVersion: NSFileProviderItemVersion, recursive: Bool,
+                context: Context) async throws {
         if context.layout.isTopLevel(identifier) { throw CocoaError(.featureUnsupported) }
         let id = try serverID(identifier, layout: context.layout)
         let client = context.client
@@ -594,7 +648,15 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                     throw NSFileProviderError(.directoryNotEmpty)
                 }
             }
-            try await client.deleteItem(id: id)
+            do {
+                // `etag` and `contentEtag` of a file are the same (§4.4); a folder's content version is its etag.
+                try await client.deleteItem(id: id, ifMatch: ItemMapping.contentEtag(from: baseVersion))
+            } catch SyncAPIError.conflict(let current) {
+                let server: SyncItem
+                if let current { server = current } else { server = try await client.item(id: id) }
+                Log.fileProvider.info("delete of \(id, privacy: .public) rejected: changed on the server")
+                throw NSError.fileProviderErrorForRejectedDeletion(of: FileProviderItem(server, layout: context.layout))
+            }
         } catch SyncAPIError.notFound {
             return
         }

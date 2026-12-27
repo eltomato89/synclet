@@ -1,9 +1,11 @@
-import { mkdir, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { logFsOps } from '../../test/fs-log';
+import { trashStagingName } from '../common/names';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { FilesService } from '../files/files.service';
 import { IndexerService } from '../indexer/indexer.service';
@@ -99,6 +101,90 @@ describe('TrashService', () => {
       expect(await readFile(path.join(root, 'Docs/Projekt/a.txt'), 'utf8')).toBe('alpha');
     });
 
+    describe('when the move to /meta failed', () => {
+      const failMoves = () => jest.spyOn(Object.getPrototypeOf(files) as { finishTrash(s: string, p: string): Promise<void> }, 'finishTrash')
+        .mockRejectedValue(new Error('meta unavailable'));
+      const stagingFiles = () => readdir(path.join(ctx.config.metaRoot, 'staging'));
+
+      /** Deletes a file whose move to /meta fails; returns its trash entry and the failing move. */
+      async function stuck() {
+        const f = await files.upload(space, null, 'a.txt', body('alpha'), {});
+        const moves = failMoves();
+        await files.remove(space, f.id);
+        const entry = await trashOf(f.id);
+        expect(await readdir(root)).toEqual([trashStagingName(entry.id)]);
+        return { f, entry, moves };
+      }
+
+      it('deleting the entry forever removes the staged content; the next start does not bring it back', async () => {
+        const { entry, moves } = await stuck();
+        await trash.deleteForever(space, entry.id);
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('a crash right after the entry was dropped does not bring the content back either', async () => {
+        const { moves } = await stuck();
+        jest.spyOn(trash as unknown as { purge(): Promise<void> }, 'purge').mockRejectedValueOnce(new Error('crash'));
+        await expect(trash.empty(space)).rejects.toThrow('crash');
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('restores from the staged content', async () => {
+        const { f, entry } = await stuck();
+        expect(await trash.restore(space, entry.id)).toMatchObject({ restoredTo: 'a.txt', renamed: false, item: { id: `f_${f.id}` } });
+        expect(await readFile(path.join(root, 'a.txt'), 'utf8')).toBe('alpha');
+        expect(await readdir(root)).toEqual(['a.txt']);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('a restore from /meta also removes a staged source that could not be removed', async () => {
+        const { entry, moves } = await stuck();
+        await mkdir(path.dirname(entry.storePath), { recursive: true });
+        await writeFile(entry.storePath, 'alpha');
+        await trash.restore(space, entry.id);
+        moves.mockRestore();
+        await files.recoverStagedTrash();
+        expect(await ctx.prisma.trashEntry.count()).toBe(0); // no second copy
+        expect(await readdir(root)).toEqual(['a.txt']);
+        expect(await stagingFiles()).toEqual([]);
+      });
+
+      it('retryMoves() finishes the move, waiting longer after every failure', async () => {
+        const { entry, moves } = await stuck();
+        moves.mockClear();
+        const t = Date.now();
+        expect(await trash.retryMoves(t)).toBe(0);
+        expect(await trash.retryMoves(t + 1000)).toBe(0); // too early
+        expect(moves).toHaveBeenCalledTimes(1);
+        expect(await trash.retryMoves(t + 11 * 60_000)).toBe(0);
+        expect(await trash.retryMoves(t + 22 * 60_000)).toBe(0); // 20 minutes after the second failure
+        expect(moves).toHaveBeenCalledTimes(2);
+        moves.mockRestore();
+        expect(await trash.retryMoves(t + 32 * 60_000)).toBe(1);
+        expect(await readFile(entry.storePath, 'utf8')).toBe('alpha');
+        expect(await readdir(root)).toEqual([]);
+        expect(await stagingFiles()).toEqual([]);
+        expect(await trash.retryMoves(t + 2 * DAY)).toBe(0);
+      });
+
+      it('retryMoves() never touches a delete that has not committed', async () => {
+        const id = randomUUID();
+        await mkdir(path.join(ctx.config.metaRoot, 'staging'), { recursive: true });
+        await writeFile(path.join(ctx.config.metaRoot, 'staging', `${id}.json`), JSON.stringify({ spaceId: space.id, itemId: randomUUID(), originalRel: 'b.txt', name: 'b.txt', type: 'file' }));
+        await writeFile(path.join(root, trashStagingName(id)), 'beta');
+        expect(await trash.retryMoves()).toBe(0);
+        expect(await readdir(root)).toEqual([trashStagingName(id)]);
+        await files.recoverStagedTrash();
+        expect(await readFile(path.join(root, 'b.txt'), 'utf8')).toBe('beta');
+      });
+    });
+
     it('409 conflict when the trash content is missing', async () => {
       const { a } = await project();
       await files.remove(space, a.id);
@@ -146,6 +232,25 @@ describe('TrashService', () => {
       expect(res).toMatchObject({ restoredTo: 'Projekt', renamed: false, item: { id: `d_${proj.id}`, parentId: 'root' } });
       expect((await ctx.prisma.item.findUniqueOrThrow({ where: { id: a.id } })).path).toBe('Projekt/a.txt');
       expect(await readFile(path.join(root, 'Projekt/a.txt'), 'utf8')).toBe('alpha');
+    });
+
+    it.each([['same file system', false], ['copied across file systems', true]])('never restores through a parent swapped for a symlink: goes to the root (%s)', async (_name, exdev) => {
+      const { proj } = await project();
+      await files.remove(space, proj.id);
+      const e = await trashOf(proj.id);
+      const outside = path.join(ctx.config.dataRoot, 'bob');
+      await mkdir(outside);
+      await rename(path.join(root, 'Docs'), path.join(root, '.synclet-tmp-aside'));
+      await symlink('../bob', path.join(root, 'Docs'));
+      if (exdev) {
+        const proto = TrashService.prototype as unknown as { moveIn(src: string, dst: string): Promise<void> };
+        const real = proto.moveIn;
+        jest.spyOn(proto, 'moveIn').mockImplementationOnce(() => Promise.reject(Object.assign(new Error('EXDEV'), { code: 'EXDEV' }))).mockImplementation(real);
+      }
+      const r = await trash.restore(space, e.id);
+      expect(r).toMatchObject({ restoredTo: 'Projekt', item: { name: 'Projekt', parentId: 'root' } });
+      expect(await readdir(outside)).toEqual([]);
+      expect(await readFile(path.join(root, 'Projekt', 'a.txt'), 'utf8')).toBe('alpha');
     });
 
     it('keeps the original ids after the tombstones were purged', async () => {
@@ -214,6 +319,24 @@ describe('TrashService', () => {
       expect(existsSync(path.join(ctx.config.metaRoot, 'trash', e.id))).toBe(false);
     });
 
+    it('flushes the restored copy before the trashed content is removed', async () => {
+      const proto = TrashService.prototype as unknown as { moveIn(src: string, dst: string): Promise<void> };
+      jest.spyOn(proto, 'moveIn').mockImplementation(async (src: string, dst: string) => {
+        if (src.startsWith(ctx.config.metaRoot)) throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+        return moveNoReplace(src, dst);
+      });
+      const { proj } = await project();
+      await files.remove(space, proj.id);
+      const e = await trashOf(proj.id);
+      const log = logFsOps();
+      await trash.restore(space, e.id);
+      const published = log.indexOf(`rename ${path.join(root, 'Docs', 'Projekt')}`);
+      const removed = log.indexOf(`rm ${path.join(ctx.config.metaRoot, 'trash', e.id)}`);
+      const copied = log.slice(0, published).filter((l) => l.startsWith('sync ')).map((l) => l.replace(/.*\/payload/, 'payload'));
+      expect(copied.sort()).toEqual(['payload', 'payload/Sub', 'payload/Sub/b.txt', 'payload/a.txt']);
+      expect(log.slice(published, removed)).toContain(`sync ${path.join(root, 'Docs')}`);
+    });
+
     it.each(['direct', 'copy'])('a failure before commit (%s) leaves the entry intact and no temp names behind', async (mode) => {
       if (mode === 'copy') {
         const proto = TrashService.prototype as unknown as { moveIn(src: string, dst: string): Promise<void> };
@@ -255,7 +378,7 @@ describe('TrashService', () => {
       await files.remove(space, proj.id);
       const e = await trashOf(proj.id);
       // The copy succeeds, but publishing it fails as well.
-      await expect(trash.restore(space, e.id)).rejects.toBeTruthy();
+      await expect(trash.restore(space, e.id)).rejects.toMatchObject({ code: 'EXDEV' });
       expect(await tree(root)).toEqual(['Docs']);
       expect(await ctx.prisma.trashEntry.count()).toBe(1);
     });
@@ -356,19 +479,14 @@ describe('TrashService', () => {
       expect(await readFile(path.join(root, 'victim.txt'), 'utf8')).toBe('user data');
     });
 
-    it('expire() backfills a missing expiresAt from deletedAt + retention', async () => {
-      const f1 = await files.upload(space, null, 'old.txt', body('1'), {});
-      const f2 = await files.upload(space, null, 'new.txt', body('2'), {});
-      await files.remove(space, f1.id);
-      await files.remove(space, f2.id);
-      const old = await trashOf(f1.id);
-      const fresh = await trashOf(f2.id);
-      await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: null, deletedAt: new Date(Date.now() - 40 * DAY) } });
-      await ctx.prisma.trashEntry.update({ where: { id: fresh.id }, data: { expiresAt: null } });
-      expect(await trash.expire()).toBe(1);
-      expect(existsSync(path.join(ctx.config.metaRoot, 'trash', old.id))).toBe(false);
-      const kept = await ctx.prisma.trashEntry.findUniqueOrThrow({ where: { id: fresh.id } });
-      expect(kept.expiresAt!.getTime() - kept.deletedAt.getTime()).toBe(30 * DAY);
+    it('expire() keeps entries without an expiry (deleted while the retention was 0), however old', async () => {
+      const f = await files.upload(space, null, 'old.txt', body('1'), {});
+      await files.remove(space, f.id);
+      const old = await trashOf(f.id);
+      await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: null, deletedAt: new Date(Date.now() - 60 * DAY) } });
+      expect(await trash.expire()).toBe(0);
+      expect((await ctx.prisma.trashEntry.findUniqueOrThrow({ where: { id: old.id } })).expiresAt).toBeNull();
+      expect(await readFile(old.storePath, 'utf8')).toBe('1');
     });
 
     it('expire() sweeps orphaned UUID directories in /meta/trash and nothing else', async () => {

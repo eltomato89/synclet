@@ -39,6 +39,7 @@ fun Context.uploadFailureMessage(failure: UploadFailure?): String = getString(wh
     UploadFailure.SPACE_UNAVAILABLE -> R.string.error_space_unavailable
     UploadFailure.NETWORK -> R.string.error_offline
     UploadFailure.SOURCE_MISSING -> R.string.upload_error_source_missing
+    UploadFailure.INCOMPLETE -> R.string.upload_error_incomplete
     UploadFailure.OTHER, null -> R.string.error_unexpected
 })
 

@@ -182,11 +182,15 @@ final class FakeDomains: FileProviderDomainControlling, @unchecked Sendable {
         }
     }
 
-    func removeDomain(identifier: String) async throws {
+    var failRemove = false
+
+    func removeDomain(identifier: String, _ removal: DomainRemoval) async throws -> URL? {
+        if failRemove { throw CocoaError(.fileWriteUnknown) }
         lock.withLock {
             removes.append(identifier)
             identifiers.removeAll { $0 == identifier }
         }
+        return nil
     }
 
     func domainIdentifiers() async throws -> [String] { current }
@@ -346,8 +350,9 @@ enum Items {
     }
 }
 
-/// A fake Sync API for the folder tests: children per folder (paginated), mutations answered by
-/// `override` first (`nil` falls through to the defaults).
+/// A fake Sync API for the folder tests: children per folder (paginated). Mutations change them
+/// under the server's rules (device token, `If-Match`, name collisions: SYNC_API.md §8);
+/// `override` answers first (`nil` falls through).
 final class FakeFolderServer: @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: [SyncItem]]
@@ -381,6 +386,9 @@ final class FakeFolderServer: @unchecked Sendable {
 
     func respond(_ request: RecordedRequest) -> MockResponse {
         if let override, let response = override(request) { return response }
+        guard request.request.value(forHTTPHeaderField: "Authorization") == "Bearer syd_test" else {
+            return Items.error(401, "unauthorized")
+        }
         let parts = request.path.split(separator: "/").map(String.init)
         // api sync v1 items <id> [children]
         guard parts.count >= 4, parts[0] == "api", parts[1] == "sync", parts[2] == "v1", parts[3] == "items" else {
@@ -397,21 +405,72 @@ final class FakeFolderServer: @unchecked Sendable {
             return .data(200, Items.json(SyncChildrenPage(items: Array(all[start..<end]), nextPageToken: next, cursor: "1")),
                          contentType: "application/json")
         case ("POST", 4):
-            let name = request.json?["name"] as? String ?? "?"
+            guard let name = request.json?["name"] as? String else { return Items.error(400, "invalid_request") }
             let parent = request.json?["parentId"] as? String ?? "root"
-            return .data(201, Items.json(Items.folder(name, parent: parent)), contentType: "application/json")
+            return lock.withLock {
+                if let taken = sibling(named: name, in: parent) { return Items.error(409, "name_conflict", item: taken) }
+                let folder = Items.folder(name, parent: parent)
+                storage[parent, default: []].append(folder)
+                return .data(201, Items.json(folder), contentType: "application/json")
+            }
         case ("PATCH", 5):
-            let id = parts[4]
-            let existing = children.values.flatMap { $0 }.first { $0.id == id } ?? Items.file(id)
-            var updated = existing
-            if let name = request.json?["name"] as? String { updated.name = name }
-            if let parent = request.json?["parentId"] as? String { updated.parentId = parent }
-            return .data(200, Items.json(updated), contentType: "application/json")
+            return lock.withLock {
+                guard var item = find(parts[4]) else { return Items.error(404, "not_found") }
+                if isStale(request, item) { return Items.error(412, "conflict", item: item) }
+                let name = request.json?["name"] as? String ?? item.name
+                let parent = request.json?["parentId"] as? String ?? item.parentId ?? "root"
+                if let taken = sibling(named: name, in: parent), taken.id != item.id {
+                    return Items.error(409, "name_conflict", item: taken)
+                }
+                remove(item.id)
+                item.name = name
+                item.parentId = parent
+                storage[parent, default: []].append(item)
+                return .data(200, Items.json(item), contentType: "application/json")
+            }
         case ("DELETE", 5):
-            return .empty(204)
+            return lock.withLock {
+                guard let item = find(parts[4]) else { return Items.error(404, "not_found") }
+                if isStale(request, item) { return Items.error(412, "conflict", item: item) }
+                remove(item.id)
+                return .empty(204)
+            }
         default:
             return Items.error(404, "not_found")
         }
+    }
+
+    /// Another device deletes the item.
+    func deleteElsewhere(_ id: String) { lock.withLock { remove(id) } }
+
+    /// Another device changes the item: it gets a new etag.
+    func changeElsewhere(_ id: String) {
+        lock.withLock {
+            for (parent, items) in storage {
+                storage[parent] = items.map { item in
+                    var item = item
+                    if item.id == id { item.etag += "-changed" }
+                    return item
+                }
+            }
+        }
+    }
+
+    // Callers hold the lock.
+
+    private func find(_ id: String) -> SyncItem? { storage.values.joined().first { $0.id == id } }
+
+    private func remove(_ id: String) {
+        for parent in storage.keys { storage[parent]?.removeAll { $0.id == id } }
+    }
+
+    private func sibling(named name: String, in parent: String) -> SyncItem? {
+        storage[parent]?.first { $0.name.lowercased() == name.lowercased() }
+    }
+
+    private func isStale(_ request: RecordedRequest, _ item: SyncItem) -> Bool {
+        guard let ifMatch = request.request.value(forHTTPHeaderField: "If-Match"), ifMatch != "*" else { return false }
+        return ifMatch != "\"\(item.etag)\""
     }
 }
 

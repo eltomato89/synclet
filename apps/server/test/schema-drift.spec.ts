@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { PrismaClient } from '@prisma/client';
+import { skipForEnvironment } from './skip';
 
 const run = promisify(execFile);
 const serverDir = path.join(__dirname, '..');
@@ -37,7 +38,7 @@ describe('prisma schema drift', () => {
     try {
       await ensureDatabase(shadow);
     } catch (err) {
-      console.warn(`skipped schema drift check (cannot create shadow DB): ${(err as Error).message}`);
+      skipForEnvironment(`schema drift check (cannot create shadow DB): ${(err as Error).message}`);
       return;
     }
     const args = [
@@ -54,10 +55,10 @@ describe('prisma schema drift', () => {
       if (e.code === 2) {
         throw new Error(`schema.prisma drifts from prisma/migrations; the next migration would run:\n${e.stdout}`);
       }
-      // Only environmental failures skip: CLI missing, or the DB server unreachable / access denied.
+      // Only environmental failures skip (and fail in CI): CLI missing, or the DB server unreachable / access denied.
       const output = `${e.stderr ?? ''}${e.stdout ?? ''}`;
       if (e.code === 'ENOENT' || /\bP10(00|01|03|10)\b/.test(output)) {
-        console.warn(`skipped schema drift check (prisma CLI or shadow DB not usable): ${output || e.message}`);
+        skipForEnvironment(`schema drift check (prisma CLI or shadow DB not usable): ${output || e.message}`);
         return;
       }
       throw err;

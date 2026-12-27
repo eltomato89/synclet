@@ -12,6 +12,7 @@ import okhttp3.mockwebserver.SocketPolicy
 import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -21,6 +22,7 @@ import org.junit.rules.TemporaryFolder
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.core.api.SyncJson
+import tech.jensk.synclet.core.api.sha256Hex
 import tech.jensk.synclet.core.testing.D1
 import tech.jensk.synclet.core.testing.F1
 import tech.jensk.synclet.core.testing.F2
@@ -147,6 +149,25 @@ class UploaderTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test fun offsetsOutsideTheFileFailCleanly() = runBlocking {
+        for (offset in listOf(11L, -1L)) {
+            // Resuming: HEAD answers nonsense.
+            val resumed = create("0123456789")
+            queue.update(resumed.id) { it.copy(tusUrl = server.url("/api/sync/v1/uploads/u1").toString(), tusOffset = 4) }
+            tusHead(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(resumed.id)!!) as UploadOutcome.Failed).failure)
+            // Uploading: PATCH answers nonsense.
+            val fresh = create("0123456789")
+            tusCreated(); tusOffset(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(fresh.id)!!) as UploadOutcome.Failed).failure)
+            // After an offset mismatch: the re-read offset is nonsense.
+            val mismatched = create("0123456789")
+            tusCreated(); server.enqueue(MockResponse().setResponseCode(409)); tusHead(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(mismatched.id)!!) as UploadOutcome.Failed).failure)
+        }
+        assertEquals(2 * (1 + 2 + 3), server.requestCount)
+    }
+
     @Test fun replaceUsesPutWithIfMatch() = runBlocking {
         replace("hello", ifMatch = "v1")
         server.json(itemJson(F1, "a.txt", version = 2))
@@ -174,6 +195,38 @@ class UploaderTest {
         assertEquals(copyName, post.requestUrl!!.queryParameter("name"))
         assertEquals("rename", post.requestUrl!!.queryParameter("onConflict"))
         assertEquals("hello", post.body.readUtf8())
+    }
+
+    /** The server's item after it stored [text]. */
+    private fun stored(text: String, version: Long) = itemJson(F1, "a.txt", version = version, size = text.length.toLong())
+        .replace("\"sha256\":null", "\"sha256\":\"${sha256Hex(text)}\"")
+
+    @Test fun aReplaceWhoseResponseWasLostIsNotAConflict() = runBlocking {
+        replace("hello", ifMatch = "v1")
+        server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST))       // applied, response lost
+        val quick = uploader(server.api(client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()))
+        assertTrue(quick.upload(queue.claimNext("k")!!) is UploadOutcome.Retry)
+        server.error(412, "conflict", itemJson = stored("hello", version = 2))
+        val outcome = quick.upload(queue.claimNext("k")!!) as UploadOutcome.Done
+        assertNull(outcome.conflictCopyName)
+        assertEquals("v2", outcome.item.contentEtag)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun aLargeReplaceWhoseResponseWasLostIsNotAConflict() = runBlocking {
+        val e = replace("0123456789", ifMatch = "v1")
+        queue.update(e.id) { it.copy(tusUrl = server.url("/api/sync/v1/uploads/u1").toString(), tusOffset = 8) }
+        server.enqueue(MockResponse().setResponseCode(404))                                          // completed and gone
+        server.error(412, "conflict", itemJson = stored("0123456789", version = 2))                  // new upload refused
+        assertNull((uploader.upload(queue.claimNext("k")!!) as UploadOutcome.Done).conflictCopyName)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun otherContentOfTheSameSizeIsAConflict() = runBlocking {
+        replace("hello", ifMatch = "v1")
+        server.error(412, "conflict", itemJson = stored("HELLO", version = 2))
+        server.json(itemJson(F2, "copy.txt"), 201)
+        assertNotNull((uploader.upload(queue.claimNext("k")!!) as UploadOutcome.Done).conflictCopyName)
     }
 
     @Test fun chainedReplaceUsesResultEtagOfPrevious() = runBlocking {
@@ -365,6 +418,18 @@ class UploaderTest {
         val outcome = uploader.upload(queue.claimNext("k")!!)
         assertEquals(UploadFailure.SOURCE_MISSING, (outcome as UploadOutcome.Failed).failure)
         assertEquals(0, server.requestCount)
+    }
+
+    @Test fun anIncompleteEditIsUploadedAsACopyWithoutTouchingTheOriginal() = runBlocking {
+        queue.enqueueAsCopy(WorkingEdit(accountKey = "k", itemId = F1, parentId = D1, name = "a.txt", ifMatch = "v1"),
+            tmp.newFile().apply { writeText("half") })
+        val copyName = "a (Konflikt Pixel 9 2026-10-16 09-05).txt"
+        server.json(itemJson(F2, copyName, parentId = D1, size = 4), 201)
+        assertEquals(copyName, (uploader.upload(queue.claimNext("k")!!) as UploadOutcome.Done).conflictCopyName)
+        val post = server.takeRequest()
+        assertEquals("POST", post.method)
+        assertEquals(copyName, post.requestUrl!!.queryParameter("name"))
+        assertEquals(1, server.requestCount)
     }
 
     private fun b64(s: String) = java.util.Base64.getEncoder().encodeToString(s.toByteArray(Charsets.UTF_8))

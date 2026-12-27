@@ -153,8 +153,11 @@ public sealed class RuntimeTests : IAsyncDisposable
         await StartAsync(teamRoot);
         _server.AddFile("root", "a.txt");
         _server.AddFile(teamRoot, "b.txt");
+        var connected = 0;
+        _runtime.Connected += () => connected++;
 
         await _events.PushAsync(new SyncEvent.Hello("0", new Dictionary<string, string>()));
+        Assert.Equal(1, connected);
         // The round has ended (Idle after the mirror got both) and the host was told.
         await WaitUntilAsync(() => Has("root", "a.txt") && Has(teamRoot, "b.txt") && _runtime.Status.State == SyncState.Idle
             && _host.Changes.Any(c => c.New?.Name == "a.txt"));
@@ -286,6 +289,24 @@ public sealed class RuntimeTests : IAsyncDisposable
         await _time.WaitForTimerAsync(SyncAccountRuntime.AccountInterval, Ct);
         _time.Advance(SyncAccountRuntime.AccountInterval);
         await WaitUntilAsync(() => CallCount("account") == 2 && _runtime.Status.State == SyncState.Idle);
+    }
+
+    /// <summary>
+    /// Over plain http anyone on the network can forge the answer, and SignedOut makes the platform delete local data.
+    /// On this computer (loopback) nobody is in between.
+    /// </summary>
+    [Theory]
+    [InlineData("http://192.168.1.10:3000", SyncState.AuthRequired)]
+    [InlineData("http://localhost:3000", SyncState.SignedOut)]
+    public async Task Device_revoked_over_plain_http_only_asks_for_a_new_sign_in(string origin, SyncState expected)
+    {
+        await using var runtime = new SyncAccountRuntime(_runtime.Account with { Origin = new Uri(origin) }, _api, _events, _db,
+            _host, _time, new CultureInfo("de-DE"), "Annas PC", "Linux");
+        _server.BeforeCall = _ => throw Error(HttpStatusCode.Unauthorized, SyncErrorCodes.DeviceRevoked);
+
+        await Assert.ThrowsAsync<SyncApiException>(() => runtime.CreateFolderAsync("root", "Neu", Ct));
+
+        Assert.Equal(expected, runtime.Status.State);
     }
 
     [Fact]
@@ -719,6 +740,27 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Reconnecting_retries_waiting_uploads_at_once()
+    {
+        await StartAsync();
+        var offline = true;
+        _server.BeforeCall = c =>
+        {
+            if (offline && c.StartsWith("upload ", StringComparison.Ordinal))
+                throw SyncApiException.Transport(new HttpRequestException("offline"));
+        };
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "x.txt", LocalFile("x.txt", "x"), null));
+        await _time.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        Assert.Equal(1, _runtime.Status.PendingUploads);
+
+        offline = false;
+        await _events.PushAsync(new SyncEvent.Hello("c", new Dictionary<string, string>()));
+
+        await WaitUntilAsync(() => _runtime.Status.PendingUploads == 0); // the clock did not move
+        Assert.Equal(2, CallCount("upload "));
+    }
+
+    [Fact]
     public async Task Blocked_upload_is_one_problem_per_key()
     {
         var team = _server.AddSpace("Team");
@@ -877,6 +919,49 @@ public sealed class RuntimeTests : IAsyncDisposable
         Assert.Equal(Path.Combine(_dir, "f10.txt"), problems[^1].Path);
         Assert.All(problems, p => Assert.Equal(SyncErrorCodes.Forbidden, p.Code));
     }
+
+    [Fact]
+    public async Task Changes_the_host_did_not_take_are_reported_again_after_a_restart()
+    {
+        var folder = _server.AddFolder("root", "Docs");
+        var gone = _server.AddFile("root", "weg.txt");
+        var renamed = _server.AddFile("root", "alt.txt");
+        var taken = _server.AddFile("root", "ok.txt");
+        await StartAsync(folder.Id);
+        _server.Write(taken.Id, "v2");
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "998"));
+        await WaitForHostChangeAsync(c => c.New?.Id == taken.Id);
+        await WaitUntilAsync(() => _runtime.Status.State == SyncState.Idle);
+
+        // The process ends after the commit, before (or while) the host applied the round.
+        _host.OnChanges = _ => throw new InvalidOperationException("killed");
+        var added = _server.AddFile(folder.Id, "neu.txt");
+        _server.Delete(gone.Id);
+        await _server.PatchItemAsync(renamed.Id, "neu.txt", null, null, Ct);
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Code == "host_callback"));
+        await _runtime.DisposeAsync();
+
+        var host = new RecordingHost();
+        await using (var restarted = NewRuntime(host))
+        {
+            await restarted.StartAsync(Ct);
+            Assert.Equal(new[] { added.Id, gone.Id, renamed.Id }.Order(StringComparer.Ordinal),
+                host.Changes.Select(c => (c.New ?? c.Old)!.Id).Order(StringComparer.Ordinal));
+            var delete = host.Changes.Single(c => c.New is null);
+            Assert.Equal((gone.Id, "weg.txt"), (delete.Old!.Id, delete.Old.Name));
+            Assert.Equal("neu.txt", host.Changes.Single(c => c.New?.Id == renamed.Id).New!.Name);
+        }
+
+        // Taken now: not reported a third time.
+        var third = new RecordingHost();
+        await using var again = NewRuntime(third);
+        await again.StartAsync(Ct);
+        Assert.Empty(third.Changes);
+    }
+
+    private SyncAccountRuntime NewRuntime(RecordingHost host) => new(_runtime.Account, _api, new FakeEventSource(), _db, host, _time,
+        new CultureInfo("de-DE"), "Annas PC", "Linux");
 
     [Fact]
     public async Task Host_callback_failure_becomes_a_problem()

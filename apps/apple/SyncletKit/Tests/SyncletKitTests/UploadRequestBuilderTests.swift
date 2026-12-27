@@ -54,6 +54,16 @@ final class UploadRequestBuilderTests: XCTestCase {
                        ["name": "Foto (1).heic", "parentId": "d_1", "onConflict": "rename"])
     }
 
+    func testModificationTimeIsSent() throws {
+        var e = entry()
+        XCTAssertNil(try UploadRequestBuilder.singleUpload(api: api, entry: e, token: "t").value(forHTTPHeaderField: "X-Synclet-Modified-At"))
+        e.modifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertEqual(try UploadRequestBuilder.singleUpload(api: api, entry: e, token: "t").value(forHTTPHeaderField: "X-Synclet-Modified-At"),
+                       "2023-11-14T22:13:20.000Z")
+        let metadata = try XCTUnwrap(UploadRequestBuilder.tusCreate(api: api, entry: e, token: "t").value(forHTTPHeaderField: "Upload-Metadata"))
+        XCTAssertEqual(FakeTusServer.decodeMetadata(metadata)["modifiedAt"], "2023-11-14T22:13:20.000Z")
+    }
+
     func testTusHeadAndPatchHeaders() {
         let head = UploadRequestBuilder.tusHead(url: tusURL, token: "syd_t")
         XCTAssertEqual(head.httpMethod, "HEAD")
@@ -157,7 +167,7 @@ final class UploadRequestBuilderTests: XCTestCase {
     }
 
     func testStepCodableRoundTrip() throws {
-        for step in [UploadStep.single, .tusCreate, .tusHead, .tusPatch(offset: 16 << 20, length: 8 << 20)] {
+        for step in [UploadStep.single, .tusCreate, .tusHead, .tusPatch(offset: 16 << 20, length: 8 << 20), .lookup(pageToken: "p2"), .lookup(pageToken: nil)] {
             let data = try JSONEncoder().encode(step)
             XCTAssertEqual(try JSONDecoder().decode(UploadStep.self, from: data), step)
         }

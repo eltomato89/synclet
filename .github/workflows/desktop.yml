@@ -1,10 +1,11 @@
 name: Desktop
 
 # Pull requests and pushes touching apps/desktop: build and test the platform-neutral projects and the Linux
-# binding on Linux, and the whole solution on Windows. Tests that need /dev/fuse or the libfuse3 headers skip
-# themselves when those are missing. The real Cloud Files tests (Synclet.Sync.Windows.Tests) probe once for a working
-# Cloud Files filter (cldflt): on this hosted runner they skip with the reason when it is missing; on the build server
-# (no GITHUB_ACTIONS) a missing filter fails them instead.
+# binding on Linux, and the whole solution on Windows. Both hosted runners can run everything: ubuntu-24.04 has
+# /dev/fuse, and windows-2025 has a working Cloud Files filter (cldflt), so the real Cloud Files tests of
+# Synclet.Sync.Windows.Tests run there (checked in December 2026: 0 of 42 FUSE tests skipped on Linux; on Windows only the
+# live server tests, the FUSE tests and one explicit stress test). tools/check_skips.py keeps it that way: a job fails when a
+# test outside its allow-list is skipped.
 
 on:
   push:
@@ -16,12 +17,19 @@ on:
     paths:
       - apps/desktop/**
       - .github/workflows/desktop.yml
+  workflow_dispatch:
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-${{ github.ref }}
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: desktop-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -31,18 +39,21 @@ jobs:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
       - name: Install libfuse3
         run: sudo apt-get update && sudo apt-get install -y fuse3 libfuse3-dev
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 10.0.x
       - name: Test platform-neutral projects
         run: |
-          dotnet test --project tests/Synclet.Sync.Core.Tests
-          dotnet test --project tests/Synclet.Sync.Linux.Tests
-          dotnet test --project tests/Synclet.Sync.Placeholders.Tests
-          dotnet test --project tests/Synclet.Desktop.UI.Tests
+          for project in Sync.Core Sync.Linux Sync.Placeholders Desktop.UI; do
+            dotnet test --project "tests/Synclet.$project.Tests" --report-xunit-trx --results-directory "$PWD/TestResults/$project"
+          done
+      - name: Check that nothing was skipped unexpectedly
+        run: python3 tools/check_skips.py TestResults 4 Synclet.Sync.Core.Tests.LiveServerTests.
 
   windows:
     runs-on: windows-2025
@@ -50,11 +61,25 @@ jobs:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test
+      # One project at a time, each with its own results folder: the default report name is only user, machine and time,
+      # and projects started together by one `dotnet test` can overwrite each other's report.
+      - name: Test all projects
+        shell: pwsh
+        run: |
+          foreach ($project in Get-ChildItem tests -Directory -Filter *.Tests) {
+            dotnet test --project $project.FullName --report-xunit-trx --results-directory "$PWD/TestResults/$($project.Name)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Check that nothing was skipped unexpectedly
+        run: >-
+          python tools/check_skips.py TestResults 5 Synclet.Sync.Core.Tests.LiveServerTests. Synclet.Sync.Linux.Tests.
+          Synclet.Sync.Windows.Tests.StressTests.Two_roots_cancel_waiting_reads_cleanly
       # The self-contained publish and the Inno Setup 6 installer. Inno Setup is not guaranteed on the runner image:
       # install it from Chocolatey (preinstalled) when ISCC cannot be found.
       - name: Install Inno Setup if missing
@@ -68,7 +93,7 @@ jobs:
       - name: Build the installer
         shell: pwsh
         run: ./packaging/windows/build.ps1 -Task setup -SkipTests
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Synclet-Setup
           path: apps/desktop/out/setup/Synclet-Setup-*.exe

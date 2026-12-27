@@ -346,6 +346,38 @@ final class TransferEngineTests: XCTestCase {
         XCTAssertEqual(server.allRequests.last?.body, Data("abc".utf8))
     }
 
+    /// #121: against a server that really resolves names: other content gets the next free name,
+    /// identical content is reused; through both upload routes.
+    func testNameCollisionsWithTheServersRules() async throws {
+        for size in [3, 33 * Self.mib] {
+            let server = FakeTusServer()
+            server.addFile(id: "f_1", name: "A.bin", version: 1)
+            let first = TransferFixtures.patternFile(size: size, seed: 1), second = TransferFixtures.patternFile(size: size, seed: 2)
+            let a = try await engine().upload(file: first, newIn: "root", name: "a.bin", modifiedAt: nil)
+            XCTAssertEqual(a.name, "a (2).bin")
+            let b = try await engine().upload(file: second, newIn: "root", name: "a.bin", modifiedAt: nil)
+            XCTAssertEqual(b.name, "a (3).bin")
+            let elsewhere = try await engine().upload(file: second, newIn: "d_1", name: "a.bin", modifiedAt: nil)
+            XCTAssertEqual(elsewhere.name, "a.bin", "another folder")
+            XCTAssertEqual(server.file("f_1")?.data, Data("old".utf8))
+        }
+    }
+
+    /// #121: `PUT` with `If-Match` against the server's current version.
+    func testSmallReplaceChecksTheServersVersion() async throws {
+        let server = FakeTusServer()
+        server.addFile(id: "f_1", name: "a.txt", version: 3)
+        let item = try await engine().replace(file: Fixtures.tempFile("new"), itemId: "f_1", baseEtag: "v3", modifiedAt: nil, progress: Progress())
+        XCTAssertEqual(item.contentEtag, "v4")
+        do {
+            _ = try await engine().replace(file: Fixtures.tempFile("stale"), itemId: "f_1", baseEtag: "v3", modifiedAt: nil, progress: Progress())
+            XCTFail("conflict expected")
+        } catch SyncAPIError.conflict(let current) {
+            XCTAssertEqual(current?.contentEtag, "v4")
+        }
+        XCTAssertEqual(server.file("f_1")?.data, Data("new".utf8))
+    }
+
     /// M8: the rename upload was published as "a (2).txt" but its response was lost. The
     /// retry finds that identical suffixed copy instead of uploading "a (3).txt".
     func testSingleRequestLostRenameResponseReusesPublishedSuffixedCopy() async throws {

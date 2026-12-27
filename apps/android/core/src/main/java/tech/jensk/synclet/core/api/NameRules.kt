@@ -23,7 +23,4 @@ object NameRules {
         name in IGNORED || IGNORED_PATTERNS.any { it.matches(name) } -> Problem.IGNORED
         else -> null
     }
-
-    fun sanitize(name: String): String =
-        Normalizer.normalize(name.map { if (it in FORBIDDEN || it.code < 0x20) '_' else it }.joinToString("").trim(), Normalizer.Form.NFC)
 }

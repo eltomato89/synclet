@@ -23,6 +23,7 @@ import tech.jensk.synclet.core.api.SyncSpace
 import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.upload.UploadQueue
+import tech.jensk.synclet.core.upload.WorkingCopies
 
 const val TEAM_ID = "55555555-5555-5555-5555-555555555555"
 const val NAS_ID = "66666666-6666-6666-6666-666666666666"
@@ -40,7 +41,7 @@ class RecordingNotifier : ProviderNotifier {
 }
 
 /** A ProviderEnvironment with real caches and queue in [dir] and one account talking to [server]. */
-class FakeProviderEnvironment(server: MockWebServer, dir: File) : ProviderEnvironment {
+class FakeProviderEnvironment(server: MockWebServer, val dir: File) : ProviderEnvironment {
     @Volatile var now: Long = 1_000_000L
     val account = Account(
         key = "srv:u1", serverUrl = server.url("/").toString().trimEnd('/'), userId = "u1", username = "jens", displayName = "Jens",
@@ -58,6 +59,7 @@ class FakeProviderEnvironment(server: MockWebServer, dir: File) : ProviderEnviro
     override val listingCache = ListingCache(clock = { now })
     override val fileCache = FileCache(File(dir, "files"))
     override val uploadQueue = UploadQueue(File(dir, "uploads"))
+    override val workingCopies = WorkingCopies(File(dir, "work"))
     override val notifier = RecordingNotifier()
     override val deviceName: String = "Test Pixel"
 

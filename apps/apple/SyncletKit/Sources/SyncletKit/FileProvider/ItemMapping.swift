@@ -40,9 +40,11 @@ public enum ItemMapping {
                                   metadataVersion: metadataVersion(for: item))
     }
 
-    /// `contentEtag` from a content version handed in by the system (empty ⇒ `nil`).
+    /// `contentEtag` from a content version handed in by the system (empty, or the system's
+    /// placeholder for an item it never synced ⇒ `nil`).
     public static func contentEtag(from version: NSFileProviderItemVersion?) -> String? {
         guard let data = version?.contentVersion, !data.isEmpty,
+              data != NSFileProviderItemVersion.beforeFirstSyncComponent,
               let text = String(data: data, encoding: .utf8), !text.isEmpty else { return nil }
         return text
     }
@@ -110,6 +112,13 @@ public enum ItemMapping {
     }
 
     // MARK: Names
+
+    /// A server name as a file name: no path separators, never empty or a dot name (a space
+    /// can be called "Sales/Marketing"; the system refuses such an item with its whole folder).
+    public static func fileName(_ name: String) -> String {
+        let cleaned = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: "\0", with: "")
+        return ["", ".", ".."].contains(cleaned) ? "_" : cleaned
+    }
 
     private static let ignoredExact: Set<String> = [
         ".DS_Store", ".Spotlight-V100", ".Trashes", ".fseventsd", ".TemporaryItems", ".localized",

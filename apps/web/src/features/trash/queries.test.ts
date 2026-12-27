@@ -46,7 +46,7 @@ describe('trash queries', () => {
   it.each([
     ['restore', (m: ReturnType<typeof useTrashMutations>) => m.restore.mutateAsync({ id: 't1' }), '/trash/t1/restore', 'POST'],
     ['deleteForever', (m: ReturnType<typeof useTrashMutations>) => m.deleteForever.mutateAsync({ id: 't1' }), '/trash/t1', 'DELETE'],
-    ['empty', (m: ReturnType<typeof useTrashMutations>) => m.empty.mutateAsync(), '/trash', 'DELETE'],
+    ['empty', (m: ReturnType<typeof useTrashMutations>) => m.empty.mutateAsync('personal'), '/trash', 'DELETE'],
   ])('%s calls the endpoint and refreshes trash, folders, account and shares', async (_n, run, path, method) => {
     const spy = vi.spyOn(apiMod, 'api').mockResolvedValue({ removed: 1, item: {}, restoredTo: 'x', renamed: false });
     const { qc, wrapper, invalidated } = testQueryClient();
@@ -63,8 +63,18 @@ describe('trash queries', () => {
     const { qc, wrapper } = testQueryClient();
     qc.setQueryData(['trash'], [{ id: 't1' }, { id: 't2', spaceId: 'personal' }, { id: 't3', spaceId: 'team-uuid' }]);
     const { result } = renderHook(() => useTrashMutations(), { wrapper });
-    await act(async () => { await result.current.empty.mutateAsync(); });
+    await act(async () => { await result.current.empty.mutateAsync('personal'); });
     expect(qc.getQueryData<{ id: string }[]>(['trash'])?.map((e) => e.id)).toEqual(['t3']);
+  });
+
+  it('emptying a team space names it and drops only its entries', async () => {
+    const spy = vi.spyOn(apiMod, 'api').mockResolvedValue({ removed: 1 });
+    const { qc, wrapper } = testQueryClient();
+    qc.setQueryData(['trash'], [{ id: 't1' }, { id: 't3', spaceId: 'team-uuid' }]);
+    const { result } = renderHook(() => useTrashMutations(), { wrapper });
+    await act(async () => { await result.current.empty.mutateAsync('team-uuid'); });
+    expect(spy).toHaveBeenCalledWith('/trash?space=team-uuid', { method: 'DELETE' });
+    expect(qc.getQueryData<{ id: string }[]>(['trash'])?.map((e) => e.id)).toEqual(['t1']);
   });
 
   it('keeps the entry and still refetches when a restore fails with 409 conflict', async () => {

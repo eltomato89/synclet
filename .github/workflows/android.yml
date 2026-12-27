@@ -1,7 +1,7 @@
 name: Android
 
-# Pushes and pull requests touching apps/android: unit tests + debug build.
-# Published release (tag v1.2.3): signed release build, Synclet.apk attached to that release
+# Pushes and pull requests touching apps/android: unit tests, lint, debug build and unsigned (minified) release build.
+# Published release (tag v1.2.3): the same checks on the tag, then the signed build, Synclet.apk attached to that release
 # (the README and website link to releases/latest/download/Synclet.apk).
 # Signing secrets (see apps/android/README.md, "Release"):
 #   SYNCLET_ANDROID_KEYSTORE_B64  base64 of the upload keystore (synclet-release.jks)
@@ -14,10 +14,12 @@ on:
     paths:
       - apps/android/**
       - .github/workflows/android.yml
+      - .github/workflows/android-tests.yml
   pull_request:
     paths:
       - apps/android/**
       - .github/workflows/android.yml
+      - .github/workflows/android-tests.yml
   release:
     types: [published]
   workflow_dispatch:
@@ -36,30 +38,14 @@ concurrency:
 
 jobs:
   test:
-    if: github.event_name != 'release' && inputs.tag == ''
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: apps/android
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Unit tests and debug build
-        run: ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: android-test-reports
-          path: |
-            apps/android/*/build/reports
-          retention-days: 7
+    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
+    uses: ./.github/workflows/android-tests.yml
+    with:
+      ref: ${{ github.event.release.tag_name || inputs.tag }} # empty = the commit of the event
 
   release:
-    # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
+    needs: test # nothing is published unless the checks pass on the tag
     if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || inputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -68,14 +54,14 @@ jobs:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: 21
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
       - name: Upload keystore from secrets
         env:
           KEYSTORE_B64: ${{ secrets.SYNCLET_ANDROID_KEYSTORE_B64 }}

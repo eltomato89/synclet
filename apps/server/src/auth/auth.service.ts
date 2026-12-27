@@ -8,6 +8,7 @@ import { SyncError } from '../common/sync-error';
 import { PrismaService } from '../prisma/prisma.service';
 import { SsoSettingsService } from '../sso/sso-settings.service';
 import { hashToken, randomToken } from './crypto';
+import { inRotationGrace, usableSessions } from './session-grace';
 import { ServerConfigService } from './server-config.service';
 import { UsersService } from './users.service';
 
@@ -19,9 +20,14 @@ export const DOWNLOAD_TOKEN_TTL_S = 60;
 /** Lifetime of a preview token: `<img>`/`<video>`/`<iframe>` URLs that stay on screen for a while. */
 export const PREVIEW_TOKEN_TTL_S = 6 * 3600;
 
-export interface AccessClaims { sub: string; username: string; role: 'admin' | 'user'; typ: 'access' }
-/** `s`: space of the item when the token was minted (absent in tokens of older servers = personal). */
-export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl' }
+/** `ep`: `User.tokenEpoch` when the token was minted (absent in tokens of older servers = 0). */
+export interface AccessClaims { sub: string; username: string; role: 'admin' | 'user'; typ: 'access'; ep?: number }
+export type DownloadPurpose = 'download' | 'preview';
+/**
+ * `s`: space of the item when the token was minted (absent in tokens of older servers = personal).
+ * `p`: what it is for (absent = preview, the weaker one). `v`: only for this stored version of the item.
+ */
+export interface DownloadClaims { sub: string; item: string; s?: string; typ: 'dl'; ep?: number; p?: DownloadPurpose; v?: string }
 
 let dummyHashPromise: Promise<string> | undefined;
 function dummyHash(): Promise<string> {
@@ -43,7 +49,7 @@ export class AuthService {
   private async secret() { return (await this.serverConfig.get()).jwtSecret; }
 
   async signAccess(u: User): Promise<string> {
-    const claims: AccessClaims = { sub: u.id, username: u.username, role: u.role, typ: 'access' };
+    const claims: AccessClaims = { sub: u.id, username: u.username, role: u.role, typ: 'access', ep: u.tokenEpoch };
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ACCESS_TTL });
   }
 
@@ -59,16 +65,24 @@ export class AuthService {
   /**
    * Item-bound token accepted as `?dt=` by routes marked `@AllowDownloadToken` (content, thumbnail).
    * `spaceId` binds it to the item's space; access to that space is checked again on every use.
+   * What the purpose and `version` allow is checked by the AuthGuard.
    */
-  async signDownloadToken(userId: string, itemId: string, ttlSeconds: number = DOWNLOAD_TOKEN_TTL_S, spaceId?: string): Promise<string> {
-    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ...(spaceId ? { s: spaceId } : {}) };
+  async signDownloadToken(userId: string, itemId: string, ttlSeconds: number = DOWNLOAD_TOKEN_TTL_S, spaceId?: string, use: { purpose?: DownloadPurpose; version?: string } = {}): Promise<string> {
+    const { tokenEpoch } = await this.prisma.user.findUniqueOrThrow({ where: { id: userId }, select: { tokenEpoch: true } });
+    const claims: DownloadClaims = { sub: userId, item: itemId, typ: 'dl', ep: tokenEpoch, p: use.purpose ?? 'download', ...(spaceId ? { s: spaceId } : {}), ...(use.version ? { v: use.version } : {}) };
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ttlSeconds });
   }
 
-  async issue(u: User, userAgent?: string): Promise<{ access: AuthResponse; refreshToken: string }> {
+  async issue(u: User, userAgent?: string, familyId: string | null = null): Promise<{ access: AuthResponse; refreshToken: string }> {
     const refreshToken = randomToken('syr_');
-    await this.prisma.session.create({
-      data: { userId: u.id, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+    await this.prisma.$transaction(async (tx) => {
+      // The credentials were checked against `u` earlier: a password reset in between (it locks the
+      // user row and increments the epoch) must not be followed by a session based on the old state.
+      const [row] = await tx.$queryRaw<{ tokenEpoch: number }[]>`SELECT "tokenEpoch" FROM "User" WHERE id = ${u.id}::uuid FOR SHARE`;
+      if (row?.tokenEpoch !== u.tokenEpoch) throw new SyncError('unauthorized');
+      await tx.session.create({
+        data: { userId: u.id, familyId, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+      });
     });
     return { access: { accessToken: await this.signAccess(u), user: this.users.toPublic(u) }, refreshToken };
   }
@@ -104,17 +118,15 @@ export class AuthService {
     if (!raw) throw new SyncError('unauthorized');
     const session = await this.prisma.session.findUnique({ where: { tokenHash: hashToken(raw) }, include: { user: true } });
     if (!session) throw new SyncError('unauthorized');
-    if (session.revokedAt) {
-      await this.rejectRevoked(session.userId, session.revokedReason);
-    }
+    if (session.revokedAt && !inRotationGrace(session)) await this.rejectRevoked(session.userId, session.revokedReason);
     if (session.expiresAt < new Date() || session.user.disabledAt) throw new SyncError('unauthorized');
-    // Atomic rotation: only one concurrent caller can flip revokedAt; the loser is treated as reuse.
+    // Atomic rotation: only one concurrent caller can flip revokedAt; the others are within the grace period.
     const rotated = await this.prisma.session.updateMany({ where: { id: session.id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
     if (rotated.count === 0) {
-      const now = await this.prisma.session.findUnique({ where: { id: session.id }, select: { revokedReason: true } });
-      await this.rejectRevoked(session.userId, now?.revokedReason ?? null);
+      const now = await this.prisma.session.findUnique({ where: { id: session.id }, select: { revokedAt: true, revokedReason: true } });
+      if (!inRotationGrace(now)) await this.rejectRevoked(session.userId, now?.revokedReason ?? null);
     }
-    return this.issue(session.user, userAgent);
+    return this.issue(session.user, userAgent, session.familyId ?? session.id);
   }
 
   /**
@@ -125,19 +137,30 @@ export class AuthService {
    */
   private async rejectRevoked(userId: string, reason: SessionRevokeReason | null): Promise<never> {
     if (reason === 'rotated' || reason === null) {
-      await this.prisma.session.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
+      await this.prisma.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: 'reuse' } });
       throw new SyncError('unauthorized', 'refresh token reuse detected');
     }
     throw new SyncError('unauthorized');
   }
 
-  async logout(raw: string | undefined) {
-    if (!raw) return;
-    await this.revokeByHash(hashToken(raw));
+  /** False when the token belongs to no session. */
+  async logout(raw: string | undefined): Promise<boolean> {
+    return !!raw && this.revokeByHash(hashToken(raw));
   }
 
-  /** Ends the session of a refresh token known only by its hash (idempotent). */
-  async revokeByHash(tokenHash: string) {
-    await this.prisma.session.updateMany({ where: { tokenHash, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'logout' } });
+  /** Ends the login a refresh token (known only by its hash) belongs to: its session and those rotated from it (idempotent). False when there is none. */
+  async revokeByHash(tokenHash: string): Promise<boolean> {
+    const session = await this.prisma.session.findUnique({ where: { tokenHash }, select: { id: true, familyId: true } });
+    if (session) await this.revokeFamily(session, 'logout');
+    return !!session;
+  }
+
+  /** Also flips recently rotated tokens of the family, so none of them passes as a concurrent refresh any more. */
+  async revokeFamily(session: { id: string; familyId: string | null }, reason: 'logout' | 'admin') {
+    const root = session.familyId ?? session.id;
+    await this.prisma.session.updateMany({
+      where: { OR: [{ id: root }, { familyId: root }], AND: usableSessions() },
+      data: { revokedAt: new Date(), revokedReason: reason },
+    });
   }
 }

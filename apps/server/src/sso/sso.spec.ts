@@ -1,10 +1,12 @@
-import { stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { ServerConfigService } from '../auth/server-config.service';
 import { createTestApp, TestContext } from '../../test/context';
 import { FakeIdp, startFakeIdp } from '../../test/fake-idp';
 import { SecretBox } from '../common/secret-box';
 import { AuthService } from '../auth/auth.service';
+import { UsersService } from '../auth/users.service';
 import { safeReturnPath } from './oidc.service';
 import { ProvisioningService, SsoClaims } from './provisioning.service';
 import { OIDC_SECRET_PURPOSE, SsoPolicy, SsoSettingsService } from './sso-settings.service';
@@ -27,6 +29,7 @@ describe('SSO', () => {
     idp.nextClaims = {};
     idp.tamper = {};
     idp.userinfoOnly = {};
+    idp.userinfoError = null;
   });
   afterEach(async () => { await ctx.close(); });
 
@@ -154,13 +157,25 @@ describe('SSO', () => {
       const row = await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } });
       expect(row.oidcClientSecretEnc).toBeTruthy();
       expect(row.oidcClientSecretEnc).not.toContain(idp.clientSecret);
-      const { jwtSecret } = await ctx.prisma.serverConfig.findUniqueOrThrow({ where: { id: 1 } });
+      const { jwtSecret } = await ctx.app.get(ServerConfigService).get();
       expect(new SecretBox(jwtSecret).open(row.oidcClientSecretEnc!, OIDC_SECRET_PURPOSE)).toBe(idp.clientSecret);
 
       // Omitted keeps it, null clears it.
       expect((await putSso({ oidc: { buttonLabel: 'Login with IdP' } })).json().oidc.hasClientSecret).toBe(true);
       expect((await putSso({ oidc: { clientSecret: null } })).json().oidc.hasClientSecret).toBe(false);
       expect((await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } })).oidcClientSecretEnc).toBeNull();
+    });
+
+    it('a stored client secret that cannot be decrypted is reported when OIDC changes, not dropped', async () => {
+      await enableOidc();
+      await ctx.prisma.authSettings.update({ where: { id: 1 }, data: { oidcClientSecretEnc: 'AAAA.BBBB.CCCC' } });
+      const res = await putSso({ oidc: { clientId: 'other' } });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().message).toMatch(/client secret/);
+      expect(await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } })).toMatchObject({ oidcClientId: 'synclet', oidcClientSecretEnc: 'AAAA.BBBB.CCCC' });
+      // Entering it again repairs it; switching OIDC off works without it.
+      expect((await putSso({ oidc: { enabled: false } })).statusCode).toBe(200);
+      expect((await putSso({ oidc: { enabled: true, clientSecret: idp.clientSecret } })).statusCode).toBe(200);
     });
 
     it('a failing discovery blocks enabling; the test endpoint reports it', async () => {
@@ -172,8 +187,9 @@ describe('SSO', () => {
       expect((await ctx.prisma.authSettings.findUnique({ where: { id: 1 } }))?.oidcEnabled ?? false).toBe(false);
 
       const bad = await ctx.app.inject({ method: 'POST', url: '/api/admin/sso/test', headers: auth(), payload: { issuer: dead } });
-      expect(bad.json()).toMatchObject({ ok: false });
-      expect(bad.json().error).toBeTruthy();
+      // No connection details: they would tell which internal hosts and ports answer.
+      expect(bad.json()).toEqual({ ok: false, error: 'no valid OpenID configuration found at this issuer (details in the server log)' });
+      expect(res.json().message).not.toMatch(/ECONN|fetch|127\.0\.0\.1/);
       const good = await ctx.app.inject({ method: 'POST', url: '/api/admin/sso/test', headers: auth(), payload: { issuer: idp.issuer } });
       expect(good.json()).toEqual({ ok: true, issuer: idp.issuer });
       // Nothing saved by the test.
@@ -261,7 +277,7 @@ describe('SSO', () => {
       expect(await ctx.prisma.user.count()).toBe(1);
     });
 
-    it('rejects a nonce mismatch, a wrong issuer and a wrong audience', async () => {
+    it('rejects a nonce mismatch, a wrong issuer, a wrong audience and an expired id_token', async () => {
       await enableOidc();
       idp.tamper = { nonce: 'other-nonce' };
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
@@ -269,7 +285,11 @@ describe('SSO', () => {
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
       idp.tamper = { aud: 'someone-else' };
       expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
+      idp.tamper = { expired: true };
+      expect(ssoError(await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' }))).toBe('oidc_failed');
       expect(await ctx.prisma.user.count()).toBe(1);
+      idp.tamper = {};
+      expect((await oidcLogin({ sub: 'u-3', preferred_username: 'mallory' })).headers.location).toBe('/files/docs'); // only the tampering was refused
     });
 
     it('reports IdP errors and a disabled OIDC', async () => {
@@ -288,6 +308,33 @@ describe('SSO', () => {
       expect((await ctx.prisma.user.findUniqueOrThrow({ where: { username: 'boss' } })).role).toBe('admin');
     });
 
+    it('a failing userinfo endpoint never demotes an admin whose groups only arrive there', async () => {
+      await enableOidc({ adminGroups: ['synclet-admins'] });
+      idp.userinfoOnly = { groups: ['synclet-admins'] };
+      expect((await oidcLogin({ sub: 'g-3', preferred_username: 'chief' })).headers.location).toBe('/files/docs');
+      idp.userinfoError = 502;
+      expect(ssoError(await oidcLogin({ sub: 'g-3', preferred_username: 'chief' }))).toBe('idp_unavailable');
+      expect((await ctx.prisma.user.findUniqueOrThrow({ where: { username: 'chief' } })).role).toBe('admin');
+    });
+
+    it('a failing userinfo endpoint never creates a second account instead of linking by email', async () => {
+      await enableOidc({ linkByEmail: true });
+      const bob = await createUser('bob', { email: 'bob@example.com' });
+      idp.userinfoError = 502;
+      for (const claims of [{}, { email: 'bob@example.com' }]) { // without email_verified the address cannot be linked either
+        expect(ssoError(await oidcLogin({ sub: 'l-1', preferred_username: 'bob', ...claims }))).toBe('idp_unavailable');
+      }
+      expect(await ctx.prisma.user.count()).toBe(2);
+      expect((await oidcLogin({ sub: 'l-1', preferred_username: 'bob', email: 'bob@example.com', email_verified: true })).headers.location).toBe('/files/docs');
+      expect((await ctx.prisma.identity.findFirstOrThrow({ where: { subject: 'l-1' } })).userId).toBe(bob.id);
+    });
+
+    it('a failing userinfo endpoint does not matter when the id_token has every claim the settings need', async () => {
+      await enableOidc({ allowedGroups: ['synclet'], adminGroups: ['synclet-admins'] });
+      idp.userinfoError = 502;
+      expect((await oidcLogin({ sub: 'g-4', preferred_username: 'dora', groups: ['synclet'] })).headers.location).toBe('/files/docs');
+    });
+
     it('disabled users cannot log in', async () => {
       await enableOidc();
       await oidcLogin({ sub: 'd-1', preferred_username: 'dora' });
@@ -304,6 +351,33 @@ describe('SSO', () => {
       await putSso({ oidc: { buttonLabel: 'New label' } });
       await oidcLogin({ sub: 'r-1', preferred_username: 'rita' });
       expect(idp.discoveries).toBeGreaterThan(before);
+    });
+  });
+
+  describe('concurrent first logins', () => {
+    const policy: SsoPolicy = { linkByEmail: false, allowedGroups: [], adminGroups: [] } as unknown as SsoPolicy;
+    const login = (subject: string, preferredUsername: string, email: string | null = null) => ctx.app.get(ProvisioningService).resolve(
+      { provider: 'https://idp', subject, preferredUsername, name: null, email, emailVerified: !!email, groups: [] } as unknown as SsoClaims, policy);
+
+    it('two users whose names differ in case only never coexist', async () => {
+      await ctx.prisma.user.create({ data: { username: 'Alice', displayName: 'a' } });
+      await expect(ctx.prisma.user.create({ data: { username: 'alice', displayName: 'b' } })).rejects.toMatchObject({ code: 'P2002' });
+      const users = await Promise.all(['Bob', 'bob', 'BOB'].map((n, i) => login(`b${i}`, n)));
+      expect(new Set(users.map((u) => u.username.toLowerCase())).size).toBe(3);
+    });
+
+    it('two logins with one verified email: both get in, one keeps the address', async () => {
+      const users = await Promise.all([login('m1', 'mia', 'm@example.com'), login('m2', 'max', 'm@example.com')]);
+      expect(users.map((u) => u.email).sort()).toEqual(['m@example.com', null]);
+      expect((await readdir(ctx.config.dataRoot)).sort()).toEqual(expect.arrayContaining(['max', 'mia']));
+    });
+
+    it('local users created at the same time: one conflict, no server error', async () => {
+      const users = ctx.app.get(UsersService);
+      const make = (username: string) => users.create({ username, displayName: 'x', password: 'correct horse battery', role: 'user', adoptExistingFolder: 'if-present' });
+      const results = await Promise.allSettled([make('Zoe'), make('zoe')]);
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect((results.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason).toMatchObject({ code: 'name_conflict' });
     });
   });
 
@@ -434,6 +508,32 @@ describe('SSO', () => {
       // Without admin groups configured the role is left alone.
       await ctx.prisma.user.update({ where: { id: u.id }, data: { role: 'admin' } });
       expect((await prov().resolve(claims({ subject: 'a1', groups: [] }), policy)).role).toBe('admin');
+    });
+  });
+
+  describe('forward-auth behind the bundled Caddy (peer marker)', () => {
+    const post = (headers: Record<string, string>) => ctx.app.inject({ method: 'POST', url: '/api/auth/forward', remoteAddress: '10.0.0.1', headers });
+    const marker = 'x-synclet-forward-auth-peer';
+
+    it('custom header names need the marker "trusted"; default names also work without a marker', async () => {
+      await putSso({ forwardAuth: { enabled: true, trustedProxies: ['10.0.0.0/8'], userHeader: 'X-authentik-username' } });
+      const user = { 'x-authentik-username': 'fred' };
+      expect((await post(user)).statusCode).toBe(401); // nobody vouches that the header was stripped
+      expect((await post({ ...user, [marker]: 'untrusted' })).statusCode).toBe(401);
+      expect((await post({ ...user, [marker]: 'trusted, untrusted' })).statusCode).toBe(401);
+      expect(await ctx.prisma.identity.count({ where: { provider: 'forward' } })).toBe(0);
+      expect((await post({ ...user, [marker]: 'trusted' })).statusCode).toBe(200);
+      await putSso({ forwardAuth: { userHeader: 'remote-user' } });
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(200);
+      expect((await post({ 'remote-user': 'fred', [marker]: 'untrusted' })).statusCode).toBe(401);
+    });
+
+    it('one custom name (e.g. the groups header) is enough to require the marker, unless the operator vouches for the proxy', async () => {
+      await putSso({ forwardAuth: { enabled: true, trustedProxies: ['10.0.0.0/8'], groupsHeader: 'X-Groups' } });
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(401);
+      ctx.config.forwardAuthCustomHeadersStripped = true;
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(200);
+      expect((await post({ 'remote-user': 'fred', [marker]: 'untrusted' })).statusCode).toBe(401);
     });
   });
 

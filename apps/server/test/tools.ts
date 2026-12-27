@@ -1,5 +1,6 @@
 import { accessSync, constants } from 'node:fs';
 import path from 'node:path';
+import { skipForEnvironment } from './skip';
 
 const found = new Map<string, boolean>();
 
@@ -17,15 +18,14 @@ export function hasTool(name: string): boolean {
 
 /**
  * Runs the test only if all external tools are installed (heif-convert, ffmpeg, pdftoppm …);
- * otherwise it passes with a warning. The Linux test container has all of them, so nothing is
- * skipped there.
+ * otherwise it passes with a warning, or fails in CI (the Linux test container has all of them).
  */
 export function itIfTool(tools: string | string[], name: string, fn: () => Promise<void>, timeout?: number) {
   const list = Array.isArray(tools) ? tools : [tools];
   it(name, async () => {
     const missing = list.filter((t) => !hasTool(t));
     if (missing.length) {
-      console.warn(`skipped (missing ${missing.join(', ')}): ${name}`);
+      skipForEnvironment(`missing ${missing.join(', ')}: ${name}`);
       return;
     }
     await fn();

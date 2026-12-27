@@ -227,8 +227,47 @@ describe('IndexerService', () => {
     const orig = (indexer as unknown as Seam).listDisk.bind(indexer);
     jest.spyOn(indexer as unknown as Seam, 'listDisk').mockImplementation((abs: string) =>
       abs === path.join(root, 'B') ? Promise.reject(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })) : orig(abs));
-    expect(await indexer.fullScan(space)).toMatchObject({ created: 2, deleted: 2 });
+    expect(await indexer.fullScan(space)).toMatchObject({ created: 2, deleted: 2, partial: true });
     expect((await live()).map((i) => i.path)).toEqual(['A', 'A/new.txt', 'B', 'B/old.txt', 'C', 'C/new.txt']);
+  });
+
+  it('below a directory that fails, the folders already indexed are still scanned and the scan is partial', async () => {
+    await mkdir(path.join(root, 'a', 'b'), { recursive: true });
+    await writeFile(path.join(root, 'a', 'b', 'old.txt'), 'x');
+    expect(await indexer.fullScan(space)).toMatchObject({ created: 3, partial: false });
+    await writeFile(path.join(root, 'a', 'b', 'new.txt'), 'x');
+    type Seam = { listDisk(abs: string): Promise<unknown> };
+    const orig = (indexer as unknown as Seam).listDisk.bind(indexer);
+    const spy = jest.spyOn(indexer as unknown as Seam, 'listDisk').mockImplementation((abs: string) =>
+      abs === path.join(root, 'a') ? Promise.reject(Object.assign(new Error('EIO: i/o error'), { code: 'EIO' })) : orig(abs));
+    expect(await indexer.fullScan(space)).toMatchObject({ created: 1, deleted: 0, partial: true });
+    expect((await live()).map((i) => i.path)).toEqual(['a', 'a/b', 'a/b/new.txt', 'a/b/old.txt']);
+    spy.mockRestore();
+    expect(await indexer.fullScan(space)).toMatchObject({ created: 0, partial: false });
+  });
+
+  it('records many changed files of one directory with a few statements', async () => {
+    const N = 1200;
+    for (let i = 0; i < N; i++) await writeFile(path.join(root, `f${i}`), 'x');
+    await indexer.fullScan(space);
+    await ctx.prisma.item.updateMany({ data: { contentHash: 'a'.repeat(64), officeKey: 'k' } });
+    const before = await byPath('f7');
+    const when = new Date('2024-05-01T10:00:00.123Z');
+    for (let i = 0; i < N; i++) {
+      await writeFile(path.join(root, `f${i}`), 'changed');
+      await utimes(path.join(root, `f${i}`), when, (when.getTime() + 0.5) / 1000); // half a ms up: seconds as a double can land just below
+    }
+    const cursor = await journal.currentCursor(user.id);
+    const record = jest.spyOn(journal, 'record');
+    expect(await indexer.fullScan(space)).toMatchObject({ updated: N, created: 0, deleted: 0 });
+    expect(record.mock.calls.length).toBeLessThan(10);
+    const rows = await live();
+    expect(rows).toHaveLength(N);
+    expect(new Set(rows.map((r) => [r.version, r.size, r.contentHash, r.officeKey, r.mtime.toISOString()].join()))).toEqual(new Set([`2,7,,,${when.toISOString()}`]));
+    expect((await byPath('f7')).updatedAt.getTime()).toBeGreaterThan(before.updatedAt.getTime());
+    expect((await byPath('f7')).id).toBe(before.id);
+    expect((await journal.changesSince(user.id, cursor, 5000)).entries).toHaveLength(N);
+    expect(await indexer.fullScan(space)).toMatchObject({ updated: 0 });
   });
 
   it('refuses to empty a user root above SYNCLET_MASS_DELETE_THRESHOLD unless disabled', async () => {
@@ -255,15 +294,33 @@ describe('IndexerService', () => {
     expect(await indexer.reconcileDir(space, '', { recursive: false })).toMatchObject({ deleted: 1 });
   });
 
-  it('refuses to empty the user root while the data root looks unmounted (watcher path)', async () => {
+  it('refuses to empty a small user root that lies on another file system than its items (volume not mounted)', async () => {
     await writeFile(path.join(root, 'a.txt'), 'x');
+    await mkdir(path.join(root, 'b'));
     await indexer.fullScan(space);
     const cursor = await journal.currentCursor(user.id);
     await rm(path.join(root, 'a.txt'));
-    jest.spyOn(indexer, 'dataRootLooksMounted').mockResolvedValue(false);
+    await rm(path.join(root, 'b'), { recursive: true });
+    // The volume the items were indexed on is gone; someone re-created the empty user folder below it.
+    await ctx.prisma.item.updateMany({ where: { spaceId: space.id }, data: { dev: 987654321n } });
+    const logError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     expect(await indexer.reconcileDir(space, '', { recursive: false })).toMatchObject({ deleted: 0 });
-    expect(await live()).toHaveLength(1);
+    expect(await indexer.fullScan(space)).toBeNull();
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('Check the SYNCLET_DATA mount'));
+    expect(await live()).toHaveLength(2);
     expect(await journal.currentCursor(user.id)).toBe(cursor);
+    ctx.config.massDeleteThreshold = 0; // the admin confirms the deletion (e.g. the volume was replaced)
+    expect(await indexer.fullScan(space)).toMatchObject({ deleted: 2 });
+  });
+
+  it('a user root emptied on the file system of its items is emptied, items of unknown device included', async () => {
+    await writeFile(path.join(root, 'a.txt'), 'x');
+    await writeFile(path.join(root, 'b.txt'), 'x');
+    await indexer.fullScan(space);
+    await ctx.prisma.item.updateMany({ where: { spaceId: space.id, name: 'b.txt' }, data: { dev: null } });
+    await rm(path.join(root, 'a.txt'));
+    await rm(path.join(root, 'b.txt'));
+    expect(await indexer.fullScan(space)).toMatchObject({ deleted: 2 });
   });
 
   it('folder inode-reuse guard requires shared children or two empty folders', () => {

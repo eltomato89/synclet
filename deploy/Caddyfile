@@ -43,12 +43,17 @@
 		# connects); set but empty (compose passes it empty by default) it gives a remote_ip matcher
 		# without ranges, which matches nobody. Either way nothing is trusted and the headers are
 		# always removed.
-		# Custom header names configured in the admin UI (SSO > forward-auth) must be added here too.
+		# X-Synclet-Forward-Auth-Peer tells the server which case applies (a value sent by the client is
+		# always replaced). The server ignores all identity headers of an untrusted peer, so custom
+		# header names configured in the admin UI (SSO > forward-auth) are covered without listing them.
 		@untrusted_auth_headers not remote_ip {$SYNCLET_FORWARD_AUTH_PROXIES:192.0.2.255/32}
 		request_header @untrusted_auth_headers -Remote-User
 		request_header @untrusted_auth_headers -Remote-Email
 		request_header @untrusted_auth_headers -Remote-Name
 		request_header @untrusted_auth_headers -Remote-Groups
+		request_header @untrusted_auth_headers X-Synclet-Forward-Auth-Peer untrusted
+		@trusted_auth_headers remote_ip {$SYNCLET_FORWARD_AUTH_PROXIES:192.0.2.255/32}
+		request_header @trusted_auth_headers X-Synclet-Forward-Auth-Peer trusted
 
 		reverse_proxy server:3000 {
 			# Exactly one address: the client IP as determined above (the server trusts XFF from Caddy).
@@ -65,7 +70,7 @@
 	}
 
 	# Euro-Office Document Server under /documentserver on this site (the default office setup, see
-	# README "Office"). Active with SYNCLET_OFFICE_ENABLED=on (compose.yml sets it when
+	# docs/office.md). Active with SYNCLET_OFFICE_ENABLED=on (compose.yml sets it when
 	# OFFICE_JWT_SECRET is set), unless the Document Server has its own subdomain instead
 	# (compose.office.yml sets SYNCLET_CADDY_OFFICE=on). Otherwise everything below /documentserver
 	# is answered 404 here, never by the web app. The prefix must not be a web app route (/office/:id).
@@ -108,11 +113,12 @@
 		# editor is same-origin and 'self' covers its script, frame and websocket. With the office on
 		# its own subdomain (compose.office.yml) SYNCLET_OFFICE_PUBLIC_URL (https://office.example.com)
 		# allows the editor script, frame and its websocket (wss://...) from exactly that origin.
-		# `map` derives the ws(s) origin, dropping any path (the "#" keeps the source non-empty, `map`
-		# rejects an empty argument).
-		map "{$SYNCLET_OFFICE_PUBLIC_URL:}#" {office_ws} {
-			~^http(s?)://([^/#]+)(/[^#]*)?#$ ws${1}://${2}
-			default ""
+		# `map` derives the http(s) and the ws(s) origin, dropping any path: a CSP source with a path
+		# would only match exactly that path (the "#" keeps the source non-empty, `map` rejects an
+		# empty argument).
+		map "{$SYNCLET_OFFICE_PUBLIC_URL:}#" {office_origin} {office_ws} {
+			~^http(s?)://([^/#]+)(/[^#]*)?#$ http${1}://${2} ws${1}://${2}
+			default "" ""
 		}
 		# Static web app only. Never add `encode` to the /api/* block above: it would buffer the
 		# SSE stream /api/sync/v1/events.
@@ -121,7 +127,7 @@
 		try_files {path} /index.html
 		file_server
 		# CSP for the SPA only; /api/* content responses carry their own (sandbox) CSP.
-		header Content-Security-Policy "default-src 'self'; script-src 'self' {$SYNCLET_OFFICE_PUBLIC_URL:}; connect-src 'self' {$SYNCLET_OFFICE_PUBLIC_URL:} {office_ws}; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob: {$SYNCLET_OFFICE_PUBLIC_URL:}; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+		header Content-Security-Policy "default-src 'self'; script-src 'self' {office_origin}; connect-src 'self' {office_origin} {office_ws}; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self' blob: {office_origin}; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
 		header /assets/* Cache-Control "public, max-age=31536000, immutable"
 	}
 

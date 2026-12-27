@@ -17,6 +17,8 @@ export interface ContractContext {
   /** Reason to skip the thumbnail tests, or null. */
   skipThumbnails: string | null;
   thumbnailTimeoutMs: number;
+  /** The account holds nothing of value: tests may touch more of it than the suite folder. */
+  throwawayAccount: boolean;
 }
 
 declare module 'vitest' {

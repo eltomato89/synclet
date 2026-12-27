@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import * as yauzl from 'yauzl';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { skipForEnvironment } from '../../test/skip';
 import { AuthService } from '../auth/auth.service';
 import { RateLimiter } from '../auth/rate-limit';
 import { DerivedStore } from '../derivatives/derived-store';
@@ -355,16 +356,19 @@ describe('Share links', () => {
       expect((await pub('POST', `${s.token}/unlock`, { payload: { password: 'pw' }, ip: '198.51.100.98' })).statusCode).toBe(204);
     });
 
-    it('unlock answers 404 for a trashed item or a disabled owner', async () => {
+    it('a locked link and its unlock answer 404 for a trashed item or a disabled owner', async () => {
       const t = await tree();
       const s = await share(t.sub.id, { password: 'pw' });
       const s2 = await share(t.A.id, { password: 'pw' });
+      expect((await pub('GET', s.token)).statusCode).toBe(401);
       await api('DELETE', `/sync/v1/items/${t.sub.id}`);
+      expect((await pub('GET', s.token)).statusCode).toBe(404); // no password prompt that leads nowhere
       const res = await pub('POST', `${s.token}/unlock`, { payload: { password: 'pw' } });
       expect(res.statusCode).toBe(404);
       expect(cookieOf(res)).toBeUndefined();
       await ctx.prisma.user.update({ where: { id: userId }, data: { disabledAt: new Date() } });
       expect((await pub('POST', `${s2.token}/unlock`, { payload: { password: 'pw' }, ip: '198.51.100.3' })).statusCode).toBe(404);
+      expect((await pub('GET', s2.token)).statusCode).toBe(404);
     });
 
     it('browses the shared folder and its live descendants only', async () => {
@@ -480,6 +484,38 @@ describe('Share links', () => {
       expect((await pub('GET', s.token)).json().allowDownload).toBe(false);
     });
 
+    it('allowDownload=false shows text, markdown and code as plain text; nothing the browser would run or download', async () => {
+      const t = await tree();
+      const s = await share(t.A.id, { allowDownload: false });
+      const get = async (name: string, body: string) => pub('GET', `${s.token}/items/${(await upload(t.A.id, name, body)).id}/content`);
+      // Several of these have a type browsers download (application/json, application/x-sh, text/csv, video/mp2t …).
+      for (const name of ['c.json', 'c.xml', 'c.toml', 'c.sql', 'c.sh', 'c.php', 'c.py', 'c.go', 'c.rs', 'c.kt', 'c.swift', 'c.cs', 'c.rb', 'c.tsx', 'c.ts', 'c.js', 'c.yml', 'c.csv', 'c.md', 'c.txt', 'c.ics']) {
+        const res = await get(name, `body of ${name}`);
+        expect([name, res.statusCode, res.headers['content-type']]).toEqual([name, 200, 'text/plain; charset=utf-8']);
+        expect(res.body).toBe(`body of ${name}`);
+        expect(res.headers['x-content-type-options']).toBe('nosniff');
+        expect(res.headers['content-security-policy']).toMatch(/default-src 'none'.*; sandbox$/);
+        expect(res.headers['content-disposition']).toBeUndefined();
+      }
+      // HTML is source text, never a page; there is no viewer for XHTML and binaries.
+      for (const name of ['p.html', 'p.htm']) {
+        const res = await get(name, '<script>alert(1)</script>');
+        expect([res.statusCode, res.headers['content-type'], res.headers['x-content-type-options']]).toEqual([200, 'text/plain; charset=utf-8', 'nosniff']);
+      }
+      expect((await get('p.xhtml', '<html/>')).statusCode).toBe(403);
+      expect((await get('p.exe', 'MZ')).statusCode).toBe(403);
+      // SVG stays an image; the sandbox without allow-scripts keeps its scripts from running.
+      const svg = await get('p.svg', '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+      expect([svg.statusCode, svg.headers['content-type'], svg.headers['x-content-type-options']]).toEqual([200, 'image/svg+xml', 'nosniff']);
+      expect(svg.headers['content-security-policy']).toMatch(/default-src 'none'.*; sandbox$/);
+      expect(svg.headers['content-disposition']).toBeUndefined();
+      const json = await upload(t.A.id, 'd.json', '{}');
+      expect((await pub('GET', `${s.token}/items/${json.id}/content?download=1`)).statusCode).toBe(403);
+      // With downloads allowed the real type is kept.
+      const open = await share(t.A.id);
+      expect((await pub('GET', `${open.token}/items/${json.id}/content`)).headers['content-type']).toBe('application/json');
+    });
+
     it('zip contains exactly the shared subtree with relative names', async () => {
       const t = await tree();
       const s = await share(t.A.id);
@@ -505,8 +541,7 @@ describe('Share links', () => {
       try {
         await writeFile(path.join(userRoot(), 'P', 'A', name), 'bat');
       } catch {
-        console.warn('skipped: file system does not allow backslashes in names');
-        return;
+        return skipForEnvironment('the file system does not allow backslashes in names');
       }
       await ctx.app.get(IndexerService).fullScan(personalSpace(ctx, { id: userId, username: 'jens' }));
       const s = await share(t.A.id);

@@ -6,7 +6,8 @@ const d = (s: number) => new Date(2026, 0, 1, 0, 0, s);
 
 describe('names', () => {
   it('nameKey folds case and unicode normalization', () => {
-    expect(nameKey('Äpfel.TXT')).toBe(nameKey('äpfel.txt'.replace('ä', 'Ä')));
+    expect(nameKey('Äpfel.TXT')).toBe('\u00e4pfel.txt'); // precomposed (NFC)
+    expect(nameKey('A\u0308pfel.TXT')).toBe('\u00e4pfel.txt'); // decomposed (NFD), as macOS writes it
     expect(nameKey('Report.PDF')).toBe('report.pdf');
   });
 
@@ -34,7 +35,8 @@ describe('names', () => {
       expect(isIgnored(n)).toBe(true);
     }
     expect(isIgnored('notes.txt')).toBe(false);
-    expect(isTempName(tempName('k3j4'))).toBe(true);
+    expect(isTempName(tempName('0a1b2c3d4e5f6a7b'))).toBe(true);
+    for (const n of ['.synclet-tmp-1a2b', '.synclet-tmp-0A1B2C3D4E5F6A7B', '.synclet-tmp-0a1b2c3d4e5f6a7b8']) expect(isTempName(n)).toBe(false);
   });
 
   it('ignores trash staging names (and never treats them as temp files)', () => {
@@ -55,6 +57,23 @@ describe('names', () => {
   it('adds suffixes before the extension (files) or at the end (folders)', () => {
     expect(withSuffix('a.txt', 2, false)).toBe('a (2).txt');
     expect(withSuffix('v1.2', 3, true)).toBe('v1.2 (3)');
+  });
+
+  it('a suffixed name never exceeds 255 bytes; the base gives way, whole characters at a time', () => {
+    const bytes = (s: string) => Buffer.byteLength(s, 'utf8');
+    expect(withSuffix(`${'a'.repeat(251)}.txt`, 2, false)).toBe(`${'a'.repeat(247)} (2).txt`);
+    expect(withSuffix('a'.repeat(255), 10, true)).toBe(`${'a'.repeat(250)} (10)`);
+    const emoji = withSuffix(`${'🚀'.repeat(62)}.pdf`, 2, false);
+    expect(emoji).toBe(`${'🚀'.repeat(61)} (2).pdf`);
+    // An "extension" that leaves no room for a base is part of the name.
+    const longExt = withSuffix(`a.${'x'.repeat(253)}`, 2, false);
+    expect(longExt).toBe(`a.${'x'.repeat(249)} (2)`);
+    for (const n of [emoji, longExt]) expect(bytes(n)).toBeLessThanOrEqual(255);
+    const full = `${'ü'.repeat(125)}.txt`;
+    const second = freeName(full, new Set([nameKey(full)]), false);
+    const third = freeName(full, new Set([nameKey(full), nameKey(second)]), false);
+    expect(new Set([full, second, third]).size).toBe(3);
+    for (const n of [second, third]) expect(validateName(n)).toBeNull();
   });
 
   it('freeName returns the first free variant', () => {

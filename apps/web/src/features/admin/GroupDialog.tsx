@@ -5,7 +5,7 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { nameConflictKey, validateSpaceName } from './forms';
-import { notify } from './parts';
+import { LoadFailed, notify } from './parts';
 import { useAdminUsers, useGroupMutations } from './queries';
 import type { GroupWire } from './types';
 import { Field } from './UserDialog';
@@ -65,7 +65,9 @@ export function GroupDialog({ open, onOpenChange, group }: { open: boolean; onOp
           <fieldset>
             <legend className="mb-1.5 text-sm font-medium text-foreground">{t('admin.groups.form.members')}</legend>
             <div className="flex max-h-52 flex-col overflow-y-auto rounded-lg border p-1">
-              {!users.data ? (
+              {!users.data && users.isError ? (
+                <LoadFailed message={t('admin.users.loadError')} retrying={users.isFetching} onRetry={() => void users.refetch()} />
+              ) : !users.data ? (
                 <p className="p-1.5 text-xs text-muted-foreground">{t('common.loading')}</p>
               ) : users.data.map((u) => (
                 <label key={u.id} className="flex h-8 cursor-pointer items-center gap-2.5 rounded-md px-2 text-sm hover:bg-accent has-focus-visible:ring-3 has-focus-visible:ring-ring/50">

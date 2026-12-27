@@ -21,12 +21,16 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -38,6 +42,7 @@ import tech.jensk.synclet.AppGraph
 import tech.jensk.synclet.R
 import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.login.LoginActivity
+import tech.jensk.synclet.ui.components.syncErrorMessage
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -48,7 +53,14 @@ fun AccountsScreen(graph: AppGraph, onBack: () -> Unit) {
     val context = LocalContext.current
     var confirmKey by rememberSaveable { mutableStateOf<String?>(null) }
 
+    val snackbar = remember { SnackbarHostState() }
+    val error by vm.error.collectAsStateWithLifecycle()
+    LaunchedEffect(error) {
+        error?.let { snackbar.showSnackbar(context.syncErrorMessage(it)); vm.errorShown() }
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(stringResource(R.string.accounts_title)) },

@@ -72,13 +72,18 @@ public class NamingTests
     }
 
     [Theory]
-    [InlineData("20261130", true)]
-    [InlineData("a1B2c3D4", true)]
-    [InlineData("A1B2C3D4.tmp", false)]
-    [InlineData("A1B2C3G4", false)]
-    [InlineData("A1B2C3D", false)]
-    public void IsHexScratchName_is_8_hex_digits_without_extension(string name, bool expected) =>
-        Assert.Equal(expected, IgnoreRules.IsHexScratchName(name));
+    [InlineData("20261130", false, true)]
+    [InlineData("20261130", true, false)] // a normal folder anyway
+    [InlineData("A1B2C3D4.tmp", false, true)]
+    [InlineData("notes~", false, true)]
+    [InlineData("backup~", true, true)]
+    [InlineData("lu12ab.tmp", false, true)]
+    [InlineData("~WRD0000.tmp", false, false)]
+    [InlineData(".goutputstream-XY12", false, false)]
+    [InlineData("~$a~", false, false)]
+    [InlineData("a.txt", false, false)]
+    public void IsScratchName_is_a_temporary_name_a_user_may_give(string name, bool isFolder, bool expected) =>
+        Assert.Equal(expected, IgnoreRules.IsScratchName(name, isFolder));
 
     private static readonly DateTime Stamp = new(2026, 11, 29, 14, 5, 0);
 
@@ -171,6 +176,30 @@ public class NamingTests
         Assert.False(WindowsNames.IsValidLocal("CON.txt"));
         Assert.False(WindowsNames.IsValidLocal("x."));
         Assert.False(WindowsNames.IsValidLocal(""));
+    }
+
+    public static TheoryData<string> LongNames => new()
+    {
+        "a" + new string(' ', 254) + "b",
+        "a" + new string('.', 254) + "b",
+        "CON" + new string(' ', 300) + "x.txt", // reserved only after the cut
+        "CON" + new string(' ', 248) + ".txt", // 255 characters: the added underscore must stay
+        "CON." + new string('x', 249) + "..x",
+        "a." + new string('x', 252) + "😀", // extension longer than the limit
+        new string('x', 250) + "😀.txt",
+    };
+
+    [Theory]
+    [MemberData(nameof(LongNames))]
+    public void WindowsNames_ToLocal_of_a_long_name_is_valid(string server)
+    {
+        var mapped = WindowsNames.ToLocal(server);
+
+        Assert.InRange(mapped.Length, 1, 255);
+        Assert.False(mapped[^1] is ' ' or '.', "trailing dot or space");
+        Assert.False(char.IsHighSurrogate(mapped[^1]), "split surrogate pair");
+        Assert.True(WindowsNames.IsValidLocal(mapped));
+        Assert.NotEqual("CON", mapped.Split('.')[0].TrimEnd(' '));
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Naming;
 
@@ -10,7 +11,8 @@ namespace Synclet.Sync.Core.Tests.Fakes;
 /// <summary>
 /// In-memory Sync API v1 (SYNC_API.md) with several spaces, each with its own journal and cursor: keyset-paged
 /// <c>children</c>, coalesced <c>changes</c>, <c>410 cursor_expired</c>, <c>503 space_unavailable</c> for missing
-/// spaces, <c>404</c> for removed ones, If-Match/412, <c>onConflict</c> fail/rename and moves between spaces.
+/// spaces, <c>404</c> for removed ones, If-Match/412, <c>onConflict</c> fail/rename, <c>400 invalid_name</c> by the
+/// server's name rules, moves between spaces, <c>413</c> above the upload limit and <c>507</c> without free storage. <see cref="FakeServerHttp"/> serves it over HTTP.
 /// Thread-safe: every action and call runs atomically under one lock (a test may change the server while the
 /// runtime reads it), so a <c>changes</c> page and its cursor always match. <see cref="BeforeCall"/> and
 /// <see cref="BeforeCallAsync"/> run before the call takes the lock.
@@ -35,6 +37,7 @@ public sealed class FakeSyncServer : ISyncApi
     private readonly List<Space> _spaces = [];
     private readonly List<(long Seq, string Space, string Id)> _journal = [];
     private long _seq = 100;
+    private long _freeBytes = long.MaxValue;
     private int _nextId = 1;
     private DateTimeOffset _now = new(2026, 11, 1, 8, 0, 0, TimeSpan.Zero);
 
@@ -47,6 +50,15 @@ public sealed class FakeSyncServer : ISyncApi
     /// <summary>Page size of <c>children</c> and <c>changes</c> (the real server: 500).</summary>
     public int PageSize { get; set; } = 500;
 
+    /// <summary>The server's upload limit (<c>maxUploadBytes</c>): longer content answers 413 <c>too_large</c>.</summary>
+    public long MaxUploadBytes { get; set; } = 1L << 40;
+
+    /// <summary>Free storage: uploads use it up, content that does not fit answers 507 <c>insufficient_storage</c>.</summary>
+    public long FreeBytes { get => Locked(() => _freeBytes); set => Locked(() => _freeBytes = value); }
+
+    /// <summary>The connection breaks after this many bytes of a download; null: never.</summary>
+    public long? BreakDownloadsAfter { get; set; }
+
     /// <summary>Every call in order, e.g. <c>children d_0001 &lt;token&gt;</c>, <c>changes personal 104</c>, <c>put f_0002 If-Match v1</c>.</summary>
     public List<string> Calls { get; } = [];
 
@@ -57,6 +69,9 @@ public sealed class FakeSyncServer : ISyncApi
     public Func<string, Task>? BeforeCallAsync { get; set; }
 
     public bool Unregistered { get; private set; }
+
+    /// <summary>A new journal entry (space, its cursor); raised under the lock, so a handler must not wait.</summary>
+    public event Action<string, string>? Journaled;
 
     public SyncItem this[string id] => Locked(() => _nodes[id].Item);
     public bool Exists(string id) => Locked(() => _nodes.ContainsKey(id));
@@ -174,7 +189,7 @@ public sealed class FakeSyncServer : ISyncApi
             var target = _nodes[parentId].Item;
             var newSpace = SpaceById(target.SpaceOrPersonal);
             var subtree = Subtree(id).ToList();
-            foreach (var d in subtree) _journal.Add((++_seq, _nodes[d].Item.SpaceOrPersonal, d));
+            foreach (var d in subtree) Journal(_nodes[d].Item.SpaceOrPersonal, d);
             foreach (var d in subtree)
             {
                 var n = _nodes[d];
@@ -200,7 +215,7 @@ public sealed class FakeSyncServer : ISyncApi
             {
                 var space = _nodes[d].Item.SpaceOrPersonal;
                 _nodes.Remove(d);
-                _journal.Add((++_seq, space, d));
+                Journal(space, d);
             }
         }
     }
@@ -217,7 +232,7 @@ public sealed class FakeSyncServer : ISyncApi
             return new SyncAccount
             {
                 UserId = "u1", Email = "anna@example.com", DisplayName = "Anna", OrganizationId = "srv1:u1", Slug = "anna",
-                Spaces = visible, MaxUploadBytes = 1L << 40, Cursor = _seq.ToString(CultureInfo.InvariantCulture),
+                Spaces = visible, MaxUploadBytes = MaxUploadBytes, Cursor = _seq.ToString(CultureInfo.InvariantCulture),
             };
         }
     }
@@ -301,6 +316,11 @@ public sealed class FakeSyncServer : ISyncApi
         if (offset > content.Length) throw Error(HttpStatusCode.RequestedRangeNotSatisfiable, SyncErrorCodes.RangeNotSatisfiable);
         if (whole && destination.CanSeek) destination.SetLength(0);
         var count = (int)Math.Min(length ?? long.MaxValue, content.Length - offset);
+        if (BreakDownloadsAfter is { } limit && limit < count)
+        {
+            await destination.WriteAsync(content.AsMemory((int)offset, (int)limit), ct);
+            throw SyncApiException.Transport(new IOException("connection reset"));
+        }
         await destination.WriteAsync(content.AsMemory((int)offset, count), ct);
         progress?.Report(count);
         return count;
@@ -318,12 +338,14 @@ public sealed class FakeSyncServer : ISyncApi
             if (etag != "*" && etag != n.Item.ContentEtag)
                 throw Error(HttpStatusCode.PreconditionFailed, SyncErrorCodes.Conflict, n.Item);
         }
+        CheckLength(length);
         lock (_lock) Check(); // fails before the body is read
         var bytes = await ReadExactly(content, length, ct);
         progress?.Report(bytes.Length);
         lock (_lock)
         {
             Check();
+            TakeSpace(bytes.Length);
             return Write(id, bytes, modifiedAt);
         }
     }
@@ -332,8 +354,10 @@ public sealed class FakeSyncServer : ISyncApi
         DateTimeOffset? modifiedAt, string onConflict, IProgress<long>? progress, CancellationToken ct = default)
     {
         await CallAsync($"upload {parentId}/{name} {onConflict}");
+        CheckLength(length);
         lock (_lock)
         {
+            CheckName(name);
             WritableFolder(parentId);
             ResolveName(parentId, name, onConflict, folder: false); // fails before the body is read
         }
@@ -342,7 +366,9 @@ public sealed class FakeSyncServer : ISyncApi
         lock (_lock)
         {
             WritableFolder(parentId); // may have changed while the body was read
-            return AddFile(parentId, ResolveName(parentId, name, onConflict, folder: false), bytes, modifiedAt);
+            var free = ResolveName(parentId, name, onConflict, folder: false);
+            TakeSpace(bytes.Length);
+            return AddFile(parentId, free, bytes, modifiedAt);
         }
     }
 
@@ -351,6 +377,7 @@ public sealed class FakeSyncServer : ISyncApi
         await CallAsync($"mkdir {parentId}/{name} {onConflict}");
         lock (_lock)
         {
+            CheckName(name);
             WritableFolder(parentId);
             return AddFolder(parentId, ResolveName(parentId, name, onConflict, folder: true));
         }
@@ -361,6 +388,7 @@ public sealed class FakeSyncServer : ISyncApi
         await CallAsync($"patch {id} name={name ?? "-"} parent={parentId ?? "-"}");
         lock (_lock)
         {
+            if (name is not null) CheckName(name);
             var n = Writable(id);
             if (n.Item.ParentId is null) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
             CheckIfMatch(n, ifMatch);
@@ -408,6 +436,18 @@ public sealed class FakeSyncServer : ISyncApi
         if (BeforeCallAsync is { } hook) await hook(entry);
     }
 
+    private void CheckLength(long length)
+    {
+        if (length > MaxUploadBytes) throw Error(HttpStatusCode.RequestEntityTooLarge, SyncErrorCodes.TooLarge);
+    }
+
+    /// <summary>Call under the lock.</summary>
+    private void TakeSpace(long length)
+    {
+        if (length > _freeBytes) throw Error(HttpStatusCode.InsufficientStorage, SyncErrorCodes.InsufficientStorage);
+        _freeBytes -= length;
+    }
+
     private void AddRoot(string spaceId, string rootId, string name)
     {
         var space = SpaceById(spaceId);
@@ -451,7 +491,25 @@ public sealed class FakeSyncServer : ISyncApi
         return n.Item;
     }
 
-    private void Journal(SyncItem item) => _journal.Add((++_seq, item.SpaceOrPersonal, item.Id));
+    private void Journal(SyncItem item) => Journal(item.SpaceOrPersonal, item.Id);
+
+    private void Journal(string space, string id)
+    {
+        _journal.Add((++_seq, space, id));
+        Journaled?.Invoke(space, _seq.ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>The server's rules for names in write requests (<c>validateName</c> in apps/server/src/common/names.ts).</summary>
+    private static void CheckName(string name)
+    {
+        if (name is "" or "." or ".." || Regex.IsMatch(name, @"[<>:""/\\|?*\u0000-\u001f]|[ .]$")
+            || Regex.IsMatch(name, @"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(name, @"^(\.DS_Store|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.localized|Thumbs\.db|desktop\.ini"
+                + @"|\$RECYCLE\.BIN|@eaDir|#recycle|lost\+found|\._.*|~\$.*|\.~lock\..*#|\.synclet-tmp-[A-Za-z0-9]+|\.synclet-trash-[A-Za-z0-9-]+)$")
+            || Regex.IsMatch(name, @"^~WRL.*\.tmp$", RegexOptions.IgnoreCase)
+            || Encoding.UTF8.GetByteCount(name.Normalize(NormalizationForm.FormC)) > 255)
+            throw Error(HttpStatusCode.BadRequest, SyncErrorCodes.InvalidName);
+    }
 
     private Space SpaceById(string spaceId) => _spaces.Single(s => s.Info.Id == spaceId);
 

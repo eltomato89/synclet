@@ -14,7 +14,7 @@ namespace Synclet.Sync.Core.Hosting;
 /// </summary>
 /// <remarks>
 /// <para>Flow: <see cref="StartAsync"/> loads <c>/account</c> and the spaces, then the event stream runs.
-/// <c>hello</c> reloads <c>/account</c> and drains every space; <c>changes</c> drains its space unless the cursor
+/// <c>hello</c> reloads <c>/account</c>, drains every space and retries waiting uploads at once; <c>changes</c> drains its space unless the cursor
 /// is the stored one; <c>account</c> reloads <c>/account</c>. Without a connection (and while
 /// <see cref="SyncState.Offline"/> or <see cref="SyncState.Error"/>) every space is drained every
 /// <see cref="PollInterval"/>; <c>/account</c> is also reloaded every <see cref="AccountInterval"/>. Requests are
@@ -113,6 +113,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     public Account Account { get; }
 
+    /// <summary>The account's API client (sign-out needs it for <see cref="ISyncApi.UnregisterCurrentDeviceAsync"/>).</summary>
+    public ISyncApi Api => _api;
+
     /// <summary>
     /// Raised after the status changed, one at a time on a dispatcher thread with no lock of the runtime held (a
     /// handler may marshal synchronously to a UI thread). Changes in quick succession are coalesced: the snapshot
@@ -124,6 +127,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>Ids of pinned files whose content the platform must fetch (it skips the ones it already holds).</summary>
     public event Action<IReadOnlyList<string>>? ContentNeeded;
+
+    /// <summary>The event stream is connected (again): what failed because the server was away can be tried now.</summary>
+    public event Action? Connected;
 
     /// <summary>An upload finished; the mirror already holds <see cref="UploadResult.Item"/>.</summary>
     public event Action<UploadResult>? UploadCompleted;
@@ -172,6 +178,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         await Task.Yield(); // StartAsync returns its task before the first round runs
         lock (_statusLock) _pendingUploads = _uploads.Pending;
         RaiseStatus();
+        _mirror.ReplayPending(); // what the last run did not get to the platform; needs no connection
         await RoundAsync(token).ConfigureAwait(false);
         lock (_lifeLock)
         {
@@ -304,6 +311,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>Queues a local change for upload (see <see cref="UploadQueue"/>).</summary>
     public void EnqueueUpload(UploadRequest request) => _uploads.Enqueue(request);
+
+    /// <summary>Drops the queued upload of <paramref name="key"/> (see <see cref="UploadQueue.Cancel"/>).</summary>
+    public void CancelUpload(string key) => _uploads.Cancel(key);
 
     /// <summary>
     /// <c>POST /items</c> (<c>onConflict: fail</c>, a taken name throws <c>409 name_conflict</c>). The new folder is
@@ -505,6 +515,15 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             case SyncEvent.Hello:
                 SetConnected(true);
                 Request(account: true, allSpaces: true);
+                _uploads.RetryNow();
+                try
+                {
+                    Connected?.Invoke();
+                }
+                catch (Exception ex)
+                {
+                    AddProblem(null, "host_callback", ex.Message);
+                }
                 break;
             case SyncEvent.Changes c:
                 if (_db.GetCursor(c.Space) != c.Cursor) Request(space: c.Space);
@@ -781,7 +800,10 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         switch (e)
         {
             case SyncApiException { IsAuthFailure: true } auth:
-                SetState(auth.IsDeviceRevoked ? SyncState.SignedOut : SyncState.AuthRequired);
+                // SignedOut deletes local data. Over plain http anybody on the network can forge this answer: then the
+                // user only has to sign in again.
+                var trusted = Account.Origin.Scheme == Uri.UriSchemeHttps || Account.Origin.IsLoopback;
+                SetState(auth.IsDeviceRevoked && trusted ? SyncState.SignedOut : SyncState.AuthRequired);
                 CancelStop();
                 break;
             case SyncApiException { IsTransient: true }:

@@ -49,4 +49,16 @@ class ModelsTest {
         val upsert = SyncJson.decodeFromString(SyncChange.serializer(), """{"op":"upsert","item":${itemJson(D1, "Docs")}}""")
         assertEquals(D1, upsert.itemId)
     }
+
+    @Test fun idsThatCouldBePathsAreRejected() {
+        for (id in listOf("../y", "..", "", "a/b", "f_1\\u0000", "x".repeat(65))) {
+            org.junit.Assert.assertThrows("item $id", IllegalArgumentException::class.java) {
+                SyncJson.decodeFromString(SyncItem.serializer(), itemJson(id, "a.txt"))
+            }
+            org.junit.Assert.assertThrows("change $id", IllegalArgumentException::class.java) {
+                SyncJson.decodeFromString(SyncChange.serializer(), """{"op":"delete","id":"$id"}""")
+            }
+        }
+        for (id in listOf("root", F1, D1, "r_00000000-0000-4000-8000-000000000001")) SyncJson.decodeFromString(SyncItem.serializer(), itemJson(id, "a"))
+    }
 }

@@ -363,6 +363,7 @@ public sealed class SyncStateDbTests : IDisposable
                   VALUES('root', 'personal', NULL, 'r', 'r', 1, 0, 'e', 0, 0, 63, 1),
                         ('d', 'personal', 'root', 'd', 'd', 1, 0, 'e', 0, 0, 63, 1);
                 INSERT INTO pins(item_id, space_id) VALUES('d', 'personal');
+                INSERT INTO uploads(key, kind, item_id, local_path, base_etag, next_attempt_at) VALUES('k', 'replace', 'f', '/f', 'v1', 0);
                 """;
             cmd.ExecuteNonQuery();
         }
@@ -373,6 +374,7 @@ public sealed class SyncStateDbTests : IDisposable
             Assert.Equal(["d"], db.GetPins());
             Assert.True(db.GetItem("d")!.Listed);
             Assert.Empty(db.GetExclusions());
+            Assert.Equal(("f", null), (db.GetUploadByKey("k")!.ItemId, db.GetUploadByKey("k")!.SpaceId));
             db.Exclude("d", "personal");
             Assert.Equal(["d"], db.GetExclusions());
         }
@@ -384,8 +386,8 @@ public sealed class SyncStateDbTests : IDisposable
             cmd.CommandText = "SELECT value FROM meta WHERE key='schema'";
             Assert.Equal(SyncStateDb.SchemaVersion.ToString(CultureInfo.InvariantCulture), cmd.ExecuteScalar());
         }
-        Assert.Equal(2, SyncStateDb.SchemaVersion);
-        using (var db = SyncStateDb.Open(path)) Assert.Equal(["d"], db.GetExclusions()); // reopening a schema 2 file
+        Assert.Equal(4, SyncStateDb.SchemaVersion);
+        using (var db = SyncStateDb.Open(path)) Assert.Equal(["d"], db.GetExclusions()); // reopening the migrated file
     }
 
     [Fact]

@@ -5,4 +5,5 @@
     <string name="provider_error_cross_account">Elemente können nicht zwischen Konten verschoben werden.</string>
     <string name="provider_error_no_account">Dieses Synclet-Konto ist nicht mehr angemeldet.</string>
     <string name="provider_space_unavailable">Nicht verfügbar</string>
+    <string name="provider_not_uploaded">Nicht hochgeladen. Siehe Uploads in Synclet.</string>
 </resources>

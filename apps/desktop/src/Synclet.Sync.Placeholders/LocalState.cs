@@ -52,6 +52,10 @@ public sealed class LocalState : IDisposable
     private readonly SqliteConnection _db;
     private readonly object _gate = new();
     private int _txDepth;
+    private long _moves;
+
+    /// <summary>Counts the calls of <see cref="Rebase"/>: has an item been moved since?</summary>
+    internal long Moves => Interlocked.Read(ref _moves);
 
     private LocalState(SqliteConnection db) => _db = db;
 
@@ -108,6 +112,7 @@ public sealed class LocalState : IDisposable
               version INTEGER NULL, etag TEXT NOT NULL, content_etag TEXT NULL, mtime INTEGER NOT NULL, size INTEGER NOT NULL,
               stamps_known INTEGER NOT NULL, keep_local_name INTEGER NOT NULL, deleted INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS spaces_state(space_id TEXT PRIMARY KEY, read_only INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS flags(name TEXT PRIMARY KEY);
             """);
     }
 
@@ -193,6 +198,7 @@ public sealed class LocalState : IDisposable
     /// <summary>Moves the entry at <paramref name="from"/> and everything below it to <paramref name="to"/>.</summary>
     public void Rebase(string from, string to) => RunInTransaction(() =>
     {
+        Interlocked.Increment(ref _moves);
         var moved = Subtree(from);
         RemoveSubtree(from);
         foreach (var e in moved) Upsert(e with { Path = RelPath.Rebase(e.Path, from, to) });
@@ -306,7 +312,7 @@ public sealed class LocalState : IDisposable
     public void MarkRetry(string itemId) =>
         Exec("INSERT OR IGNORE INTO apply_retries(item_id) VALUES($i)", ("$i", itemId));
 
-    /// <summary>The change of <paramref name="itemId"/> was applied (or given up).</summary>
+    /// <summary>The change of <paramref name="itemId"/> was applied.</summary>
     public void ClearRetry(string itemId) => Exec("DELETE FROM apply_retries WHERE item_id=$i", ("$i", itemId));
 
     /// <summary>The items marked by <see cref="MarkRetry"/>, ordered by id.</summary>
@@ -385,6 +391,26 @@ public sealed class LocalState : IDisposable
         foreach (var id in stored.Where(id => !spaceIds.Contains(id)))
             Exec("DELETE FROM spaces_state WHERE space_id=$s", ("$s", id));
     });
+
+    // ----- rebuild -----
+
+    /// <summary>
+    /// The sync root was (or is about to be) unregistered: its online-only files were removed and its placeholders may be
+    /// regular items, so what is missing on disk was not deleted by the user. Set before the sync root is cleaned up or
+    /// registered again; <see cref="PlaceholderEngine.RefreshSpaces"/> then brings the missing items back and clears it.
+    /// </summary>
+    public bool RebuildPending
+    {
+        get
+        {
+            lock (_gate)
+            {
+                using var cmd = Cmd("SELECT 1 FROM flags WHERE name='rebuild'", []);
+                return cmd.ExecuteScalar() is not null;
+            }
+        }
+        set => Exec(value ? "INSERT OR IGNORE INTO flags(name) VALUES('rebuild')" : "DELETE FROM flags WHERE name='rebuild'");
+    }
 
     // ----- infrastructure -----
 

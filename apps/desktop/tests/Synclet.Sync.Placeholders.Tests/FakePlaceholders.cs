@@ -27,8 +27,10 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
 
     public void Update(string path, PlaceholderInfo info, bool dehydrate)
     {
+        Check($"Update {path}");
         Calls.Add($"Update {path}{(dehydrate ? " dehydrate" : "")}");
         var n = Get(path);
+        if (dehydrate && !n.InSync) throw new IOException($"Not in sync: {path}"); // CF_UPDATE_FLAG_VERIFY_IN_SYNC
         n.PlaceholderId = info.Id;
         n.ReadOnly = info.ReadOnly;
         n.InSync = true;
@@ -72,7 +74,7 @@ public sealed class FakePlaceholders(InMemoryFileSystem fs) : IPlaceholderProvid
         if (FailDelete?.Invoke(path) is { } error) throw error;
         DuringDelete?.Invoke(path);
         var n = Get(path);
-        if (n.Mtime != mtime || n.Size != size)
+        if (n.Mtime != mtime || n.Size != size || (!n.InSync && n.Hydrated))
         {
             Calls.Add($"Delete {path} refused");
             return false;

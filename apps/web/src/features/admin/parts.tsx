@@ -2,6 +2,7 @@ import { X } from 'lucide-react';
 import { type ClipboardEvent, type KeyboardEvent, type ReactNode, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { toast } from 'sonner';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import type { SsoError } from './forms';
 
@@ -166,5 +167,16 @@ export function NativeSelect({ className, ...props }: React.ComponentProps<'sele
       )}
       {...props}
     />
+  );
+}
+
+/** A list inside a dialog that could not be loaded, with a retry. */
+export function LoadFailed({ message, retrying, onRetry }: { message: string; retrying: boolean; onRetry(): void }) {
+  const { t } = useTranslation();
+  return (
+    <div role="alert" className="flex items-center justify-between gap-2 p-1.5 text-xs text-destructive">
+      <span>{message}</span>
+      <Button type="button" variant="outline" size="xs" disabled={retrying} onClick={onRetry}>{t('common.retry')}</Button>
+    </div>
   );
 }

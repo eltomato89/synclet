@@ -1,5 +1,7 @@
 package tech.jensk.synclet.core.account
 
+import android.util.Log
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -11,11 +13,13 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import tech.jensk.synclet.core.api.AppTokens
 import tech.jensk.synclet.core.api.FixedTokenSource
 import tech.jensk.synclet.core.api.SyncAccount
 import tech.jensk.synclet.core.api.SyncApi
+import tech.jensk.synclet.core.api.isAuthFailure
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
 
@@ -34,6 +38,8 @@ class AccountRepository(
     private val onAccountsChanged: () -> Unit = {},
     private val onSignedIn: suspend (String) -> Unit = {},
     private val onSignedOut: suspend (String) -> Unit = {},
+    /** The server could not be told about a sign-out: call [revokePending] once there is a network. */
+    private val onRevokePending: () -> Unit = {},
 ) {
     private val sessions = ConcurrentHashMap<String, AccountSession>()
     private val signInMutex = Mutex()
@@ -79,21 +85,47 @@ class AccountRepository(
         val remote = session.api.account()
         return store.update(key) {
             it.copy(displayName = remote.displayName, email = remote.email, spaces = remote.spaces,
-                quotaBytes = remote.quotaBytes, usedBytes = remote.usedBytes, maxUploadBytes = remote.maxUploadBytes)
+                quotaBytes = remote.quotaBytes, usedBytes = remote.usedBytes)
         }
     }
 
+    /** Signs out at once, also offline; the device is revoked on the server now or later ([revokePending]). */
     suspend fun signOut(key: String) {
         sessions[key]?.let { session ->
-            withTimeoutOrNull(5_000) {
-                try { session.api.revokeCurrentDevice() } catch (e: CancellationException) { throw e } catch (e: Exception) { }
+            session.tokens.token()?.let { token ->
+                val revoke = PendingRevoke(session.api.origin.toString(), token, clock())
+                // Recorded first: the token must not get lost with the process while the server still accepts it.
+                val id = try { vault.addPendingRevoke(revoke) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+                if (withTimeoutOrNull(5_000) { revoked(revoke) } == true) id?.let { vault.dropPendingRevoke(it) }
+                else if (id != null) onRevokePending()
             }
-            session.tokens.clear()
         }
+        // When one of these fails the account stays listed and the sign-out can be repeated.
         vault.delete(key)
         store.remove(key)
-        sessions.remove(key)
+        sessions.remove(key)?.tokens?.clear()
         try { onSignedOut(key) } finally { onAccountsChanged() }
+    }
+
+    suspend fun hasPendingRevokes(): Boolean = vault.pendingRevokes().isNotEmpty()
+
+    /** Revokes the devices of accounts signed out offline; false while some are left. Gives up on a server after 30 days. */
+    suspend fun revokePending(): Boolean {
+        var left = false
+        for (revoke in vault.pendingRevokes()) {
+            if (revoked(revoke) || clock() - revoke.since > REVOKE_RETENTION_MS) vault.dropPendingRevoke(revoke.id) else left = true
+        }
+        return !left
+    }
+
+    /** True when the server does not accept the token (any more). */
+    private suspend fun revoked(revoke: PendingRevoke): Boolean = try {
+        SyncApi(revoke.origin.toHttpUrl(), http, FixedTokenSource(revoke.token)).revokeCurrentDevice()
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        e.isAuthFailure
     }
 
     private suspend fun activate(origin: HttpUrl, token: String, remote: SyncAccount): Account {
@@ -122,12 +154,19 @@ class AccountRepository(
         lateinit var tokens: AccountTokens
         tokens = AccountTokens(key, token) { accountKey, _ ->
             scope.launch {
-                signInMutex.withLock {
-                    if (tokens.signInRequired) store.update(accountKey) { it.copy(needsSignIn = true) }
+                try {
+                    signInMutex.withLock {
+                        if (tokens.signInRequired) store.update(accountKey) { it.copy(needsSignIn = true) }
+                    }
+                } catch (e: IOException) {
+                    // Not stored (disk full): the token stays unusable, the next start finds out again.
+                    Log.w("SyncletAccounts", "could not store that an account needs a sign-in")
                 }
                 onAccountsChanged()
             }
         }
         return AccountSession(key, SyncApi(origin, http, tokens), tokens, store::get)
     }
+
+    private companion object { const val REVOKE_RETENTION_MS = 30 * 24 * 3_600_000L }
 }

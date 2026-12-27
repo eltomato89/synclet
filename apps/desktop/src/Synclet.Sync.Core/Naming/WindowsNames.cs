@@ -58,18 +58,23 @@ public static class WindowsNames
             else sb.Append(c);
         }
 
-        // Trailing dots and spaces are not allowed on Windows.
-        var end = sb.Length;
-        while (end > 0 && (sb[end - 1] == '.' || sb[end - 1] == ' ')) end--;
-        for (var i = end; i < sb.Length; i++) sb[i] = sb[i] == '.' ? FullWidthDot : '_';
-
-        var result = sb.ToString();
+        // Cut first: the cut can leave a trailing dot or space, or a reserved name.
+        var result = ReplaceTrailing(Truncate(sb.ToString(), MaxComponentLength));
         if (IsReserved(result))
         {
+            result = Truncate(result, MaxComponentLength - 1);
             var dot = result.IndexOf('.');
-            result = dot >= 0 ? result[..dot] + "_" + result[dot..] : result + "_";
+            result = ReplaceTrailing(dot >= 0 ? result[..dot] + "_" + result[dot..] : result + "_");
         }
-        return Truncate(result, MaxComponentLength);
+        return result;
+    }
+
+    /// <summary>Trailing dots and spaces are not allowed on Windows.</summary>
+    private static string ReplaceTrailing(string name)
+    {
+        var end = name.Length;
+        while (end > 0 && (name[end - 1] is '.' or ' ')) end--;
+        return name[..end] + name[end..].Replace('.', FullWidthDot).Replace(' ', '_');
     }
 
     /// <summary>
@@ -105,9 +110,14 @@ public static class WindowsNames
     {
         if (name.Length <= max) return name;
         var (stem, ext) = ConflictNames.Split(name);
-        if (ext.Length >= max) return name[..max];
-        var cut = stem[..(max - ext.Length)];
-        if (cut.Length > 0 && char.IsHighSurrogate(cut[^1])) cut = cut[..^1];
-        return cut + ext;
+        return ext.Length >= max ? Cut(name, max) : Cut(stem, max - ext.Length) + ext;
+    }
+
+    /// <summary>At most the first <paramref name="max"/> characters, without splitting a surrogate pair.</summary>
+    public static string Cut(string text, int max)
+    {
+        if (text.Length <= max) return text;
+        if (max <= 0) return "";
+        return text[..(char.IsHighSurrogate(text[max - 1]) ? max - 1 : max)];
     }
 }

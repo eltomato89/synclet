@@ -112,7 +112,7 @@ export class SharesService {
     return argon2.hash(password, { type: argon2.argon2id });
   }
 
-  async create(user: IndexUser, input: CreateShareInput): Promise<ShareLinkWire> {
+  async create(user: IndexUser & { deviceId?: string | null }, input: CreateShareInput): Promise<ShareLinkWire> {
     const itemId = parseItemId(input.itemId);
     if (!itemId) throw new SyncError('invalid_request', 'invalid itemId');
     // Any space: the item must be live and its space writable by the creator.
@@ -124,7 +124,7 @@ export class SharesService {
     const token = newToken();
     const share = await this.prisma.shareLink.create({
       data: {
-        id, ownerId: user.id, spaceId: item.spaceId, itemId: item.id, tokenHash: hashToken(token), tokenEnc: await this.auth.sealToken(token, id),
+        id, ownerId: user.id, deviceId: user.deviceId ?? null, spaceId: item.spaceId, itemId: item.id, tokenHash: hashToken(token), tokenEnc: await this.auth.sealToken(token, id),
         passwordHash: input.password ? await SharesService.hashPassword(input.password) : null,
         expiresAt: futureDate(input.expiresAt) ?? null,
         allowDownload: input.allowDownload ?? true, allowUpload: input.allowUpload ?? false,
@@ -240,12 +240,12 @@ export class SharesService {
   }
 
   /** New token; the old one stops working immediately (its hash is gone). Unlock cookies die with the old path. */
-  async rotate(user: IndexUser, id: string): Promise<ShareLinkWire> {
+  async rotate(user: IndexUser & { deviceId?: string | null }, id: string): Promise<ShareLinkWire> {
     const { share, item } = await this.ownShare(user, id);
     const token = newToken();
     const updated = await this.prisma.shareLink.update({
       where: { id: share.id },
-      data: { tokenHash: hashToken(token), tokenEnc: await this.auth.sealToken(token, share.id) },
+      data: { tokenHash: hashToken(token), tokenEnc: await this.auth.sealToken(token, share.id), deviceId: user.deviceId ?? null },
     });
     return this.toWire(updated, item, user);
   }

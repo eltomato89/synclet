@@ -20,5 +20,4 @@ class NameRulesTest {
         assertEquals(IGNORED, NameRules.check("~\$doc.docx"))
         assertNull(NameRules.check("Bericht 2026.pdf"))
     }
-    @Test fun sanitizes() = assertEquals("a_b", NameRules.sanitize("a:b"))
 }

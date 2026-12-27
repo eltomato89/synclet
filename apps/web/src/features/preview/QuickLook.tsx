@@ -168,7 +168,7 @@ export function QuickLook<E extends QuickLookEntry>(props: QuickLookProps<E>) {
 function fallbackSource(entry: QuickLookEntry): PreviewSource {
   return {
     kind: 'none', name: entry.name, size: entry.size, mime: entry.mime,
-    contentUrl: '', downloadUrl: null, thumbnailUrl: () => null, rasterSafe: false,
+    contentUrl: '', thumbnailUrl: () => null, rasterSafe: false,
   };
 }
 

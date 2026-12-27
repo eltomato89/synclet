@@ -14,10 +14,12 @@ export interface FakeIdp {
   clientSecret: string;
   /** Claims (incl. `sub`) of the user who "logs in" at the next authorize request. */
   nextClaims: Record<string, unknown>;
-  /** Tampering for negative tests: id_token `iss`/`nonce`/`aud` overrides. */
-  tamper: { iss?: string; nonce?: string; aud?: string };
+  /** Tampering for negative tests: id_token `iss`/`nonce`/`aud` overrides, or already expired. */
+  tamper: { iss?: string; nonce?: string; aud?: string; expired?: boolean };
   /** Claims served only by userinfo (not in the id_token). */
   userinfoOnly: Record<string, unknown>;
+  /** HTTP status userinfo fails with; null = it works. */
+  userinfoError: number | null;
   /** Number of discovery requests served. */
   discoveries: number;
   close(): Promise<void>;
@@ -39,7 +41,7 @@ export async function startFakeIdp(): Promise<FakeIdp> {
   const accessTokens = new Map<string, Record<string, unknown>>();
 
   const idp: FakeIdp = {
-    issuer: '', clientId: 'synclet', clientSecret: 'top-secret', nextClaims: {}, tamper: {}, userinfoOnly: {}, discoveries: 0,
+    issuer: '', clientId: 'synclet', clientSecret: 'top-secret', nextClaims: {}, tamper: {}, userinfoOnly: {}, userinfoError: null, discoveries: 0,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 
@@ -102,12 +104,13 @@ export async function startFakeIdp(): Promise<FakeIdp> {
         .setIssuer(idp.tamper.iss ?? idp.issuer)
         .setAudience(idp.tamper.aud ?? grant.clientId)
         .setSubject(String(grant.claims.sub))
-        .setIssuedAt()
-        .setExpirationTime('5m')
+        .setIssuedAt(idp.tamper.expired ? '-2h' : undefined)
+        .setExpirationTime(idp.tamper.expired ? '-1h' : '5m')
         .sign(privateKey);
       return json(res, 200, { access_token: accessToken, token_type: 'Bearer', expires_in: 300, id_token: idToken });
     }
     if (url.pathname === '/userinfo') {
+      if (idp.userinfoError) return json(res, idp.userinfoError, { error: 'temporarily_unavailable' });
       const claims = accessTokens.get((req.headers.authorization ?? '').replace(/^Bearer /, ''));
       if (!claims) return json(res, 401, { error: 'invalid_token' });
       return json(res, 200, claims);

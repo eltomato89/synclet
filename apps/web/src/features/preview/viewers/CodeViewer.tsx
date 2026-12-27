@@ -9,13 +9,13 @@ import { Loading, Sheet, TruncatedNote, usePreviewText, type ViewerProps } from 
 export function CodeViewer({ source, onUnavailable, onDownload }: ViewerProps) {
   const state = usePreviewText(source, onUnavailable);
   const text = state.status === 'ready' ? state.data.text : null;
-  const [html, setHtml] = useState<string | null>(null);
+  const [html, setHtml] = useState<{ text: string; html: string } | null>(null);
 
   useEffect(() => {
     if (text === null) return;
     let live = true;
     import('../highlight').then(
-      ({ highlight }) => { if (live) setHtml(highlight(text, source.language)); },
+      ({ highlight }) => { if (live) setHtml({ text, html: highlight(text, source.language) }); },
       () => { /* chunk failed to load: stay on plain text */ },
     );
     return () => { live = false; };
@@ -34,8 +34,8 @@ export function CodeViewer({ source, onUnavailable, onDownload }: ViewerProps) {
         <div aria-hidden className="sticky left-0 shrink-0 bg-background pr-4 pl-5 text-right text-muted-foreground/60 tabular-nums select-none">
           {Array.from({ length: Math.max(1, lines) }, (_, i) => <div key={i}>{i + 1}</div>)}
         </div>
-        {html !== null
-          ? <pre className="hljs pr-8"><code dangerouslySetInnerHTML={{ __html: html }} /></pre>
+        {html?.text === text
+          ? <pre className="hljs pr-8"><code dangerouslySetInnerHTML={{ __html: html.html }} /></pre>
           : <pre className="pr-8"><code>{text}</code></pre>}
       </div>
     </Sheet>

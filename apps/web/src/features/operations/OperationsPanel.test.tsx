@@ -1,6 +1,7 @@
 import type { SyncOperation } from '@synclet/shared';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
+import { ApiError } from '@/lib/api';
 import i18n from '@/lib/i18n';
 
 const state = { operations: [] as { op: SyncOperation; visible: boolean; conflictOpen: boolean }[], offline: false };
@@ -8,6 +9,8 @@ const cancel = vi.fn(async () => {}); const dismiss = vi.fn(); const setConflict
 vi.mock('./OperationsProvider', () => ({
   useOperations: () => ({ ...state, cancel, dismiss, setConflictOpen, resolve: vi.fn(async () => {}), start: vi.fn() }),
 }));
+const toastError = vi.hoisted(() => vi.fn());
+vi.mock('sonner', () => ({ toast: { error: toastError } }));
 const { OperationsPanel } = await import('./OperationsPanel');
 
 beforeAll(async () => { await i18n.changeLanguage('en'); });
@@ -57,4 +60,13 @@ it('a waiting operation offers "Decide"; a failed one shows its reason; offline 
   expect(setConflictOpen).toHaveBeenCalledWith('o1', true);
   expect(screen.getByText('The destination is full.')).toBeInTheDocument();
   expect(screen.getByText('Connection lost – the operation continues on the server.')).toBeInTheDocument();
+});
+
+it('says so when cancelling fails, and keeps the row', async () => {
+  cancel.mockRejectedValueOnce(new ApiError(0, 'network', 'offline'));
+  state.operations = [{ op: base, visible: true, conflictOpen: false }];
+  render(<OperationsPanel />);
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith("Couldn't cancel: No connection to the server.", expect.anything()));
+  expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
 });

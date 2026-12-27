@@ -147,6 +147,14 @@ final class RangeDownloaderTests: XCTestCase {
         XCTAssertEqual(recorder.requests[0].header("Authorization"), "Bearer syd_test")
     }
 
+    func testLargeErrorBodyIsNotKept() async throws {
+        let page = #"{"code":"boom","message":"\#(String(repeating: "x", count: 200_000))"}"#
+        _ = setHandler { _ in .response(.json(500, page)) }
+        await assertThrows(.http(status: 500, code: nil, message: nil)) {
+            _ = try await self.downloader().download(itemID: "f_1", to: self.dir.appending(path: "out"))
+        }
+    }
+
     func testEmptyFile() async throws {
         _ = setHandler { _ in .response(.data(200, Data(), headers: ["ETag": "\"v1\"", "Content-Length": "0"])) }
         let destination = dir.appending(path: "out")
@@ -188,7 +196,7 @@ final class RangeDownloaderTests: XCTestCase {
         let template = TemplateItem(parent: NSFileProviderItemIdentifier("space:personal"), name: "Notiz.txt", type: .plainText)
         let progress = Progress(totalUnitCount: 100)
         let created = try await ext.create(template: template, contents: Fixtures.tempFile("Hallo Welt"), modifiedAt: nil,
-                                           mayAlreadyExist: false, context: context, progress: progress)
+                                           context: context, progress: progress)
         XCTAssertEqual(created.name, "Notiz.txt")
         XCTAssertEqual(server.tusRequests.map(\.method), ["POST", "PATCH"])
         XCTAssertEqual(server.publishedData, Data("Hallo Welt".utf8))

@@ -1,6 +1,6 @@
 import type { SyncItem } from '@synclet/shared';
 import { ArrowDown, ArrowUp } from 'lucide-react';
-import { type PointerEvent, useRef } from 'react';
+import { type DragEvent, type PointerEvent, type ReactNode, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { formatBytes, formatDate } from '@/lib/format';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -10,6 +10,7 @@ import { type ItemActions, ItemMenuButton } from './FileActions';
 import { Thumbnail } from '@/features/preview/Thumbnail';
 import { FileIcon } from './FileIcon';
 import type { SortDir, SortKey } from './queries';
+import { useRowWindow } from './rowWindow';
 
 /** Multi-selection of a view (file browser); without it a view selects a single item. */
 export interface MultiSelect {
@@ -57,6 +58,33 @@ export function useItemPointer() {
 
 export function itemTabIndex(item: SyncItem, index: number, selectedId: string | null) {
   return item.id === selectedId || (selectedId === null && index === 0) ? 0 : -1;
+}
+
+/**
+ * Renders a view's items; of a long list only those near the visible part, plus the focused item (the
+ * first one without focus: Tab has to find it) and the one being dragged (its `dragend` must arrive).
+ */
+export function useItemWindow<T extends HTMLElement>({ items, selectedId, dnd }: Pick<ViewProps, 'items' | 'selectedId' | 'dnd'>) {
+  const [dragged, setDragged] = useState<string | null>(null);
+  const indexes = useMemo(() => new Map(items.map((item, i) => [item.id, i])), [items]);
+  const at = (id: string | null) => (id === null ? -1 : indexes.get(id) ?? -1);
+  const { ref, parts } = useRowWindow<T>(items.length, [Math.max(0, at(selectedId)), at(dragged)]);
+  return {
+    ref,
+    /** One flat list with keys bound to the items, so no row moves in the DOM (and loses focus) while scrolling. */
+    render: (item: (item: SyncItem, index: number) => ReactNode, gap: (key: string, height: number) => ReactNode): ReactNode[] =>
+      parts.flatMap((p, n) => {
+        if (!('gap' in p)) return items.slice(p.from, p.to).map((it, i) => item(it, p.from + i));
+        const next = parts[n + 1];
+        return [gap(next && 'from' in next ? `gap-${items[next.from].id}` : 'gap-end', p.gap)];
+      }),
+    drag: (item: SyncItem) => ({
+      draggable: !!dnd,
+      onDragStart: dnd ? (e: DragEvent<HTMLElement>) => { setDragged(item.id); dnd.onDragStart(item, e); } : undefined,
+      onDragEnd: dnd ? () => { setDragged(null); dnd.onDragEnd(); } : undefined,
+      ...(dnd && item.type === 'folder' ? dnd.target(item) : {}),
+    }),
+  };
 }
 
 /** Selection checkbox of a row or card: Shift-click adds a range; never takes focus from the row. */
@@ -124,6 +152,7 @@ export function FileList({ items, label, selectedId, onSelect, onOpen, actions, 
   const { t, i18n } = useTranslation();
   const locale = i18n.language;
   const pointer = useItemPointer();
+  const view = useItemWindow<HTMLTableSectionElement>({ items, selectedId, dnd });
 
   return (
     <table role="grid" aria-label={label} aria-rowcount={items.length + 1} aria-multiselectable={multi ? true : undefined} className="w-full table-fixed border-separate border-spacing-0 text-sm">
@@ -148,8 +177,8 @@ export function FileList({ items, label, selectedId, onSelect, onOpen, actions, 
           <th scope="col" className="w-12 border-b md:w-14"><span className="sr-only">{t('common.more')}</span></th>
         </tr>
       </thead>
-      <tbody>
-        {items.map((item, i) => {
+      <tbody ref={view.ref}>
+        {view.render((item, i) => {
           const selected = multi ? multi.isSelected(item.id) : item.id === selectedId;
           const size = item.type === 'folder' ? null : formatBytes(item.size, locale);
           const date = formatDate(item.modifiedAt, locale);
@@ -164,12 +193,10 @@ export function FileList({ items, label, selectedId, onSelect, onOpen, actions, 
               onPointerDown={pointer.onPointerDown}
               onClick={(e) => itemClick(item, e, pointer.isTouch(), onOpen, multi)}
               onDoubleClick={() => onOpen(item)}
-              draggable={!!dnd}
-              onDragStart={dnd ? (e) => dnd.onDragStart(item, e) : undefined}
-              onDragEnd={dnd?.onDragEnd}
-              {...(dnd && item.type === 'folder' ? dnd.target(item) : {})}
+              {...view.drag(item)}
               className={cn(
-                'group/row h-12 cursor-default outline-none select-none sm:h-11',
+                // The scroll margin keeps a row reached with the keyboard clear of the sticky header.
+                'group/row h-12 scroll-mt-9 cursor-default outline-none select-none sm:h-11',
                 '[&>td]:border-b [&>td]:border-border/70 [&>td]:transition-colors [&>td]:duration-100',
                 selected ? '[&>td]:bg-accent-soft' : 'hover:[&>td]:bg-accent/70',
                 'focus-visible:[&>td:first-child]:shadow-[inset_2px_0_0_var(--primary)]',
@@ -210,7 +237,7 @@ export function FileList({ items, label, selectedId, onSelect, onOpen, actions, 
               </td>
             </tr>
           );
-        })}
+        }, (key, height) => <tr key={key} aria-hidden style={{ height }} />)}
       </tbody>
     </table>
   );

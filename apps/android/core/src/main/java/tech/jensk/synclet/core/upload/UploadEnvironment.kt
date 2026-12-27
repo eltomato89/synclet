@@ -14,6 +14,8 @@ interface UploadEnvironment {
     fun uploader(accountKey: String): Uploader?
     /** After a successful upload: invalidate listings, notify the provider and visible views. */
     fun onUploadFinished(entry: UploadEntry, item: SyncItem)
+    /** After an upload was given up: the provider flags the document. */
+    fun onUploadFailed(entry: UploadEntry) {}
 
     interface Owner { val uploadEnvironment: UploadEnvironment }
 }

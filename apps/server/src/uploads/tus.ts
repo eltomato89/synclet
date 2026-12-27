@@ -6,7 +6,7 @@ import type { Server as TusServer, ServerOptions, Upload } from '@tus/server';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, statfs } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import type { Readable } from 'node:stream';
@@ -26,6 +26,9 @@ import { parseRootId, parseSyncId, ROOT_ID } from '../sync/sync-ids';
 export const TUS_PATH = '/api/sync/v1/uploads';
 /** Unfinished uploads older than this are refused (410) and removed by maintenance. */
 export const UPLOAD_EXPIRY_MS = 24 * 3600 * 1000;
+
+/** What `namingFunction` puts after `<user id>-`. */
+const UPLOAD_ID_SUFFIX = /^[0-9a-f]{32}$/;
 
 type TusRequest = Parameters<NonNullable<ServerOptions['onIncomingRequest']>>[0];
 type TusError = { status_code: number; body: string };
@@ -87,6 +90,20 @@ export class TusService implements OnModuleInit {
   private readonly created = new WeakMap<IncomingMessage, string>();
   readonly directory: string;
 
+  // Limits of /meta/uploads, which shares its disk with trash and versions. Plain fields: tests lower them.
+  /** Unfinished uploads per user. */
+  maxStagedCount = 500;
+  /** Declared size of all unfinished uploads per user. */
+  maxStagedBytes: number;
+  /** Free space on /meta that staged uploads leave alone. */
+  minFreeBytes = 1024 ** 3;
+  freeBytes = async (): Promise<number> => {
+    const s = await statfs(this.directory);
+    return s.bavail * s.bsize;
+  };
+  /** Accepted uploads whose info file tus may not have written yet. */
+  private readonly reserved = new Map<string, { size: number; at: number }>();
+
   constructor(
     private readonly guard: AuthGuard,
     private readonly files: FilesService,
@@ -96,6 +113,7 @@ export class TusService implements OnModuleInit {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {
     this.directory = path.join(config.metaRoot, 'uploads');
+    this.maxStagedBytes = 2 * config.maxUploadBytes;
   }
 
   async onModuleInit(): Promise<void> {
@@ -114,7 +132,9 @@ export class TusService implements OnModuleInit {
       namingFunction: (req) => `${this.caller(req).id}-${randomBytes(16).toString('hex')}`,
       onIncomingRequest: async (req, id) => {
         // Upload ids are namespaced by user; someone else's upload is indistinguishable from none.
-        if (!id.startsWith(`${this.caller(req).id}-`)) throw tusError(404, 'The file for this url was not found\n');
+        // Only ids as made by namingFunction: they become file names below `directory`.
+        const user = this.caller(req).id;
+        if (!id.startsWith(`${user}-`) || !UPLOAD_ID_SUFFIX.test(id.slice(user.length + 1))) throw tusError(404, 'The file for this url was not found\n');
         // Neither append to nor terminate an upload that is being published right now.
         if (this.finishing.has(id) && (req.method === 'PATCH' || req.method === 'DELETE')) throw tusError(423, 'Upload is being finished\n');
       },
@@ -122,6 +142,7 @@ export class TusService implements OnModuleInit {
         const raw = this.rawRequest(req);
         if (raw) this.created.set(raw, upload.id);
         const meta = await this.validateMeta(this.caller(req), upload.metadata);
+        await this.reserve(this.caller(req), upload);
         if ('itemId' in meta) return { metadata: upload.metadata };
         return { metadata: { ...upload.metadata, parentId: meta.parentId, onConflict: meta.onConflict } };
       },
@@ -181,12 +202,35 @@ export class TusService implements OnModuleInit {
       if (!reply.raw.headersSent) reply.raw.writeHead(500).end();
       else reply.raw.destroy();
     } finally {
+      if (req.method === 'DELETE' && reply.raw.statusCode === 204) this.reserved.delete((req.params as { id: string }).id);
       const id = this.published.get(req.raw);
       if (id) {
         await this.discard(id);
         this.finishing.delete(id);
       }
     }
+  }
+
+  /** Refuses (507) an upload beyond the user's staging limits or the free-space floor. */
+  private async reserve(user: AuthUser, upload: Upload): Promise<void> {
+    const size = upload.size ?? this.config.maxUploadBytes; // Upload-Defer-Length: could become this big
+    const staged = new Map<string, number>();
+    const [names, free] = await Promise.all([readdir(this.directory), this.freeBytes()]);
+    await Promise.all(names.filter((n) => n.startsWith(`${user.id}-`) && n.endsWith('.json')).map(async (n) => {
+      try {
+        const info = JSON.parse(await readFile(path.join(this.directory, n), 'utf8')) as { size?: number };
+        staged.set(n.slice(0, -'.json'.length), info.size ?? this.config.maxUploadBytes);
+      } catch { /* finished or being written right now */ }
+    }));
+    // No await from here on, so concurrent creations see each other's reservation.
+    for (const [id, r] of this.reserved) {
+      if (Date.now() - r.at > 60_000) this.reserved.delete(id);
+      else if (id.startsWith(`${user.id}-`)) staged.set(id, r.size);
+    }
+    const bytes = [...staged.values()].reduce((a, b) => a + b, 0);
+    if (staged.size >= this.maxStagedCount || bytes + size > this.maxStagedBytes) throw new InsufficientStorageError('too many unfinished uploads');
+    if (free - size < this.minFreeBytes) throw new InsufficientStorageError();
+    this.reserved.set(upload.id, { size, at: Date.now() });
   }
 
   private rawRequest(req: TusRequest): IncomingMessage | undefined {
@@ -296,6 +340,7 @@ export class TusService implements OnModuleInit {
   }
 
   private async discard(id: string): Promise<void> {
+    this.reserved.delete(id);
     await this.store.remove(id).catch((e) => this.log.warn(`cannot remove staged upload ${id}: ${(e as Error).message ?? JSON.stringify(e)}`));
     // tus may write the info file after the data file was dropped (a POST that completes the upload).
     await rm(path.join(this.directory, `${id}.json`), { force: true });

@@ -51,7 +51,7 @@ DocumentsProvider, Linux). All clients build on this document; change it only by
 | `invalid_name` | 400 | Name violates the naming rules (§4.3) |
 | `invalid_request` | 400 | Anything else malformed: parameters, body, ids, content type. `415` for `preview-text` of an unsupported type (§9.2) |
 | `cursor_expired` | 410 | Cursor older than the journal retention or ahead of the server → full re-enumeration |
-| `conflict` | 412 | `If-Match` does not match (`item` = current server state). Status 409 on trash routes (§8.4) |
+| `conflict` | 412 | `If-Match` does not match (`item` = current server state). Status 409 on trash routes (§8.4), when an item changes during a move to another space (§8.2) and when resolving an operation that is not waiting (§8.5) |
 | `precondition_required` | 428 | `If-Match` missing on `PUT /items/:id/content` |
 | `too_large` | 413 | Body above `maxUploadBytes` (a 413 from a reverse proxy with the same limit may have no JSON body; treat any 413 as too large) |
 | `range_not_satisfiable` | 416 | `Range` outside the file (`Content-Range: bytes */<size>`) |
@@ -65,7 +65,7 @@ DocumentsProvider, Linux). All clients build on this document; change it only by
 ### Insufficient storage (`507`)
 
 Every route that writes file content (upload, replace, tus completion, version restore, trash
-restore, office save) answers `507 { code: "insufficient_storage", message }` when the server's file
+restore, office save, a move to a space on another file system) answers `507 { code: "insufficient_storage", message }` when the server's file
 system reports a full disk or an exceeded disk quota (`ENOSPC` / `EDQUOT`). Nothing was changed: no
 item, version or journal entry exists for the failed write and no temporary file is left behind. A
 tus upload whose completion hits `507` stays resumable: the uploaded bytes are kept, and an empty
@@ -114,7 +114,7 @@ forward-auth), because the web page handles the login.
 5. Continue with the device registration (§2.2) using `accessToken`. The device token is the
    long-lived credential; the access token expires after 15 minutes. An app that does not need the
    refresh token afterwards should end that session with `POST /api/auth/logout` and the header
-   `Cookie: synclet_refresh=<refreshToken>` (`204`), so no unused session stays active for 30 days.
+   `Cookie: synclet_refresh=<refreshToken>` (`204`, also for an unknown token), so no unused session stays active for 30 days.
 
 | `client_id` | `redirect_uri` (exact match) |
 |---|---|
@@ -129,11 +129,13 @@ Other routes of the flow (used by the web page, listed for completeness):
   → `{ code }`. A device token is refused with `403 forbidden` (a device token can never be turned
   into a session).
 - `POST /api/auth/app/refresh` `{ refreshToken }` → same body as `/token`, with a **new** refresh
-  token. Refresh tokens rotate: re-using a spent one is treated as theft and revokes **all**
+  token. Refresh tokens rotate: re-using a spent one (more than 10 seconds after its rotation; until then
+  concurrent or repeated refreshes are answered normally) is treated as theft and revokes **all**
   sessions of the user (`401`).
 
 All `/api/auth/app/*` routes are rate-limited per client IP (`429 rate_limited` with `Retry-After`);
-password attempts additionally per IP + login name.
+password attempts additionally per IP + login name and, from networks the account has not signed in
+from before, per login name.
 
 Password login (`POST /api/auth/login` `{ login, password }` → `{ accessToken, user }`, refresh token
 as httpOnly cookie) is meant for the web app. A client may offer it as a fallback; it must then
@@ -141,7 +143,7 @@ handle `403 password_login_disabled` by switching to the browser login.
 
 ### 2.2 Device registration
 
-`POST /sync/v1/devices` (any valid token)
+`POST /sync/v1/devices` (access token; `403 forbidden` with a device token)
 Body `{ "name": "Jens's MacBook", "platform": "ios"|"android"|"macos"|"windows"|"linux"|"web", "appVersion": "1.0.0", "installationId"?: "<string ≤ 128>" }`
 (`name` 1–100, `appVersion` 1–40 characters) → `201 { device: SyncDevice, token: "syd_…", account: SyncAccount }`.
 
@@ -161,7 +163,8 @@ SyncDevice = { id: string /* uuid */, name, platform, appVersion, createdAt: str
 
 - `GET /sync/v1/devices` → `SyncDevice[]` (own, not revoked, oldest first).
 - `DELETE /sync/v1/devices/current` (device token only, else `400 invalid_request`) → `204`. Sign-out.
-- `DELETE /sync/v1/devices/:id` → `204`; `404 not_found` for unknown, revoked, foreign or
+- `DELETE /sync/v1/devices/:id` → `204`, also revokes the share links created or rotated with that
+  device's token (signing out with `current` does not); `404 not_found` for unknown, revoked, foreign or
   malformed ids.
 - `PUT /sync/v1/devices/current/push` `{ "token": "<hex>", "environment": "sandbox"|"production" }`
   → `204`. Accepted and ignored until APNs support arrives (Phase 3); clients may already send it.
@@ -172,8 +175,8 @@ removes its sync root / domain and asks the user to sign in again.
 ### 2.3 First-run setup
 
 `GET /api/setup/status` → `{ needsSetup: boolean }`. On a fresh instance the web wizard calls
-`POST /api/setup` `{ username, displayName, email?, password (10–200) }` → `201 { accessToken, user }`
-(first administrator). Clients do not use these; the conformance suite can (`SYNCLET_SETUP=1`).
+`POST /api/setup` `{ setupToken, username, displayName, email?, password (10–200) }` → `201 { accessToken, user }`
+(first administrator). `setupToken` is `SYNCLET_SETUP_TOKEN` or the code in the server log; a wrong one → `403 forbidden`. Clients do not use these; the conformance suite can (`SYNCLET_SETUP=1` with `SYNCLET_SETUP_TOKEN`).
 
 ---
 
@@ -327,7 +330,8 @@ contain them (a case-sensitive file system with `a.txt` and `A.txt`, or NFC and 
 2. In that order every item keeps its stored name while its name key is still free in the parent.
 3. The remaining items get, in rank order, the first free suffixed name:
    files `"<base> (n).<ext>"`, folders `"<name> (n)"`, n = 2, 3, … (`<base>`/`<ext>` = split at the
-   last dot that is not at position 0, so `.env` → `.env (2)`, `a.tar.gz` → `a.tar (2).gz`).
+   last dot that is not at position 0, so `.env` → `.env (2)`, `a.tar.gz` → `a.tar (2).gz`; the
+   base is shortened where the result would exceed 255 bytes).
 
 - Deterministic: depends only on the set of siblings, not on paging or request order; identical in
   `GET /items/:id`, `children`, `changes`, `search` and `recent`.
@@ -506,7 +510,8 @@ list changed. It never carries the changes themselves.
   `429 rate_limited` with `Retry-After`. One stream per signed-in account and device is enough.
 - **Proxies:** the stream must not be buffered or compressed. The bundled Caddy flushes
   immediately and does not compress `/api/*`. Outer reverse proxies work unchanged as long as their
-  upstream read timeout exceeds 25 s (see README, "Behind another reverse proxy").
+  upstream read timeout exceeds the ping interval (see `docs/configuration.md`, "Behind another
+  reverse proxy").
 
 ---
 
@@ -538,15 +543,17 @@ list changed. It never carries the changes themselves.
 
 ### 6.2 Download tokens (URLs without `Authorization`)
 
-`POST /sync/v1/items/:id/download-token?purpose=download|preview` (files; folders with `preview` only) →
+`POST /sync/v1/items/:id/download-token?purpose=download|preview[&version=<versionId>]` (files; folders with `preview` only) →
 `201 { url, token, expiresAt }`.
 
 - `download` (default): valid 60 s; `url = /api/sync/v1/items/<id>/content?download=1&dt=<token>`
   (attachment). For handing a download to a system downloader or browser.
 - `preview`: valid 6 h; `url = /api/sync/v1/items/<id>/content?dt=<token>` (inline).
-- Either kind of token is accepted by `GET /items/<id>/content`, `GET /items/<id>/thumbnail` and
-  the version content route (§10) of the **same** item; the purpose only sets the lifetime and the
-  `url` form (the server does not check the purpose on these routes).
+- Either kind of token is accepted by `GET /items/<id>/content` and `GET /items/<id>/thumbnail` of the
+  **same** item; `download=1` needs a `download` token (else `401`).
+- The version content route (§10) accepts a `download` token of the item, or a token minted with
+  `version=<versionId>` for exactly this version (`url` is then the version's content route). A token
+  with `version` is valid for nothing else.
 - The token is bound to the item id; for any other item it answers `401 unauthorized`. It is only
   accepted on those content/thumbnail/version-content routes. `url` is path-only: prefix it with the origin.
 - A folder with `purpose=download` (the default) → `400 invalid_request`; with `purpose=preview` the
@@ -587,14 +594,15 @@ uploaded with `POST /items/upload?onConflict=rename` into the same folder, named
 - → `201 SyncItem` (version 1).
 - Collision (same name key as an existing sibling, file or folder): `onConflict=fail` (default) →
   `409 name_conflict` with `item` = the existing sibling; `rename` → the first free
-  `"<base> (2).<ext>"`, `(3)`, … (folders: `"<name> (2)"`, §4.3).
+  `"<base> (2).<ext>"`, `(3)`, … (folders: `"<name> (2)"`, §4.3); a long base is
+  shortened so that the name stays within 255 bytes.
 - Unknown parent → `404`; a file as parent → `400 invalid_request`; invalid name → `400 invalid_name`;
   invalid `onConflict` → `400 invalid_request`.
 - Large files should use tus (§7); this route is fine for small files and is not resumable.
 
 ### 6.5 ZIP of several items
 
-`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots or duplicates → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards). It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
+`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots, duplicates or items inside another listed folder → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards); a user has at most 20 unused tickets, a further one replaces the oldest. It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
 
 ---
 
@@ -651,6 +659,8 @@ covered by this contract). Authentication: `Authorization: Bearer`
 - `DELETE <Location>` → `204` terminates an unfinished upload.
 - `PATCH` and `DELETE` answer `423` while the upload is being published (by a concurrent
   completing request): wait and check with `HEAD` (which is not blocked).
+- Creation answers `507 insufficient_storage` when the user has too many unfinished uploads (500, or
+  twice the maximum upload size in total) or the server's staging disk is nearly full.
 - Unfinished uploads expire after 24 h (`410`). Uploads of other users are indistinguishable from
   unknown ones (`404`). Upload ids are opaque.
 
@@ -678,7 +688,11 @@ covered by this contract). Authentication: `Authorization: Bearer`
   server moves the entry on disk (a rename, or copy + delete when the spaces are on different file
   systems); the item and every descendant **keep their ids**, versions and share links move along.
   The response carries the new `spaceId`. `/changes` reports `delete` for the subtree in the old
-  space and `upsert` for it in the new one (§5). Copying is not offered by the API.
+  space and `upsert` for it in the new one (§5). Between file systems two more answers are possible,
+  both without any change: `409 conflict` (not `412`; `item` = current state) when the item or its
+  subtree changed while it was being copied – send the request again – and `507
+  insufficient_storage` when the target's file system is full. `PATCH` never copies; copies are
+  bulk operations (§8.5).
 - `If-Match` is compared with the item's `etag` as served (§4.4); mismatch → `412 conflict` with
   `item`.
 - Name collision at the target (name key equal to a sibling other than the item itself) →
@@ -727,7 +741,7 @@ Not needed for syncing; used by the web app for multi-select (copy, move and del
 - `POST /sync/v1/operations` `{ kind: "copy" | "move" | "delete", itemIds: string[], targetId? }` → `201 Operation`. `itemIds`: 1-10 000 distinct sync ids of files/folders (no space roots → `400 invalid_request`), from any folders and spaces the caller can access; `targetId` (a folder or space root, needs write) is required for `copy`/`move` and not allowed for `delete` (`400 invalid_request`). Checked synchronously, nothing is created on failure: unknown item or no access → `404`; copy needs read on the sources, move and delete write (`403`); a folder into itself or one of its subfolders → `400 invalid_target`; a copy (or a move between file systems) larger than the free space at the target → `507 insufficient_storage`; a missing space → `503 space_unavailable`.
 - `GET /sync/v1/operations` → the caller's 50 newest operations; `?active=1` only `queued`, `running`, `waiting`.
 - `GET /sync/v1/operations/:id` → `Operation`; operations of other users → `404`.
-- `POST /sync/v1/operations/:id/resolve` `{ action: "replace" | "keepBoth" | "skip", applyToAll: boolean }` → `200 Operation`, only while `waiting` (else `409 conflict`). `applyToAll` answers every further conflict of this operation the same way. `replace` moves the existing item (file or whole folder) to the trash of its space – folders are never merged – for a copy only after the new item has been copied completely (a failed copy leaves the existing item in place), for a move first, then the item is moved. It is refused (`400 invalid_request`, `conflict.canReplace: false`) when the existing item is itself a source of the operation or a folder containing one of the operation's sources. `keepBoth` gives the new item a free name ("Report (2).docx").
+- `POST /sync/v1/operations/:id/resolve` `{ action: "replace" | "keepBoth" | "skip", applyToAll: boolean }` → `200 Operation`, only while `waiting` (else `409 conflict`). `applyToAll` answers every further conflict of this operation the same way. `replace` moves the existing item (file or whole folder) to the trash of its space – folders are never merged – for a copy only after the new item has been copied completely, for a move in one step with it; a failed copy or move leaves the existing item in place. It is refused (`400 invalid_request`, `conflict.canReplace: false`) when the existing item is itself a source of the operation or a folder containing one of the operation's sources. `keepBoth` gives the new item a free name ("Report (2).docx").
 - `POST /sync/v1/operations/:id/cancel` → `200 Operation`; idempotent, finished operations stay unchanged. A running copy stops between two files; items already done stay done.
 
 `Operation`: `{ id, kind, status, targetId, targetName, itemCount, totalItems, doneItems, totalBytes, doneBytes, conflict, results, error, createdAt, finishedAt }`. `targetId`, `targetName`, `conflict`, `error` and `finishedAt` are `null` when not applicable (`delete` has no target; `targetName` is also `null` for the personal space root).
@@ -795,9 +809,9 @@ default). When off, every route below answers `404 { code: "not_found", message:
 for a well-formed file id, and no versions are created. Id validation comes first: a malformed id or
 a folder id is `400 invalid_request` whether versions are on or off.
 
-- A version is created when the server replaces content: `PUT /content`, Office saves and version
-  restores. Edits made directly on the server's disk create no versions. The server thins out old
-  versions (newest kept densely, older ones per hour/day/week) and may cap the bytes per user.
+- A version is created when the server replaces content: `PUT /content`, a completed tus
+  replace (`itemId` + `ifMatch`, §7), Office saves and version restores. Edits made directly on the server's disk create no versions. The server thins out old
+  versions (newest kept densely, older ones per hour/day/week) and may cap the bytes per space.
 - `GET /sync/v1/items/:id/versions` → `Version[]`, newest first:
   ```ts
   Version = { id: string /* uuid */, version: number /* item version while it was current */,
@@ -809,7 +823,7 @@ a folder id is `400 invalid_request` whether versions are on or off.
   ```
 - `GET /sync/v1/items/:id/versions/:versionId/content` – always an attachment named
   `"<base> (v<n>).<ext>"`, `ETag: "v<n>"`, same Range/If-None-Match/If-Range rules as §6.1; accepts
-  the item's download token (`?dt=`).
+  a `download` token of the item or a token for this version (`?dt=`, §6.2).
 - `POST /sync/v1/items/:id/versions/:versionId/restore` → `200 SyncItem`: the current content
   becomes a version (`source: "restore"`), the version's bytes become current with `version + 1`
   and the same id; reported as `upsert` in `/changes`. The restored version stays in the list.
@@ -921,7 +935,9 @@ Still accepted for older clients; new clients should use the primary form.
 against a **live** server. Every test creates its data below one top-level folder
 `contract-<random>`, which the suite deletes at the end (and removes from the trash); the suite
 also revokes the device it registered and logs out the sessions it opened. It never touches
-anything else of the account, with one exception: with an administrator's web token the spaces test
+anything else of the account, with two exceptions: the test of `DELETE /trash` empties the personal
+trash, but only on an account the suite created itself (`SYNCLET_SETUP=1` on a fresh instance) or
+with `SYNCLET_CONTRACT_DESTRUCTIVE=1`; and with an administrator's web token the spaces test
 creates and finally removes a team folder `contract-team-<random>` (the empty folder stays on the
 server's disk, see the suite's README).
 
@@ -931,7 +947,7 @@ SYNCLET_URL=http://localhost:8080 SYNCLET_USER=admin SYNCLET_PASSWORD=… pnpm t
 # or with a token (device token or web access token)
 SYNCLET_URL=… SYNCLET_TOKEN=syd_… pnpm test:contract
 # against a fresh instance: creates the first administrator
-SYNCLET_URL=… SYNCLET_SETUP=1 [SYNCLET_USER=… SYNCLET_PASSWORD=…] pnpm test:contract
+SYNCLET_URL=… SYNCLET_SETUP=1 SYNCLET_SETUP_TOKEN=… [SYNCLET_USER=… SYNCLET_PASSWORD=…] pnpm test:contract
 # against a newer server that adds response fields: allow undocumented fields
 SYNCLET_CONTRACT_LENIENT=1 SYNCLET_URL=… SYNCLET_TOKEN=… pnpm test:contract
 # lint the OpenAPI description

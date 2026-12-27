@@ -69,6 +69,46 @@ class UploadQueueTest {
         assertTrue(File(tmp.root, "uploads").list()!!.any { it.startsWith("queue.json.corrupt-") })
     }
 
+    @Test fun anUnusableQueueFileNeverCostsTheCopies() = runBlocking {
+        for (broken in listOf("{\"v\":1,\"entries\":[{", "{\"v\":2,\"entries\":[]}")) {
+            val dir = File(tmp.root, "uploads").apply { deleteRecursively(); mkdirs() }
+            File(dir, "queue.json").writeText(broken)
+            File(dir, "one").writeText("1"); File(dir, "two").writeText("2")
+            queue().run { load(); prune() }
+            now += 24 * 3_600_000L + 1
+            queue().run { load(); prune() }                   // nor at the next start
+            assertEquals(broken, "1", File(dir, "one").readText())
+            assertEquals(broken, "2", File(dir, "two").readText())
+
+            now += 30 * 24 * 3_600_000L                       // nobody came back for them
+            queue().run { load(); prune() }
+            assertEquals(listOf("queue.json"), dir.list()!!.toList())
+        }
+    }
+
+    @Test fun readableEntriesOfAnUnusableQueueFileAreListedAsFailed() = runBlocking {
+        val dir = File(tmp.root, "uploads").apply { mkdirs() }
+        fun entry(id: String, status: String) = """{"id":"$id","accountKey":"k","parentId":"root","name":"$id.txt","size":1,"status":"$status","createdAt":1}"""
+        File(dir, "queue.json").writeText("""{"v":2,"entries":[${entry("one", "waiting")},${entry("gone", "waiting")},${entry("two", "done")},{"id":7},"x"]}""")
+        File(dir, "one").writeText("1")
+        queue().load()
+        val again = queue(); again.load()                     // persisted
+        val e = again.entries.value.single()
+        assertEquals("one", e.id)
+        assertEquals(UploadStatus.FAILED, e.status)
+        again.retry("one")
+        assertEquals("one", again.claimNext("k")!!.id)
+    }
+
+    @Test fun anUnreadableQueueFileIsLeftAlone() = runBlocking {
+        val dir = File(tmp.root, "uploads").apply { mkdirs() }
+        val file = File(dir, "queue.json").apply { mkdirs() }   // reading fails with an IOException
+        File(dir, "one").writeText("1")
+        try { queue().load(); org.junit.Assert.fail() } catch (e: java.io.IOException) { }
+        assertTrue(file.exists())
+        assertTrue(File(dir, "one").exists())
+    }
+
     @Test fun unknownFailureOfANewerClientDecodesAsNull() = runBlocking {
         File(tmp.root, "uploads").mkdirs()
         File(tmp.root, "uploads/queue.json").writeText(
@@ -89,6 +129,38 @@ class UploadQueueTest {
         assertEquals(a.id, q.claimNext("k")!!.id)          // still UPLOADING (worker died) → claimed again
         q.markDone(a.id, item(F1), null)
         assertEquals("b", q.claimNext("k")!!.name)
+    }
+
+    @Test fun aBackedOffEntryIsSkippedUntilItsTime() = runBlocking {
+        val q = queue()
+        val a = q.enqueueCreate("k", "root", "", "a", source("a")); now++
+        val b = q.enqueueCreate("k", "root", "", "b", source("b"))
+        q.claimNext("k"); q.markRetry(a.id, "500", backOff = true)
+        assertEquals(b.id, q.claimNext("k")!!.id)
+        q.markDone(b.id, item(F1), null)
+        assertNull(q.claimNext("k"))
+        assertEquals(30_000L, q.nextAttemptIn("k"))
+        now += 30_000L
+        assertNull(q.nextAttemptIn("k"))
+        assertEquals(a.id, q.claimNext("k")!!.id)
+        q.markRetry(a.id, "500", backOff = true)
+        assertEquals(60_000L, q.nextAttemptIn("k"))
+        q.retry(a.id)                                         // the user does not want to wait
+        assertEquals(a.id, q.claimNext("k")!!.id)
+        q.markRetry(a.id, "500", backOff = true)
+        now -= 365 * 24 * 3_600_000L                          // clock set back: not stuck for a year
+        assertEquals(a.id, q.claimNext("k")!!.id)
+    }
+
+    @Test fun anEditWaitsForABackedOffEarlierOneOfTheSameFile() = runBlocking {
+        val q = queue()
+        val first = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.claimNext("k"); now++
+        q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, first.id)
+        q.markRetry(first.id, "500", backOff = true)
+        assertNull(q.claimNext("k"))
+        now += 30_000L
+        assertEquals(first.id, q.claimNext("k")!!.id)
     }
 
     @Test fun waitingReplaceIsCoalesced() = runBlocking {
@@ -113,6 +185,32 @@ class UploadQueueTest {
         assertEquals(first.id, second.chainAfter)
         assertEquals("one", q.copyFile(first.id).readText())
         assertEquals("two", q.copyFile(second.id).readText())
+    }
+
+    @Test fun aFailedEditIsCurrentUntilALaterOneIsOnTheServer() = runBlocking {
+        val q = queue()
+        val first = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.claimNext("k")
+        // Started before the first one failed, so it is an upload of its own.
+        val second = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, first.id)
+        q.markFailed(first.id, UploadFailure.READ_ONLY, null)
+        assertEquals(second.id, q.pendingReplace("k", F1)!!.id)
+        q.claimNext("k")
+        q.markDone(second.id, item(F1, version = 4), null)
+        assertNull(q.pendingReplace("k", F1))
+        now += 24 * 3_600_000L + 1
+        q.prune()                                             // the finished one is forgotten
+        assertNull(q.pendingReplace("k", F1))
+        assertEquals("one", q.copyFile(first.id).readText())  // still there for the user
+    }
+
+    @Test fun anEditNotBasedOnAFailedOneDoesNotReplaceIt() = runBlocking {
+        val q = queue()
+        val failed = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.markFailed(failed.id, UploadFailure.READ_ONLY, null)
+        q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, null)
+        assertEquals(2, q.entries.value.size)
+        assertEquals("one", q.copyFile(failed.id).readText())
     }
 
     @Test fun markDoneRecordsResultAndDeletesTheCopy() = runBlocking {

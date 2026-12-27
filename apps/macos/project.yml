@@ -5,7 +5,7 @@ options:
   deploymentTarget:
     macOS: "26.0"
 packages:
-  # Shared core with the later iOS app (Sync API client, credentials, accounts,
+  # Shared core with the iOS app (Sync API client, credentials, accounts,
   # File Provider base class). Not changed from this project.
   SyncletKit:
     path: ../apple/SyncletKit
@@ -13,8 +13,8 @@ settings:
   base:
     DEVELOPMENT_TEAM: JC32M95WLZ
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: "0.1.10"
+    CURRENT_PROJECT_VERSION: 2
     SWIFT_VERSION: "6.0"
     ENABLE_HARDENED_RUNTIME: true
     LOCALIZATION_PREFERS_STRING_CATALOGS: true
@@ -68,8 +68,6 @@ targets:
     platform: macOS
     sources:
       - SyncletFileProvider
-      # Written by the extension, read by the app ("Letzte Probleme").
-      - Synclet/Core/ErrorLog.swift
     dependencies:
       - package: SyncletKit
     info:

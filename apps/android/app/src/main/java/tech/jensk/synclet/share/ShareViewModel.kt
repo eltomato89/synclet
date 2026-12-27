@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.core.account.AccountSession
 import tech.jensk.synclet.core.account.ShareTarget
+import tech.jensk.synclet.core.upload.EnqueueResult
 
 class ShareViewModel(
     val accounts: List<Account>,
@@ -19,12 +20,14 @@ class ShareViewModel(
     lastTarget: ShareTarget?,
     private val sessionOf: (String) -> AccountSession?,
     private val personalName: String,
-    private val upload: suspend (ShareTarget) -> Int,
+    private val upload: suspend (ShareTarget) -> EnqueueResult<String>,
     private val remember: suspend (ShareTarget) -> Unit,
 ) : ViewModel() {
     data class State(
         val account: Account? = null, val target: ShareTarget? = null, val checking: Boolean = false,
         val busy: Boolean = false, val done: Int? = null, val error: Throwable? = null, val needsAccount: Boolean = false,
+        /** Files queued so far, and the names of those that could not be; the card stays open while there are any. */
+        val queued: Int = 0, val failed: List<String> = emptyList(),
     )
 
     private val mutable = MutableStateFlow(State())
@@ -70,9 +73,11 @@ class ShareViewModel(
         val target = mutable.value.target ?: return@launch
         mutable.update { it.copy(busy = true, error = null) }
         try {
-            val n = upload(target)
-            remember(target)
-            mutable.update { it.copy(busy = false, done = n) }
+            val result = upload(target)
+            val queued = mutable.value.queued + result.queued
+            mutable.update { it.copy(queued = queued, failed = result.failed) }
+            if (result.queued > 0) remember(target)
+            mutable.update { it.copy(busy = false, done = queued.takeIf { result.failed.isEmpty() }) }
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             mutable.update { it.copy(busy = false, error = e) }
         }

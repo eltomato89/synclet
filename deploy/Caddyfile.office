@@ -6,6 +6,14 @@
 		max_size 0
 	}
 
+	# Welcome, example and admin pages: 404 unless SYNCLET_OFFICE_WELCOME=on (prefix match, as below
+	# /documentserver in the Caddyfile). `respond` runs before `reverse_proxy` in Caddy's order.
+	@office_extras {
+		path /welcome* /example* /admin*
+		expression `"{$SYNCLET_OFFICE_WELCOME:}" != "on"`
+	}
+	respond @office_extras 404
+
 	reverse_proxy office:80 {
 		# Document Server builds absolute URLs from X-Forwarded-Host/-Proto. X-Forwarded-Proto is
 		# Caddy's default: the connection's scheme, or the value sent by a proxy in

@@ -200,6 +200,38 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Empty(_engine.UnsyncedLocalPaths());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)] // the folder was never opened
+    public void Remote_delete_leaves_a_link_and_what_is_behind_it(bool opened)
+    {
+        var folder = Add(Folder("d1", Root, "Docs"));
+        Add(File("f1", "d1", "a.txt"));
+        Start();
+        if (opened) Open("d1");
+        _fs.UserLink($"{Top}/Docs/link", "desktop.ini", "secret.txt");
+
+        _engine.OnRemoteChanged([new ItemChange(folder, null)]);
+
+        Assert.NotNull(_fs.Find($"{Top}/Docs/link/desktop.ini")); // an ignored name, deleted inside the sync root
+        Assert.NotNull(_fs.Find($"{Top}/Docs/link/secret.txt"));
+        Assert.Null(_fs.Find($"{Top}/Docs/a.txt"));
+        Assert.Null(_state.GetByItem("d1"));
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
+    public void Remote_item_with_the_name_of_a_link_gets_another_name()
+    {
+        Start();
+        _fs.UserLink($"{Top}/Docs", "secret.txt");
+        var folder = Add(Folder("d1", Root, "Docs"));
+
+        _engine.OnRemoteChanged([new ItemChange(null, folder)]);
+
+        Assert.Equal($"{Top}/Docs (d1)", _state.GetByItem("d1")!.Path);
+    }
+
     [Fact]
     public void Remote_delete_of_dirty_file_keeps_and_reuploads()
     {
@@ -505,10 +537,43 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Equal(6, attempts);
         Assert.Equal("f1", Assert.Single(_applyFailures).ItemId);
         Assert.Equal(new[] { 2, 4, 8, 30, 60 }.Select(s => TimeSpan.FromSeconds(s)), deferred);
-        Assert.Empty(_state.Retries());
-        _time.Advance(TimeSpan.FromMinutes(10));
-        Assert.Equal(6, attempts);
+        Assert.Equal(["f1"], _state.Retries()); // told, but not forgotten
+        for (var i = 0; i < 10; i++) _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(16, attempts);
+        Assert.Single(_applyFailures); // told once
         Assert.NotNull(_fs.Find($"{Top}/offen.txt")); // nothing local is lost
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void New_version_of_a_file_open_for_long_is_applied_once_it_closes(bool restart)
+    {
+        var file = Add(File("f1", Root, "offen.docx"));
+        Start();
+        _expectApplyFailures = true;
+        _fs.ReadText($"{Top}/offen.docx");
+        var open = true;
+        _ph.FailCall = call => open && call.StartsWith("Update", StringComparison.Ordinal) ? new IOException("open in Word") : null;
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Version = 2 }))]);
+        for (var i = 0; i < 60; i++) _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Single(_applyFailures);
+        Assert.Equal(1, _state.GetByItem("f1")!.SyncedVersion);
+
+        open = false;
+        if (restart)
+        {
+            _engine.Dispose();
+            using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+            restarted.RefreshSpaces();
+            _time.Advance(TimeSpan.FromSeconds(2));
+        }
+        else _time.Advance(TimeSpan.FromMinutes(1));
+
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/offen.docx"));
+        Assert.Empty(_state.Retries());
     }
 
     [Fact]
@@ -553,6 +618,28 @@ public sealed class PlaceholderEngineTests : IDisposable
             Assert.Equal("tr", _fs.Find("Team")!.PlaceholderId);
             Assert.Empty(_state.Retries());
         }
+    }
+
+    [Fact]
+    public void Edit_that_keeps_time_and_size_survives_remote_changes()
+    {
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        var path = $"{Top}/a.txt";
+        Assert.Equal("f1 v1", _fs.ReadText(path));
+        _fs.Find(path)!.Size = 5;
+        _fs.UserWriteKeepingStamps(path, "local");
+
+        var newer = file with { Version = 2, Size = 9, ContentEtag = "v2" };
+        _view.Items["f1"] = newer;
+        _engine.OnRemoteChanged([new ItemChange(file, newer)]);
+        Assert.Equal("local", _fs.ReadText(path));
+        Assert.Equal(1, _state.GetByItem("f1")!.SyncedVersion);
+
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(newer, null)]);
+        Assert.Equal("local", _fs.ReadText(path));
+        Assert.Equal([path], _engine.UnsyncedLocalPaths());
     }
 
     [Fact]
@@ -664,6 +751,44 @@ public sealed class PlaceholderEngineTests : IDisposable
         Start();
 
         Assert.Equal($"{Top}/{new string('X', 241)} (abcdef).TXT", _state.GetByItem("zz-abcdef")!.Path);
+    }
+
+    [Theory]
+    [InlineData("../evil.txt")]
+    [InlineData("..\\..\\evil.txt")]
+    [InlineData("..")]
+    [InlineData("C:\\Windows\\evil.txt")]
+    [InlineData("/etc/evil.txt")]
+    public void Hostile_server_names_stay_inside_their_folder(string name)
+    {
+        Start();
+        var file = Add(File("f1", Root, "ok.txt"));
+
+        _engine.OnRemoteChanged([new ItemChange(null, file)]);
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Name = name }))]); // renamed to it
+        _engine.OnRemoteChanged([new ItemChange(null, Add(File("f2-abcdef", Root, name)))]); // and created with it
+
+        foreach (var id in new[] { "f1", "f2-abcdef" })
+        {
+            var entry = _state.GetByItem(id)!;
+            Assert.Equal($"{Top}/{entry.LocalName}", entry.Path);
+            Assert.DoesNotContain(entry.LocalName, c => c is '/' or '\\' or ':');
+            Assert.False(entry.LocalName is "." or "..");
+            Assert.Equal(id, _fs.Find(entry.Path)!.PlaceholderId);
+        }
+    }
+
+    [Fact]
+    public void Suffixed_name_with_a_long_extension_stays_within_the_limit()
+    {
+        var name = "a." + new string('x', 250);
+        Add(File("first", Root, name));
+        Add(File("zz-abcdef", Root, name.ToUpperInvariant()));
+        Start();
+
+        var local = _state.GetByItem("zz-abcdef")!.LocalName;
+        Assert.InRange(local.Length, 1, 255);
+        Assert.StartsWith(" (abcdef).XXX", local);
     }
 
     [Fact]
@@ -931,6 +1056,21 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Equal($"{Top}/plan.txt", _state.GetByItem(lower.Id)!.Path);
         Assert.Equal(lower.Id, _fs.Find($"{Top}/plan.txt")!.PlaceholderId);
         Assert.Single(_fs.GetChildren(Top));
+    }
+
+    [Fact]
+    public void Suffix_that_cut_a_long_extension_goes_away_too()
+    {
+        var name = "a." + new string('x', 253);
+        var upper = Add(File("id-aaaaaa", Root, name.ToUpperInvariant()));
+        var lower = Add(File("id-bbbbbb", Root, name));
+        Start();
+        Assert.NotEqual($"{Top}/{name}", _state.GetByItem(lower.Id)!.Path);
+
+        _view.Items.Remove(upper.Id);
+        _engine.OnRemoteChanged([new ItemChange(upper, null)]);
+
+        Assert.Equal($"{Top}/{name}", _state.GetByItem(lower.Id)!.Path);
     }
 
     [Fact]

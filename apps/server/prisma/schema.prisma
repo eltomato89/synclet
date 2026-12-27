@@ -44,6 +44,7 @@ model ServerConfig {
 model User {
   id               String        @id @default(uuid()) @db.Uuid
   /// Folder name below the data root.
+  /// Also unique regardless of case (raw SQL index User_username_lower_key).
   username         String        @unique
   email            String?       @unique
   displayName      String
@@ -51,6 +52,8 @@ model User {
   disabledAt       DateTime?
   /// Last successful login (password, OIDC, forward-auth, app login).
   lastLoginAt      DateTime?
+  /// Part of every access and download token; increasing it ends all tokens handed out before.
+  tokenEpoch       Int           @default(0)
   createdAt        DateTime      @default(now())
   updatedAt        DateTime      @updatedAt
   identities       Identity[]
@@ -165,16 +168,21 @@ model Session {
   /// Why the session ended. Refresh-token reuse detection applies only to `rotated` (and to
   /// legacy rows revoked before this column existed, which have none).
   revokedReason SessionRevokeReason?
+  /// First session of the login this one descends from by rotation (null = this one is the first).
+  familyId      String?              @db.Uuid
   userAgent     String?
   createdAt     DateTime             @default(now())
 
   @@index([userId])
+  @@index([familyId])
 }
 
 enum SessionRevokeReason {
   rotated
   admin
   logout
+  /// Ended because another, already rotated token of the user was presented.
+  reuse
 }
 
 model SyncDevice {
@@ -288,7 +296,7 @@ model DerivativeJob {
   status    JobStatus      @default(pending)
   attempts  Int            @default(0)
   lastError String?
-  /// e.g. { "sizes": [256, 1024], "poster": true, "width": 4032, "height": 3024 }
+  /// e.g. { "sizes": [256, 1024], "width": 4032, "height": 3024 }
   meta      Json?
   lockedAt  DateTime?
   updatedAt DateTime       @updatedAt
@@ -320,6 +328,8 @@ model ShareLink {
   /// User who created the link.
   ownerId       String    @db.Uuid
   owner         User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  /// Device whose token created or last rotated the link (null = web session): revoked with the device.
+  deviceId      String?   @db.Uuid
   /// Space of the shared item.
   spaceId       String    @db.Uuid
   passwordHash  String?
@@ -332,6 +342,7 @@ model ShareLink {
 
   @@index([ownerId])
   @@index([itemId])
+  @@index([deviceId])
 }
 
 enum VersionSource {

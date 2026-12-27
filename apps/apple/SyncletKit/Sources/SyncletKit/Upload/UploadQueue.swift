@@ -1,6 +1,14 @@
 import Foundation
 
-public enum UploadStatus: String, Codable, Sendable, Hashable { case waiting, uploading, done, failed }
+public enum UploadStatus: String, Codable, Sendable, Hashable {
+    case waiting, uploading, done, failed
+
+    /// Unknown values decode as ``failed``: the entry stays visible and can be retried.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = UploadStatus(rawValue: raw) ?? .failed
+    }
+}
 
 public enum UploadFailure: String, Codable, Sendable, Hashable {
     case insufficientStorage, targetGone, signedOut, tooLarge, invalidName, network, sourceUnreadable, other
@@ -38,18 +46,25 @@ public struct UploadEntry: Codable, Sendable, Hashable, Identifiable {
     /// Until when the owner's claim holds; it renews it while the upload makes progress.
     /// An `uploading` entry with an expired lease may be taken over (its process died).
     public var leaseUntil: Date?
+    /// A request that publishes the file was sent and its answer is not known (yet): before the
+    /// upload starts over, the target folder is searched for the published file.
+    public var maybePublished: Bool?
+    /// Content modification time of the source file (`nil`: entry of an earlier build).
+    public var modifiedAt: Date?
+    /// Tries in a row that ended without a connection; they only lengthen the backoff.
+    public var offlineAttempts: Int?
 
     public init(id: String = UUID().uuidString, accountKey: String, parentId: String, parentName: String,
                 name: String, size: Int64, status: UploadStatus = .waiting, failure: UploadFailure? = nil,
                 failureMessage: String? = nil, attempts: Int = 0, nextAttemptAt: Date? = nil, tusURL: URL? = nil,
                 tusOffset: Int64 = 0, itemId: String? = nil, createdAt: Date = Date(), finishedAt: Date? = nil,
-                owner: String? = nil, leaseUntil: Date? = nil) {
+                owner: String? = nil, leaseUntil: Date? = nil, modifiedAt: Date? = nil) {
         self.id = id; self.accountKey = accountKey; self.parentId = parentId; self.parentName = parentName
         self.name = name; self.size = size; self.status = status; self.failure = failure
         self.failureMessage = failureMessage; self.attempts = attempts; self.nextAttemptAt = nextAttemptAt
         self.tusURL = tusURL; self.tusOffset = tusOffset; self.itemId = itemId
         self.createdAt = createdAt; self.finishedAt = finishedAt
-        self.owner = owner; self.leaseUntil = leaseUntil
+        self.owner = owner; self.leaseUntil = leaseUntil; self.modifiedAt = modifiedAt
     }
 }
 
@@ -59,10 +74,13 @@ public struct UploadEntry: Codable, Sendable, Hashable, Identifiable {
 /// <dir>/queue.json    {"v":1,"entries":[…]}  atomic writes under flock(LOCK_EX) on queue.lock
 /// <dir>/queue.lock
 /// <dir>/files/<id>    private copy of the source
+/// <dir>/staging/<id>/ a copy being made; removed after 24 h if its process died
 /// ```
 ///
-/// Reads take `LOCK_SH`. A corrupt file or an unknown version is moved to
-/// `queue.json.corrupt-<timestamp>` and the queue starts empty.
+/// Reads take `LOCK_SH`. A corrupt file is moved to `queue.json.corrupt-<timestamp>` and the
+/// queue starts empty; when only some entries are damaged, a copy goes there and the others
+/// stay. While such a file exists, copies no entry refers to are kept: they may be the only
+/// ones left. A file of a newer version is left alone (the queue is unavailable until then).
 public final class UploadQueue: Sendable {
     public static let currentVersion = 1
     static let doneRetention: TimeInterval = 24 * 3600
@@ -99,27 +117,27 @@ public final class UploadQueue: Sendable {
     public func enqueue(source: URL, name: String, accountKey: String, parentId: String, parentName: String) throws -> UploadEntry {
         let fm = FileManager.default
         let id = UUID().uuidString
-        let staged = stagingDirectory.appending(path: AccountStore.safeComponent(id), directoryHint: .notDirectory)
         let dest = fileURL(for: id)
         // The (possibly multi-GB, cross-volume) copy runs outside the lock into staging, which
         // prune only touches when stale; just the cheap move + append happens under the lock.
+        let staged = try stage(source, id: id)
         do {
-            try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
-            try fm.copyItem(at: source, to: staged)
-            let size = (try fm.attributesOfItem(atPath: staged.path)[.size] as? NSNumber)?.int64Value ?? 0
+            let info = try TransferEngine.fileInfo(staged) // the copy keeps the source's modification time
             return try locked(exclusive: true) {
                 var entries = try loadSettingAside()
                 try fm.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
                 try fm.moveItem(at: staged, to: dest)
+                try? fm.removeItem(at: staged.deletingLastPathComponent())
                 let entry = UploadEntry(id: id, accountKey: accountKey, parentId: parentId, parentName: parentName,
-                                        name: name, size: size,
-                                        createdAt: Date(timeIntervalSince1970: (now().timeIntervalSince1970 * 1000).rounded() / 1000))
+                                        name: name, size: info.size,
+                                        createdAt: Date(timeIntervalSince1970: (now().timeIntervalSince1970 * 1000).rounded() / 1000),
+                                        modifiedAt: info.mtime)
                 entries.append(entry)
                 do { try write(entries) } catch { try? fm.removeItem(at: dest); throw error }
                 return entry
             }
         } catch {
-            try? fm.removeItem(at: staged)
+            try? fm.removeItem(at: staged.deletingLastPathComponent())
             throw error
         }
     }
@@ -170,7 +188,7 @@ public final class UploadQueue: Sendable {
         update(id: id) { e in
             guard e.status == .failed else { return }
             e.status = .waiting; e.attempts = 0; e.failure = nil; e.failureMessage = nil; e.nextAttemptAt = nil
-            e.owner = nil; e.leaseUntil = nil
+            e.owner = nil; e.leaseUntil = nil; e.offlineAttempts = nil
         }
     }
 
@@ -182,6 +200,18 @@ public final class UploadQueue: Sendable {
         removeWhere { $0.accountKey == accountKey }
     }
 
+    /// Copies the files of the account's unfinished uploads into `folder` (before a sign-out,
+    /// which removes them). Throws when that is not possible for all of them.
+    public func copyUnfinished(accountKey: String, into folder: PreservedFolder) throws {
+        try locked(exclusive: true) {
+            for entry in try loadSettingAside() where entry.accountKey == accountKey && entry.status != .done {
+                let copy = fileURL(for: entry.id)
+                guard FileManager.default.fileExists(atPath: copy.path) else { continue }
+                try folder.add(copy, path: [entry.name])
+            }
+        }
+    }
+
     public func prune() {
         _ = try? locked(exclusive: true) {
             var entries = try loadSettingAside()
@@ -190,6 +220,22 @@ public final class UploadQueue: Sendable {
     }
 
     // MARK: Internals
+
+    /// Copies `source` into its own folder in staging. The copy keeps the source's modification
+    /// time; the folder has the time of the staging, which ``pruneLocked(_:)`` goes by.
+    func stage(_ source: URL, id: String) throws -> URL {
+        let fm = FileManager.default
+        let folder = stagingDirectory.appending(path: AccountStore.safeComponent(id), directoryHint: .isDirectory)
+        let staged = folder.appending(path: "copy", directoryHint: .notDirectory)
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.copyItem(at: source, to: staged)
+            return staged
+        } catch {
+            try? fm.removeItem(at: folder)
+            throw error
+        }
+    }
 
     private var stagingDirectory: URL { directory.appending(path: "staging", directoryHint: .isDirectory) }
     static let stagingMaxAge: TimeInterval = 24 * 3600
@@ -216,6 +262,7 @@ public final class UploadQueue: Sendable {
     private func pruneLocked(_ entries: inout [UploadEntry]) {
         let fm = FileManager.default
         let cutoff = now().addingTimeInterval(-Self.doneRetention)
+        let finished = Set(entries.filter { $0.status == .done }.map { AccountStore.safeComponent($0.id) })
         let before = entries.count
         entries.removeAll { $0.status == .done && ($0.finishedAt ?? $0.createdAt) < cutoff }
         if entries.count != before { try? write(entries) }
@@ -226,12 +273,24 @@ public final class UploadQueue: Sendable {
             if modified < staleBefore { try? fm.removeItem(at: url) }
         }
         let keep = Set(entries.filter { $0.status != .done }.map { AccountStore.safeComponent($0.id) })
-        for name in (try? fm.contentsOfDirectory(atPath: filesDirectory.path)) ?? [] where !keep.contains(name) {
+        let keepUnknown = mayHaveLostEntries
+        for name in (try? fm.contentsOfDirectory(atPath: filesDirectory.path)) ?? []
+        where !keep.contains(name) && (!keepUnknown || finished.contains(name)) {
             try? fm.removeItem(at: filesDirectory.appending(path: name, directoryHint: .notDirectory))
         }
     }
 
-    private enum Loaded { case entries([UploadEntry]), corrupt, unavailable }
+    private static let setAsidePrefix = "queue.json.corrupt-"
+
+    /// A queue file was set aside at some time (or that cannot be told): files without an
+    /// entry may belong to entries that were lost with it.
+    private var mayHaveLostEntries: Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return true }
+        return names.contains { $0.hasPrefix(Self.setAsidePrefix) }
+    }
+
+    /// `damaged`: the entries that could be decoded, of a file with others that could not.
+    private enum Loaded { case entries([UploadEntry]), damaged([UploadEntry]), corrupt, unavailable }
 
     private struct QueueUnavailable: Error {}
 
@@ -239,31 +298,44 @@ public final class UploadQueue: Sendable {
         guard FileManager.default.fileExists(atPath: queueURL.path) else { return .entries([]) }
         // A read error (permissions, data protection, EMFILE, EIO) is transient: never treat it as corruption.
         guard let data = try? Data(contentsOf: queueURL) else { return .unavailable }
-        guard let file = try? Self.decoder.decode(QueueFile.self, from: data), file.v == Self.currentVersion else { return .corrupt }
-        return .entries(file.entries)
+        guard let version = try? Self.decoder.decode(QueueVersion.self, from: data).v else { return .corrupt }
+        // Written by a newer app; that one can still read it.
+        guard version <= Self.currentVersion else { return .unavailable }
+        guard let file = try? Self.decoder.decode(LenientQueueFile.self, from: data) else { return .corrupt }
+        let entries = file.entries.compactMap(\.entry)
+        return entries.count == file.entries.count ? .entries(entries) : .damaged(entries)
     }
 
-    /// Caller holds the exclusive lock. Throws when the file exists but cannot be read right now.
+    /// Caller holds the exclusive lock. Throws when the file exists but cannot be read right
+    /// now, or cannot be set aside (it must not be overwritten then).
     private func loadSettingAside() throws -> [UploadEntry] {
         switch load() {
         case .entries(let e): return e
         case .unavailable:
             Log.transfer.error("upload queue unreadable right now; left untouched")
             throw QueueUnavailable()
+        case .damaged(let e):
+            try FileManager.default.copyItem(at: queueURL, to: setAsideURL())
+            try write(e)
+            Log.transfer.error("upload queue has damaged entries; original set aside")
+            return e
         case .corrupt:
-            let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
-            let target = directory.appending(path: "queue.json.corrupt-\(stamp)-\(UUID().uuidString.prefix(8))")
-            try? FileManager.default.moveItem(at: queueURL, to: target)
+            try FileManager.default.moveItem(at: queueURL, to: setAsideURL())
             Log.transfer.error("upload queue corrupt; set aside")
             return []
         }
+    }
+
+    private func setAsideURL() -> URL {
+        let stamp = ISO8601DateFormatter().string(from: now()).replacingOccurrences(of: ":", with: "-")
+        return directory.appending(path: "\(Self.setAsidePrefix)\(stamp)-\(UUID().uuidString.prefix(8))")
     }
 
     private func readEntries() -> [UploadEntry] {
         let shared = try? locked(exclusive: false) { load() }
         switch shared {
         case .entries(let e): return e
-        case .corrupt: return (try? locked(exclusive: true) { try loadSettingAside() }) ?? []
+        case .damaged, .corrupt: return (try? locked(exclusive: true) { try loadSettingAside() }) ?? []
         case .unavailable, nil: return []
         }
     }
@@ -286,6 +358,15 @@ public final class UploadQueue: Sendable {
     }
 
     private struct QueueFile: Codable { var v: Int; var entries: [UploadEntry] }
+    private struct QueueVersion: Decodable { var v: Int }
+
+    private struct LenientQueueFile: Decodable {
+        struct Entry: Decodable {
+            var entry: UploadEntry?
+            init(from decoder: Decoder) throws { entry = try? UploadEntry(from: decoder) }
+        }
+        var entries: [Entry]
+    }
 
     private static func formatter() -> ISO8601DateFormatter {
         let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return f

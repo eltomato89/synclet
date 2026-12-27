@@ -33,7 +33,7 @@ function TreeNode({ node, depth, ctx, space }: { node: Target; depth: number; ct
   // A moved folder can't be a target, and its subtree is never shown (descendants are invalid too).
   const self = ctx.blocked.has(node.id);
   const open = ctx.expanded.has(node.id) && !self;
-  const { data: children, isPending } = useSubfolders(node.id, open);
+  const { data: children, isError, isFetching, refetch } = useSubfolders(node.id, open);
   const selected = ctx.target?.id === node.id;
   const current = node.id === ctx.currentParent;
 
@@ -75,12 +75,17 @@ function TreeNode({ node, depth, ctx, space }: { node: Target; depth: number; ct
       </div>
       {open && (
         <ul role="group">
-          {isPending ? (
+          {!children && (isFetching || !isError) ? (
             <li role="none" style={{ paddingLeft: (depth + 1) * 16 + 32 }} className="flex h-8 items-center">
               <Skeleton className="h-3.5 w-28" />
             </li>
           ) : children && children.length > 0 ? (
             children.map((c) => <TreeNode key={c.id} node={{ id: c.id, name: c.name }} depth={depth + 1} ctx={ctx} />)
+          ) : !children && isError ? (
+            <li role="none" style={{ paddingLeft: (depth + 1) * 16 + 32 }} className="flex h-8 items-center gap-2 text-xs text-destructive">
+              <span role="alert" className="truncate">{t('files.moveDialog.loadFailed')}</span>
+              <Button variant="outline" size="xs" onClick={() => void refetch()}>{t('common.retry')}</Button>
+            </li>
           ) : (
             <li role="none" style={{ paddingLeft: (depth + 1) * 16 + 32 }} className="flex h-8 items-center text-xs text-muted-foreground">
               {t('files.moveDialog.noSubfolders')}

@@ -23,6 +23,16 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(e.status, .waiting); XCTAssertEqual(e.size, 5)
     }
 
+    func testEnqueueKeepsTheSourcesModificationTime() throws {
+        let dir = Fixtures.tempDirectory()
+        let src = Fixtures.tempFile("hello")
+        let modified = Date(timeIntervalSince1970: 1_700_000_000.125)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: src.path)
+        let e = try UploadQueue(directory: dir).enqueue(source: src, name: "a.txt", accountKey: "k", parentId: "root", parentName: "M")
+        XCTAssertEqual(e.modifiedAt, modified)
+        XCTAssertEqual(UploadQueue(directory: dir).entry(id: e.id)?.modifiedAt, modified)
+    }
+
     func testPersistsAcrossInstances() throws {
         let dir = Fixtures.tempDirectory()
         let e = try enqueue(UploadQueue(directory: dir))
@@ -53,22 +63,73 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: "queue.json").path))
     }
 
-    func testUnknownVersionIsSetAside() throws {
-        let dir = Fixtures.tempDirectory()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try Data(#"{"v":99,"entries":[]}"#.utf8).write(to: dir.appending(path: "queue.json"))
-        let q = UploadQueue(directory: dir)
+    /// A file of a newer app: nothing is read, moved, overwritten or deleted.
+    func testNewerVersionLeavesEverythingUntouched() throws {
+        let dir = Fixtures.tempDirectory(); let q = UploadQueue(directory: dir)
+        let e = try enqueue(q)
+        let newer = Data(#"{"v":99,"entries":{"some":"other shape"}}"#.utf8)
+        try newer.write(to: dir.appending(path: "queue.json"))
         XCTAssertEqual(q.all(), [])
-        XCTAssertEqual(try corruptFiles(dir).count, 1)
+        q.prune()
+        q.remove(id: e.id)
+        XCTAssertTrue(q.runnable().isEmpty)
+        XCTAssertThrowsError(try enqueue(q))
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: "queue.json")), newer)
+        XCTAssertEqual(try corruptFiles(dir).count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: q.fileURL(for: e.id).path))
     }
 
-    func testCorruptQueuePrunesOrphanCopies() throws {
+    /// The copies may be the only ones left of the sources: they outlive a corrupt queue file,
+    /// also in later runs, while the queue goes on working (finished copies are still removed).
+    func testCorruptQueueKeepsTheCopies() throws {
         let dir = Fixtures.tempDirectory()
         let q = UploadQueue(directory: dir)
         let e = try enqueue(q)
         try Data("garbage".utf8).write(to: dir.appending(path: "queue.json"))
         XCTAssertEqual(q.all(), [])
-        XCTAssertFalse(FileManager.default.fileExists(atPath: q.fileURL(for: e.id).path))
+        q.prune()
+        let later = UploadQueue(directory: dir)
+        later.prune()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: q.fileURL(for: e.id).path))
+
+        let next = try enqueue(later, "b.txt")
+        later.update(id: next.id) { $0.status = .done; $0.finishedAt = Date() }
+        XCTAssertEqual(later.all().map(\.id), [next.id])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: q.fileURL(for: next.id).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: q.fileURL(for: e.id).path))
+    }
+
+    private func rewriteEntries(_ dir: URL, _ change: (inout [[String: Any]]) -> Void) throws {
+        let url = dir.appending(path: "queue.json")
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var entries = try XCTUnwrap(json["entries"] as? [[String: Any]])
+        change(&entries)
+        json["entries"] = entries
+        try JSONSerialization.data(withJSONObject: json).write(to: url)
+    }
+
+    func testUnknownStatusIsAFailedEntry() throws {
+        let dir = Fixtures.tempDirectory(); let q = UploadQueue(directory: dir)
+        let odd = try enqueue(q, "odd"), good = try enqueue(q, "good")
+        try rewriteEntries(dir) { $0[0]["status"] = "paused" }
+        XCTAssertEqual(q.all().map(\.id), [good.id, odd.id])
+        XCTAssertEqual(q.entry(id: odd.id)?.status, .failed)
+        XCTAssertEqual(try corruptFiles(dir).count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: q.fileURL(for: odd.id).path))
+        q.retry(id: odd.id)
+        XCTAssertEqual(q.entry(id: odd.id)?.status, .waiting)
+    }
+
+    /// One undecodable entry costs neither the others nor its own copy.
+    func testDamagedEntryKeepsTheOthersAndAllCopies() throws {
+        let dir = Fixtures.tempDirectory(); let q = UploadQueue(directory: dir)
+        let bad = try enqueue(q, "bad"), good = try enqueue(q, "good")
+        try rewriteEntries(dir) { $0[0]["createdAt"] = "not a date" }
+        XCTAssertEqual(q.runnable().map(\.id), [good.id])
+        XCTAssertEqual(q.all().map(\.id), [good.id])
+        q.prune()
+        XCTAssertEqual(try corruptFiles(dir).count, 1, "the original is kept once")
+        for e in [bad, good] { XCTAssertTrue(FileManager.default.fileExists(atPath: q.fileURL(for: e.id).path)) }
     }
 
     func testConcurrentEnqueueFromTwoStoresKeepsAll() async throws {
@@ -163,6 +224,25 @@ final class UploadQueueTests: XCTestCase {
         clock.advance(25 * 3600)
         q.prune()
         XCTAssertFalse(FileManager.default.fileExists(atPath: f.path))
+    }
+
+    /// A copy keeps the source's modification time; only the time it was staged counts. An old
+    /// source must survive a cleanup that runs meanwhile, one dated in the future must not stay.
+    func testStagedCopyIsJudgedByTheTimeItWasStaged() throws {
+        for modified in [Date(timeIntervalSince1970: 1_500_000_000), Date().addingTimeInterval(10 * 365 * 86400)] {
+            let clock = Clock(Date())
+            let dir = Fixtures.tempDirectory()
+            let q = UploadQueue(directory: dir, now: { clock.now })
+            let src = Fixtures.tempFile("hello")
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: src.path)
+            let staged = try q.stage(src, id: "e1")
+            _ = q.all(); q.prune()
+            XCTAssertEqual(try? String(contentsOf: staged, encoding: .utf8), "hello", "source of \(modified)")
+            clock.advance(25 * 3600) // the process died before the copy was added
+            q.prune()
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.appending(path: "staging").path), [],
+                           "source of \(modified)")
+        }
     }
 
     func testEnqueueMovesStagedCopyIntoFiles() throws {

@@ -1,7 +1,9 @@
-import fsp, { chmod, link, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import fsp, { chmod, link, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 import { AuthService } from '../auth/auth.service';
 import type { AppConfig } from '../config';
 import type { IndexSpace, IndexUser } from '../common/types';
@@ -13,7 +15,6 @@ import { TrashService } from '../trash/trash.service';
 import { VersionsService } from './versions.service';
 
 const body = (s: string | Buffer) => Readable.from([Buffer.from(s)]);
-const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
 
 /** Every entry below `dir` (relative paths), recursively. */
 async function walk(dir: string, rel = ''): Promise<string[]> {
@@ -43,6 +44,19 @@ describe('Versions', () => {
 
   describe('service', () => {
     beforeEach(() => setup());
+
+    it('does not capture through a folder that was swapped for a symlink', async () => {
+      const docs = await files.createFolder(space, null, 'Docs');
+      const f = await files.upload(space, docs.id, 'notes.txt', body('first'), {});
+      const outside = path.join(ctx.config.metaRoot, 'outside');
+      await rename(path.join(root, 'Docs'), outside);
+      await symlink(outside, path.join(root, 'Docs'));
+      expect(await versions.prepare(space, f.id)).toBeNull();
+      await expect(files.replaceContent(space, f.id, body('second'), { ifMatchVersion: 1 })).rejects.toMatchObject({ code: 'not_found' });
+      expect(await rows()).toEqual([]);
+      expect(await walk(versionsDir())).toEqual([]);
+      expect(await readFile(path.join(outside, 'notes.txt'), 'utf8')).toBe('first');
+    });
 
     it('PUT content captures exactly one version with the previous bytes and adds nothing to /data', async () => {
       const f = await files.upload(space, null, 'notes.txt', body('first'), {});
@@ -236,7 +250,8 @@ describe('Versions', () => {
       expect(await rows()).toEqual([]);
     });
 
-    (isRoot ? it.skip : it)('capture failure with a read-only versions dir aborts the replace (no temp left)', async () => {
+    it('capture failure with a read-only versions dir aborts the replace (no temp left)', async () => {
+      if (isRoot()) return skipForEnvironment('running as root: read-only versions dir');
       const f = await files.upload(space, null, 'safe.txt', body('precious'), {});
       await mkdir(versionsDir(), { recursive: true });
       await chmod(versionsDir(), 0o555);
@@ -492,7 +507,20 @@ describe('Versions', () => {
   describe('versions off', () => {
     beforeEach(() => setup({ versions: false }));
 
-    it('creates no rows or files and prune is a no-op', async () => {
+    it('prune touches nothing that was kept while versions were on', async () => {
+      const stray = path.join(versionsDir(), user.id, randomUUID(), 'old');
+      await mkdir(path.dirname(stray), { recursive: true });
+      await writeFile(stray, 'one');
+      const old = new Date(0);
+      await utimes(stray, old, old);
+      // An orphan (its item is gone), older than every retention bucket.
+      await ctx.prisma.fileVersion.create({ data: { itemId: randomUUID(), spaceId: user.id, version: 1, sha: 'a'.repeat(64), size: 3n, mtime: old, createdAt: old, source: 'api', storePath: stray } });
+      expect(await versions.prune(new Date(Date.now() + 365 * 24 * 3600 * 1000))).toEqual({ orphaned: 0, expired: 0, evicted: 0, stray: 0 });
+      expect(await rows()).toHaveLength(1);
+      expect(await readFile(stray, 'utf8')).toBe('one');
+    });
+
+    it('creates no rows or files', async () => {
       const f = await files.upload(space, null, 'a.txt', body('1'), {});
       await files.replaceContent(space, f.id, body('2'), { ifMatchVersion: null });
       expect(await rows()).toEqual([]);
@@ -534,6 +562,18 @@ describe('Versions HTTP API', () => {
     expect(dl.headers['content-disposition']).toContain('filename="Report.final (v1).txt"');
     const { token: dt } = (await api('POST', `/items/${item.id}/download-token`)).json();
     const viaDt = await api('GET', `/items/${item.id}/versions/${v.id}/content?dt=${encodeURIComponent(dt)}`, { auth: false });
+    // A long-lived preview token opens one version only when it was minted for that version.
+    const status = async (query: string, path: string) => {
+      const { token } = (await api('POST', `/items/${item.id}/download-token?${query}`)).json();
+      return (await api('GET', `/items/${item.id}/${path}${path.includes('?') ? '&' : '?'}dt=${encodeURIComponent(token)}`, { auth: false })).statusCode;
+    };
+    const forV = `purpose=preview&version=${v.id}`;
+    expect(await status('purpose=preview', `versions/${v.id}/content`)).toBe(401);
+    expect(await status(forV, `versions/${v.id}/content`)).toBe(200);
+    expect(await status(`purpose=preview&version=${randomUUID()}`, `versions/${v.id}/content`)).toBe(401);
+    expect(await status(forV, 'content')).toBe(401);
+    expect(await status(forV, 'thumbnail')).toBe(401);
+    expect((await api('POST', `/items/${item.id}/download-token?purpose=preview&version=x`)).statusCode).toBe(400);
     expect(viaDt.body).toBe('v1 bytes');
     const restored = await api('POST', `/items/${item.id}/versions/${v.id}/restore`);
     expect(restored.statusCode).toBe(200);

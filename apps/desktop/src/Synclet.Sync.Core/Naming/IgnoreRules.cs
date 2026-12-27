@@ -38,10 +38,13 @@ public static class IgnoreRules
     public static bool IsTemporary(string name) => IsTemporary(name, isFolder: false);
 
     /// <summary>
-    /// Exactly 8 hex digits without extension: Excel's scratch file while saving, but also a name a user may give (e.g.
-    /// <c>20261130</c>). Such a file is a scratch file only while it is new or still changing.
+    /// A temporary name (<see cref="IsTemporary(string, bool)"/>) that a user may just as well give: a trailing <c>~</c>,
+    /// 8 hex digits (<c>20261130</c>), LibreOffice's <c>lu….tmp</c>. Such an item is a scratch item only while it is new
+    /// or still changing.
     /// </summary>
-    public static bool IsHexScratchName(string name) => name.Length == 8 && name.All(char.IsAsciiHexDigit);
+    public static bool IsScratchName(string name, bool isFolder) =>
+        !IsIgnored(name) && !IsWordTemp(name)
+        && ((name.EndsWith('~') && name.Length > 1) || IsLibreOfficeTemp(name) || (!isFolder && IsExcelTemp(name)));
 
     private static bool IsTemporaryName(string name)
     {

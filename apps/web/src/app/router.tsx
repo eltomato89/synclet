@@ -2,6 +2,7 @@ import type { ComponentType } from 'react';
 import { createBrowserRouter, Navigate, Outlet, type RouteObject, useLocation } from 'react-router';
 import { AppShell } from '@/components/app-shell/AppShell';
 import { ConnectionError } from '@/components/ConnectionError';
+import { CrashScreen } from '@/components/CrashScreen';
 import { FullPageSpinner } from '@/components/FullPageSpinner';
 import { AdminLayout, RequireAdmin } from '@/features/admin/AdminLayout';
 import { AppLoginPage } from '@/features/auth/AppLoginPage';
@@ -15,8 +16,8 @@ import { LoginPage } from '@/pages/LoginPage';
 import { NotFoundPage } from '@/pages/NotFoundPage';
 import { SetupPage } from '@/pages/SetupPage';
 
-function RequireAuth() {
-  const { status } = useAuth();
+export function RequireAuth() {
+  const { status, user } = useAuth();
   const location = useLocation();
   if (status === 'loading') return <FullPageSpinner />;
   if (status === 'error') return <ConnectionError />;
@@ -25,7 +26,8 @@ function RequireAuth() {
     const next = location.pathname + location.search;
     return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
   }
-  return <Outlet />;
+  // Another user may sign in from a second tab: start over instead of showing the previous one's state.
+  return <Outlet key={user?.id} />;
 }
 
 /**
@@ -36,7 +38,7 @@ function AuthRoot() {
   return <AuthProvider><Outlet /></AuthProvider>;
 }
 
-/** Route `lazy` loader for a named page export (keeps the admin area out of the main bundle). */
+/** Route `lazy` loader for a named page export (keeps rarely used pages out of the main bundle). */
 function lazyPage<M>(load: () => Promise<M>, name: keyof M) {
   return async () => ({ Component: (await load())[name] as ComponentType });
 }
@@ -53,50 +55,56 @@ const adminChildren: RouteObject[] = [
 ];
 
 export const routes: RouteObject[] = [
-  { path: '/s/:token', element: <PublicSharePage /> },
   {
-    element: <AuthRoot />,
-    // Shown while a lazy route (admin pages) loads on a direct visit.
-    hydrateFallbackElement: <FullPageSpinner />,
+    errorElement: <CrashScreen />,
     children: [
-      { path: '/setup', element: <SetupPage /> },
-      { path: '/login', element: <LoginPage /> },
-      // Native app sign-in: uses the session if there is one, but never requires it.
-      { path: '/app-login', element: <AppLoginPage /> },
-      { path: '/', element: <Navigate to="/files" replace /> },
+      { path: '/s/:token', element: <PublicSharePage /> },
       {
-        element: <RequireAuth />,
+        element: <AuthRoot />,
+        // Shown while a lazy route (admin pages) loads on a direct visit.
+        hydrateFallbackElement: <FullPageSpinner />,
         children: [
-          // Full-screen editor in its own tab, without the app chrome.
+          { path: '/setup', element: <SetupPage /> },
+          { path: '/login', element: <LoginPage /> },
+          // Native app sign-in: uses the session if there is one, but never requires it.
+          { path: '/app-login', element: <AppLoginPage /> },
+          { path: '/', element: <Navigate to="/files" replace /> },
           {
-            path: '/office/:itemId',
-            lazy: () => import('@/features/office/OfficeEditorPage').then((m) => ({ Component: m.OfficeEditorPage })),
-          },
-          {
-            element: <AppShell />,
+            element: <RequireAuth />,
             children: [
-              { path: '/files', element: <FilesPage /> },
-              { path: '/files/:folderId', element: <FilesPage /> },
-              { path: '/recent', element: <RecentPage /> },
-              { path: '/shared', element: <SharedPage /> },
-              { path: '/trash', element: <TrashPage /> },
-            ],
-          },
-          {
-            // Non-admins get the plain 404 page, outside the app shell.
-            element: <RequireAdmin />,
-            children: [
+              // Full-screen editor in its own tab, without the app chrome.
+              {
+                path: '/office/:itemId',
+                lazy: () => import('@/features/office/OfficeEditorPage').then((m) => ({ Component: m.OfficeEditorPage })),
+              },
               {
                 element: <AppShell />,
-                children: [{ path: '/admin', element: <AdminLayout />, children: adminChildren }],
+                children: [
+                  { path: '/files', element: <FilesPage /> },
+                  { path: '/files/:folderId', element: <FilesPage /> },
+                  { path: '/recent', element: <RecentPage /> },
+                  { path: '/shared', element: <SharedPage /> },
+                  { path: '/trash', element: <TrashPage /> },
+                  { path: '/devices', lazy: lazyPage(() => import('@/features/devices/DevicesPage'), 'DevicesPage') },
+                ],
+              },
+              {
+                // Non-admins get the plain 404 page, outside the app shell.
+                element: <RequireAdmin />,
+                children: [
+                  {
+                    element: <AppShell />,
+                    children: [{ path: '/admin', element: <AdminLayout />, children: adminChildren }],
+                  },
+                ],
               },
             ],
           },
         ],
       },
+      { path: '*', element: <NotFoundPage /> },
     ],
   },
-  { path: '*', element: <NotFoundPage /> },
 ];
 
 export const router = createBrowserRouter(routes);

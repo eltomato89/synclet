@@ -7,7 +7,7 @@ import { SecretBox } from '../common/secret-box';
 import { SyncError } from '../common/sync-error';
 import { PrismaService } from '../prisma/prisma.service';
 import { ServerConfigService } from '../auth/server-config.service';
-import { discoverOidc, issuerProblem } from './oidc-client';
+import { discoverOidc, IssuerError, issuerProblem } from './oidc-client';
 import { parseCidr } from './net';
 
 /** SecretBox purpose (HKDF info and AAD) of the stored OIDC client secret. */
@@ -215,11 +215,14 @@ export class SsoSettingsService {
       if (!clientId) throw bad('OIDC needs a client id');
       const changed = !cur.oidcEnabled || issuer !== cur.oidcIssuer || clientId !== cur.oidcClientId || clientSecretEnc !== undefined;
       if (changed) {
-        const secret = clientSecretEnc === undefined ? await this.openClientSecret(cur.oidcClientSecretEnc).catch(() => null) : o.clientSecret || null;
+        const secret = clientSecretEnc === undefined ? await this.openClientSecret(cur.oidcClientSecretEnc).catch((e) => {
+          this.log.error(`the stored OIDC client secret cannot be decrypted: ${errorMessage(e)}`);
+          throw bad('the stored OIDC client secret cannot be decrypted; enter it again');
+        }) : o.clientSecret || null;
         try {
           await discoverOidc({ issuer, clientId, clientSecret: secret }, this.config.ssoAllowHttpIssuer);
         } catch (e) {
-          throw bad(`OIDC discovery failed: ${errorMessage(e)}`);
+          throw bad(`OIDC discovery failed: ${this.discoveryError(issuer, e)}`);
         }
       }
     }
@@ -262,8 +265,15 @@ export class SsoSettingsService {
       const config = await discoverOidc({ issuer: target, clientId: r.oidcClientId ?? 'synclet', clientSecret: null }, this.config.ssoAllowHttpIssuer);
       return { ok: true, issuer: config.serverMetadata().issuer };
     } catch (e) {
-      return { ok: false, error: errorMessage(e) };
+      return { ok: false, error: this.discoveryError(target, e) };
     }
+  }
+
+  /** What the admin sees; the cause (which hosts and ports answer how) only goes to the log. */
+  private discoveryError(issuer: string, e: unknown): string {
+    if (e instanceof IssuerError) return e.message;
+    this.log.warn(`OIDC discovery at ${issuer} failed: ${errorMessage(e)}`);
+    return 'no valid OpenID configuration found at this issuer (details in the server log)';
   }
 }
 

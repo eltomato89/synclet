@@ -42,6 +42,7 @@ import tech.jensk.synclet.AppGraph
 import tech.jensk.synclet.R
 import tech.jensk.synclet.core.upload.TusClient
 import tech.jensk.synclet.core.upload.UploadEntry
+import tech.jensk.synclet.core.upload.UploadKind
 import tech.jensk.synclet.core.upload.UploadScheduler
 import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.ui.TestTags
@@ -62,6 +63,7 @@ fun UploadsScreen(graph: AppGraph, onBack: (() -> Unit)?) {
                     e.tusUrl?.toHttpUrlOrNull()?.let { TusClient(s.api).terminate(it) }
                 }
             },
+            onRemoved = graph::editChanged,
         )
     }
     val rows by vm.rows.collectAsStateWithLifecycle()
@@ -133,7 +135,9 @@ private fun UploadRow(entry: UploadEntry, onRetry: () -> Unit, onRemove: () -> U
                             color = MaterialTheme.colorScheme.error)
                         Row {
                             TextButton(onClick = onRetry) { Text(stringResource(R.string.uploads_retry)) }
-                            TextButton(onClick = onRemove) { Text(stringResource(R.string.uploads_remove)) }
+                            TextButton(onClick = onRemove) {
+                                Text(stringResource(if (entry.kind == UploadKind.REPLACE) R.string.uploads_discard else R.string.uploads_remove))
+                            }
                         }
                     }
                     UploadStatus.DONE -> Text(

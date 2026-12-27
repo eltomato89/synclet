@@ -127,7 +127,7 @@ public struct AuthAPI: Sendable {
         request.setValue("synclet_refresh=\(refreshToken)", forHTTPHeaderField: "Cookie")
         request.httpShouldHandleCookies = false
         request.timeoutInterval = 5
-        _ = try? await session.data(for: request)
+        _ = try? await session.data(for: request, delegate: NoRedirects())
     }
 
     private func post<T: Decodable>(_ client: SyncAPIClient, _ segments: [String], body: some Encodable) async throws -> T {
@@ -137,7 +137,7 @@ public struct AuthAPI: Sendable {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: NoRedirects())
         } catch let error as URLError {
             if error.code == .cancelled { throw CancellationError() }
             throw SyncAPIError.transport(error.code, message: error.localizedDescription)
@@ -150,6 +150,13 @@ public struct AuthAPI: Sendable {
             throw SyncAPIError.invalidResponse(String(describing: error))
         }
     }
+}
+
+/// The login requests carry the one-time code, the PKCE verifier or the refresh cookie: a redirect
+/// (its response is an error then) must not repeat them at another host.
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest) async -> URLRequest? { nil }
 }
 
 /// Errors of the browser login.

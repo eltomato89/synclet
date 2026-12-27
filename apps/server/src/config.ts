@@ -1,3 +1,5 @@
+import { parseCidr } from './sso/net';
+
 export const APP_CONFIG = Symbol('APP_CONFIG');
 
 export interface AppConfig {
@@ -17,9 +19,17 @@ export interface AppConfig {
   massDeleteThreshold: number;
   maxUploadBytes: number;
   publicUrl: string | null;
-  secureCookies: boolean;
-  /** Trust X-Forwarded-For (client IP for rate limiting). Only behind a reverse proxy that sets it. */
-  trustProxy: boolean;
+  /** Required by POST /api/setup; null = generated at start and logged. */
+  setupToken: string | null;
+  /** Encrypts the signing secret in the database; null = the key file in metaRoot. */
+  secretKey: string | null;
+  /** Secure flag of cookies; null = decided per request (see common/secure-cookie.ts). */
+  secureCookies: boolean | null;
+  /**
+   * Trust X-Forwarded-For (client IP for rate limiting): `true` = from every peer, only behind a proxy
+   * that replaces the header (the bundled Caddy); a list = the addresses of proxies that append to it.
+   */
+  trustProxy: boolean | string[];
   /** Days a trashed item is kept before purge (0 = never). */
   trashRetentionDays: number;
   /** Postgres text search configuration for full-text search ('simple' = no stemming). */
@@ -29,7 +39,7 @@ export interface AppConfig {
   previewMaxBytes: number;
   /** Keep superseded file contents as versions (off by default). */
   versions: boolean;
-  /** Per-user cap for stored version bytes (0 = unlimited). */
+  /** Cap for the stored version bytes of each space (0 = unlimited). */
   versionsMaxBytes: number;
   /**
    * Browser-facing Document Server URL, e.g. https://files.example.com/documentserver or
@@ -48,6 +58,11 @@ export interface AppConfig {
    * Without it, issuers must use https.
    */
   ssoAllowHttpIssuer: boolean;
+  /**
+   * The operator's own proxy strips the custom forward-auth header names from client requests. Only
+   * needed when that proxy does not send the peer marker of the bundled Caddy (see ForwardAuthService).
+   */
+  forwardAuthCustomHeadersStripped: boolean;
   /** Interval of the `: ping` comment on SSE event streams; the token is re-checked before each ping. */
   eventsPingSeconds: number;
   /** Version baked into the image (`1.2.3`, `edge`, ...); `dev` for source builds. */
@@ -67,11 +82,48 @@ const bool = (v: string | undefined, dflt: boolean) => {
   const t = v?.trim();
   return t === undefined || t === '' ? dflt : !['0', 'false', 'off', 'no'].includes(t.toLowerCase());
 };
-const int = (v: string | undefined, dflt: number) => (v === undefined || v === '' ? dflt : Number.parseInt(v, 10));
+/** A number as typed: without surrounding spaces or a trailing ` # comment` (systemd and Docker env files keep both). */
+const bare = (v: string | undefined) => v?.replace(/\s#.*$/, '').trim();
+/** On, off, or a comma-separated list of proxy addresses (`a.b.c.d`, `a.b.c.d/n`, IPv6 alike). */
+const trustProxy = (raw: string | undefined): boolean | string[] => {
+  const v = bare(raw)?.toLowerCase();
+  if (v === undefined || v === '') return false;
+  if (['1', 'true', 'on', 'yes'].includes(v)) return true;
+  if (['0', 'false', 'off', 'no'].includes(v)) return false;
+  return v.split(',').map((entry) => {
+    const c = parseCidr(entry);
+    if (!c) throw new Error(`SYNCLET_TRUST_PROXY must be on, off or the addresses of the proxies (e.g. 192.168.1.10/32), got "${raw}"`);
+    return `${c.address}/${c.prefix}`;
+  });
+};
+const UNITS = { days: /^(d|days?)$/i, seconds: /^(s|secs?|seconds?)$/i };
 /**
- * A plain byte count (digits only). The bundled Caddy uses the same variable as a number in its
- * config and cannot parse anything else, so suffixes such as `50G` are refused here as well
- * instead of being read as 50 bytes.
+ * A whole number; anything else stops the start with the name of the variable, instead of a NaN or
+ * a number that was never meant (`1e3` = 1, `1d` = 1 second). The setting's own unit may follow.
+ * Values below `min` are refused, or raised to it with `raise`; values above `max` are lowered to it.
+ */
+const int = (name: string, raw: string | undefined, dflt: number, o: { unit?: keyof typeof UNITS; min?: number; raise?: boolean; max?: number } = {}) => {
+  const v = bare(raw);
+  if (v === undefined || v === '') return dflt;
+  const m = /^([+-]?\d+)(?:\.0*)?\s*([a-z]*)$/i.exec(v);
+  const n = m && (m[2] === '' || (o.unit && UNITS[o.unit].test(m[2]))) ? Number(m[1]) : NaN;
+  const min = o.min ?? 0;
+  if (Number.isNaN(n) || (n < min && !o.raise)) throw new Error(`${name} must be a whole number${o.unit ? ` of ${o.unit}` : ''} (digits only, e.g. ${dflt}), got "${raw}"`);
+  return Math.min(Math.max(n, min), o.max ?? Number.MAX_SAFE_INTEGER);
+};
+const port = (name: string, raw: string | undefined, dflt: number) => {
+  const n = int(name, raw, dflt);
+  if (n > 65535) throw new Error(`${name} must be a whole number from 0 to 65535, got "${raw}"`);
+  return n;
+};
+/** Longest delay of a Node timer (a longer one fires at once). */
+const MAX_TIMER_SEC = Math.floor((2 ** 31 - 1) / 1000);
+/** "For ever": far enough, and still a valid date before and after today. */
+const MAX_DAYS = 365_000;
+/**
+ * A plain byte count (digits only). Suffixes such as `50G` are refused instead of being read as
+ * 50 bytes; the bundled Caddy, which uses SYNCLET_MAX_UPLOAD_BYTES in its config, cannot parse
+ * them either.
  */
 const byteCount = (name: string, v: string | undefined, dflt: number) => {
   if (v === undefined || v === '') return dflt;
@@ -83,6 +135,13 @@ const repoSlug = (v: string | undefined) => {
   if (v === undefined || v === '') return 'eltomato89/synclet';
   if (!/^[\w.-]+\/[\w.-]+$/.test(v)) throw new Error(`SYNCLET_UPDATE_REPO must look like owner/repo, got "${v}"`);
   return v;
+};
+
+/** A secret set by the admin; a short one could be guessed offline. */
+const longSecret = (name: string, raw: string | undefined): string | null => {
+  if (!raw) return null;
+  if (raw.length < 32) throw new Error(`${name} must have at least 32 characters (openssl rand -hex 32)`);
+  return raw;
 };
 
 /**
@@ -100,9 +159,6 @@ const officeUrl = (raw: string | undefined, secret: string | undefined): string 
   return `${u.origin}${u.pathname.replace(/\/{2,}/g, '/').replace(/\/+$/, '')}`;
 };
 
-/** At least 1 s (0 and negative values mean 1 s); unparsable values fall back to 25 s. */
-const pingSeconds = (v: number) => (Number.isFinite(v) ? Math.max(1, v) : 25);
-
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const publicUrl = env.SYNCLET_PUBLIC_URL || null;
   return {
@@ -110,30 +166,33 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     metaRoot: env.SYNCLET_META_ROOT ?? '/meta',
     teamsRoot: env.SYNCLET_TEAMS_ROOT || '/teams',
     storageRoot: env.SYNCLET_STORAGE_ROOT || '/storage',
-    port: int(env.PORT, 3000),
+    port: port('PORT', env.PORT, 3000),
     background: bool(env.SYNCLET_BACKGROUND, true),
     watch: bool(env.SYNCLET_WATCH, true),
-    scanIntervalSec: int(env.SYNCLET_SCAN_INTERVAL, bool(env.SYNCLET_WATCH, true) ? 900 : 120),
-    tombstoneWindowSec: int(env.SYNCLET_TOMBSTONE_WINDOW, 3600),
-    journalRetentionDays: int(env.SYNCLET_JOURNAL_RETENTION_DAYS, 30),
-    massDeleteThreshold: int(env.SYNCLET_MASS_DELETE_THRESHOLD, 25),
+    scanIntervalSec: int('SYNCLET_SCAN_INTERVAL', env.SYNCLET_SCAN_INTERVAL, bool(env.SYNCLET_WATCH, true) ? 900 : 120, { unit: 'seconds', max: MAX_TIMER_SEC }),
+    tombstoneWindowSec: int('SYNCLET_TOMBSTONE_WINDOW', env.SYNCLET_TOMBSTONE_WINDOW, 3600, { unit: 'seconds', raise: true, max: MAX_DAYS * 24 * 3600 }),
+    journalRetentionDays: int('SYNCLET_JOURNAL_RETENTION_DAYS', env.SYNCLET_JOURNAL_RETENTION_DAYS, 30, { unit: 'days', max: MAX_DAYS }),
+    massDeleteThreshold: int('SYNCLET_MASS_DELETE_THRESHOLD', env.SYNCLET_MASS_DELETE_THRESHOLD, 25, { raise: true }),
     maxUploadBytes: byteCount('SYNCLET_MAX_UPLOAD_BYTES', env.SYNCLET_MAX_UPLOAD_BYTES, 50 * 1024 ** 3),
     publicUrl,
-    secureCookies: bool(env.SYNCLET_SECURE_COOKIES, publicUrl?.startsWith('https://') ?? false),
-    trustProxy: bool(env.SYNCLET_TRUST_PROXY, false),
-    trashRetentionDays: int(env.SYNCLET_TRASH_RETENTION_DAYS, 30),
+    secretKey: longSecret('SYNCLET_SECRET_KEY', env.SYNCLET_SECRET_KEY),
+    setupToken: env.SYNCLET_SETUP_TOKEN?.trim() || null,
+    secureCookies: env.SYNCLET_SECURE_COOKIES ? bool(env.SYNCLET_SECURE_COOKIES, false) : publicUrl?.startsWith('https://') ? true : null,
+    trustProxy: trustProxy(env.SYNCLET_TRUST_PROXY),
+    trashRetentionDays: int('SYNCLET_TRASH_RETENTION_DAYS', env.SYNCLET_TRASH_RETENTION_DAYS, 30, { unit: 'days', raise: true, max: MAX_DAYS }),
     searchLanguage: env.SYNCLET_SEARCH_LANGUAGE || 'simple',
-    workerConcurrency: int(env.SYNCLET_WORKER_CONCURRENCY, 2),
-    previewMaxBytes: int(env.SYNCLET_PREVIEW_MAX_BYTES, 2 * 1024 ** 3),
+    workerConcurrency: int('SYNCLET_WORKER_CONCURRENCY', env.SYNCLET_WORKER_CONCURRENCY, 2, { min: 1, raise: true }),
+    previewMaxBytes: byteCount('SYNCLET_PREVIEW_MAX_BYTES', bare(env.SYNCLET_PREVIEW_MAX_BYTES), 2 * 1024 ** 3),
     versions: bool(env.SYNCLET_VERSIONS, false),
-    versionsMaxBytes: int(env.SYNCLET_VERSIONS_MAX_BYTES, 0),
+    versionsMaxBytes: byteCount('SYNCLET_VERSIONS_MAX_BYTES', bare(env.SYNCLET_VERSIONS_MAX_BYTES), 0),
     officeUrl: officeUrl(env.OFFICE_URL, env.OFFICE_JWT_SECRET),
-    officeJwtSecret: env.OFFICE_JWT_SECRET || null,
+    officeJwtSecret: longSecret('OFFICE_JWT_SECRET', env.OFFICE_JWT_SECRET),
     officeApiUrl: env.OFFICE_API_URL || 'http://server:3000/api',
     officeInternalUrl: env.OFFICE_INTERNAL_URL || 'http://office',
     ssoEmergency: bool(env.SYNCLET_SSO_EMERGENCY, false),
     ssoAllowHttpIssuer: env.SYNCLET_SSO_ALLOW_HTTP_ISSUER === '1',
-    eventsPingSeconds: pingSeconds(int(env.SYNCLET_EVENTS_PING_SECONDS, 25)),
+    forwardAuthCustomHeadersStripped: bool(env.SYNCLET_FORWARD_AUTH_CUSTOM_HEADERS_STRIPPED, false),
+    eventsPingSeconds: int('SYNCLET_EVENTS_PING_SECONDS', env.SYNCLET_EVENTS_PING_SECONDS, 25, { unit: 'seconds', min: 1, raise: true, max: MAX_TIMER_SEC }),
     buildVersion: env.SYNCLET_BUILD_VERSION?.trim() || 'dev',
     buildRevision: env.SYNCLET_BUILD_REVISION?.trim() || null,
     updateCheck: bool(env.SYNCLET_UPDATE_CHECK, true),

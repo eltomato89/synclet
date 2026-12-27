@@ -139,7 +139,8 @@ export class EventsController implements OnModuleDestroy {
     };
 
     const unsubscribeAccount = this.notifier.subscribeAccount(user.id, () => enqueue(accountChanged), () => enqueue(resync));
-    const ping = setInterval(() => enqueue(async () => {
+    /** The regular check: is the client still allowed to listen, and did it miss anything? */
+    const checkAndPing = async () => {
       if (closed) return;
       try {
         // Device not revoked, user not disabled, access token still valid.
@@ -155,7 +156,13 @@ export class EventsController implements OnModuleDestroy {
       await resync();
       await catchUpAll();
       write(': ping\n\n');
-    }), this.config.eventsPingSeconds * 1000);
+    };
+    let pingQueued = false;
+    const ping = setInterval(() => {
+      if (pingQueued) return; // still waiting, e.g. for the database: one check is enough
+      pingQueued = true;
+      enqueue(() => checkAndPing().finally(() => { pingQueued = false; }));
+    }, this.config.eventsPingSeconds * 1000);
 
     const cleanup = () => {
       if (closed) return;

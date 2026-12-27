@@ -151,6 +151,28 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Interrupted_download_fails_the_read_and_the_next_one_gets_the_whole_file()
+    {
+        RequireWindows();
+        var content = RandomNumberGenerator.GetBytes(2 * CloudFilesProvider.TransferChunkSize + 300_000);
+        var file = _server.AddFile(SyncIds.PersonalRoot, "photo.jpg", content);
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "photo.jpg");
+        _server.BreakDownloadsAfter = CloudFilesProvider.TransferChunkSize + 100_000; // one block is on the disk by then
+
+        Assert.NotEqual(0, Reader.TryRun($"[IO.File]::ReadAllBytes('{path}') | Out-Null").Exit);
+        Assert.True(_api.Count($"download {file.Id}") > 0);
+
+        _server.BreakDownloadsAfter = null;
+        Assert.Equal(Sha256(content), Reader.Hash(path));
+        await _host!.Processor.ScanAsync();
+        Assert.True(_host.FileSystem.IsInSync($"{Personal}/photo.jpg"));
+        Assert.Equal(0, _api.Count("put"));
+        Assert.Equal(0, _api.Count("upload"));
+    }
+
+    [Fact]
     public async Task Local_create_appears_on_server()
     {
         RequireWindows();
@@ -167,6 +189,144 @@ public sealed class WindowsHostTests : IAsyncLifetime
         // The local file became the item's in-sync placeholder.
         await Eventually(() => _host!.State.Get($"{Personal}/new.txt")?.ItemId == item.Id);
         await Eventually(() => _host!.Placeholders.IsPlaceholder($"{Personal}/new.txt"));
+    }
+
+    [Fact]
+    public async Task Local_rename_and_move_reach_the_server_and_keep_the_item()
+    {
+        RequireWindows();
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        var file = _server.AddFile(SyncIds.PersonalRoot, "old.txt", "content");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Docs"));
+
+        Reader.Run($"Rename-Item -LiteralPath '{Local(Personal, "old.txt")}' -NewName 'new.txt'");
+        await Eventually(() => _api.Locked(() => _server[file.Id].Name) == "new.txt");
+        Reader.Run($"Move-Item -LiteralPath '{Local(Personal, "new.txt")}' -Destination '{Local(Personal, "Docs")}'");
+        await Eventually(() => _api.Locked(() => _server[file.Id].ParentId) == folder.Id);
+
+        Assert.Equal("content", _api.Locked(() => _server.ContentText(file.Id)));
+        Assert.Equal(0, _api.Count("upload")); // a move, not a new file
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("content")), Reader.Hash(Local(Personal, "Docs", "new.txt")));
+    }
+
+    [Fact]
+    public async Task Online_only_file_moved_over_another_keeps_its_content()
+    {
+        RequireWindows();
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        var moved = _server.AddFile(SyncIds.PersonalRoot, "a.txt", "only on the server");
+        var replaced = _server.AddFile(folder.Id, "a.txt", "replaced");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Docs"));
+        Assert.True(IsDehydrated(Local(Personal, "a.txt")));
+
+        Reader.Run($"Move-Item -Force -LiteralPath '{Local(Personal, "a.txt")}' -Destination '{Local(Personal, "Docs", "a.txt")}'");
+        await Eventually(() => _api.Locked(() => _server[moved.Id].ParentId) == folder.Id);
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.True(_api.Locked(() => _server.Exists(moved.Id)));
+        Assert.False(_api.Locked(() => _server.Exists(replaced.Id)));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("only on the server")), Reader.Hash(Local(Personal, "Docs", "a.txt")));
+    }
+
+    [Fact]
+    public async Task Moved_folder_keeps_what_was_never_opened()
+    {
+        RequireWindows();
+        var target = _server.AddFolder(SyncIds.PersonalRoot, "Archive");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Project");
+        var file = _server.AddFile(_server.AddFolder(folder.Id, "Unopened").Id, "a.txt", "deep");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Project"));
+
+        Reader.Run($"Move-Item -LiteralPath '{Local(Personal, "Project")}' -Destination '{Local(Personal, "Archive")}'");
+        await Eventually(() => _api.Locked(() => _server.Exists(folder.Id) && _server[folder.Id].ParentId == target.Id));
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.Equal(0, _api.Count("delete"));
+        Assert.True(_api.Locked(() => _server.Exists(file.Id)));
+        Reader.List(Local(Personal, "Archive", "Project", "Unopened"));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("deep")), Reader.Hash(Local(Personal, "Archive", "Project", "Unopened", "a.txt")));
+    }
+
+    [Fact]
+    public async Task Edit_on_both_sides_keeps_both_versions()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "report.txt", "base");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "report.txt");
+        Reader.Hash(path);
+        _api.Locked(() => _server.Write(file.Id, "from the server")); // no event: the client does not know yet
+
+        await File.WriteAllTextAsync(path, "edited here", Ct);
+
+        var copy = await Eventually(() => _api.Locked(() => _server.ListChildrenAsync(SyncIds.PersonalRoot, null).GetAwaiter()
+            .GetResult().Items.FirstOrDefault(i => i.Name.StartsWith("report (Konflikt", StringComparison.Ordinal))));
+        Assert.Equal("edited here", _api.Locked(() => _server.ContentText(copy.Id)));
+        Assert.Equal("from the server", _api.Locked(() => _server.ContentText(file.Id)));
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("from the server")), Reader.Hash(path));
+        await Eventually(() => File.Exists(Local(Personal, copy.Name)));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("edited here")), Reader.Hash(Local(Personal, copy.Name)));
+    }
+
+    [Fact]
+    public async Task Changes_made_while_stopped_are_found_at_the_next_start()
+    {
+        RequireWindows();
+        var edited = _server.AddFile(SyncIds.PersonalRoot, "edited.txt", "before");
+        var renamed = _server.AddFile(SyncIds.PersonalRoot, "renamed.txt", "same");
+        var deleted = _server.AddFile(SyncIds.PersonalRoot, "deleted.txt", "bye");
+        var untouched = _server.AddFile(SyncIds.PersonalRoot, "untouched.txt", "stays");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        foreach (var name in new[] { "edited.txt", "renamed.txt", "deleted.txt" }) Reader.Hash(Local(Personal, name));
+        await _host!.StopAsync();
+
+        await File.WriteAllTextAsync(Local(Personal, "edited.txt"), "after", Ct);
+        await File.WriteAllTextAsync(Local(Personal, "created.txt"), "brand new", Ct);
+        File.Move(Local(Personal, "renamed.txt"), Local(Personal, "other name.txt"));
+        File.Delete(Local(Personal, "deleted.txt"));
+        await StartAsync();
+
+        await Eventually(() => _api.Locked(() => _server.ContentText(edited.Id)) == "after");
+        await Eventually(() => _api.Locked(() => _server[renamed.Id].Name) == "other name.txt");
+        await Eventually(() => !_api.Locked(() => _server.Exists(deleted.Id)));
+        var created = await Eventually(() => _api.Locked(() => _server.ListChildrenAsync(SyncIds.PersonalRoot, null).GetAwaiter()
+            .GetResult().Items.FirstOrDefault(i => i.Name == "created.txt")));
+        Assert.Equal("brand new", _api.Locked(() => _server.ContentText(created.Id)));
+        Assert.True(_api.Locked(() => _server.Exists(untouched.Id)));
+        Assert.Equal(1, _api.Locked(() => _server[untouched.Id].Version));
+    }
+
+    [Fact]
+    public async Task Missing_sync_folder_at_start_deletes_nothing_on_the_server()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "a.txt", "on the server");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await _host!.StopAsync();
+        Directory.Move(Root, Path.Combine(_dir, "moved away"));
+
+        try
+        {
+            await StartAsync();
+        }
+        catch (Exception e)
+        {
+            _log.Error("The start without its folder failed", e); // not starting is fine, deleting is not
+        }
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.True(_api.Locked(() => _server.Exists(file.Id)));
+        Assert.Equal(0, _api.Count("delete"));
     }
 
     [Fact]
@@ -210,6 +370,32 @@ public sealed class WindowsHostTests : IAsyncLifetime
         await Eventually(() => _host!.Runtime.IsPinned(file.Id));
         await Eventually(() => !IsDehydrated(path));
         Assert.Equal(CF_PIN_STATE.CF_PIN_STATE_PINNED, _host!.Placeholders.GetPinState($"{Personal}/keep.txt"));
+        Assert.Equal("always here", await File.ReadAllTextAsync(path, Ct));
+    }
+
+    [Fact]
+    public async Task Pinned_file_whose_download_failed_is_downloaded_after_a_reconnect()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "keep.txt", "always here");
+        await StartAsync();
+        var resolved = new System.Collections.Concurrent.ConcurrentQueue<LocalProblem>();
+        _host!.ProblemResolved += resolved.Enqueue;
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "keep.txt");
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("download", StringComparison.Ordinal)) throw new SyncApiException(0, null, "offline", null, null);
+        };
+        await _host.Pins.PinAsync(file.Id, Ct);
+        var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.DownloadFailed));
+        Assert.True(IsDehydrated(path));
+
+        _server.BeforeCall = null;
+        _ = _events!.PushAsync(new SyncEvent.Hello("0", new Dictionary<string, string>()));
+
+        await Eventually(() => !IsDehydrated(path));
+        await Eventually(() => resolved.Contains(problem));
         Assert.Equal("always here", await File.ReadAllTextAsync(path, Ct));
     }
 
@@ -334,6 +520,34 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Reinstall_with_kept_state_restores_the_removed_stubs_and_deletes_nothing()
+    {
+        RequireWindows();
+        var stub = _server.AddFile(SyncIds.PersonalRoot, "stub.txt", "only online");
+        var hydrated = _server.AddFile(SyncIds.PersonalRoot, "hydrated.txt", "downloaded");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "never-opened");
+        var inside = _server.AddFile(folder.Id, "inside.txt", "only online too");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.Hash(Local(Personal, "hydrated.txt"));
+        await _host!.StopAsync();
+        SyncRootCleanup.Run(Root, dryRun: false, _log);
+        SyncRootRegistrar.Unregister(Id, Root, deleteFolder: false, _log);
+        Assert.False(File.Exists(Local(Personal, "stub.txt")));
+
+        await StartAsync();
+        await Eventually(() => File.Exists(Local(Personal, "stub.txt")));
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        foreach (var id in new[] { stub.Id, hydrated.Id, folder.Id, inside.Id }) Assert.True(_api.Locked(() => _server.Exists(id)));
+        Assert.True(IsDehydrated(Local(Personal, "stub.txt")));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("only online")), Reader.Hash(Local(Personal, "stub.txt")));
+        Assert.True(_host.Placeholders.IsPlaceholder($"{Personal}/hydrated.txt"));
+        Assert.Equal(["inside.txt"], Reader.List(Local(Personal, "never-opened")));
+        Assert.Empty(Problems());
+    }
+
+    [Fact]
     public async Task Cleanup_removes_read_only_stubs_and_the_dry_run_counts_the_same()
     {
         RequireWindows();
@@ -432,6 +646,23 @@ public sealed class WindowsHostTests : IAsyncLifetime
         Assert.Equal("not uploaded", await File.ReadAllTextAsync(Path.Combine(rescue, Personal, "neu.txt"), Ct));
         Assert.False(Directory.Exists(Root));
         Assert.False(SyncRootRegistrar.IsRegistered(Id));
+    }
+
+    [Fact]
+    public async Task Sign_out_rescues_files_with_scratch_names()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Directory.CreateDirectory(Local(Personal, "backup~"));
+        string[] names = ["20261130", "notes~", "DEADBEEF.tmp", Path.Combine("backup~", "a.txt")];
+        foreach (var name in names) await File.WriteAllTextAsync(Local(Personal, name), "mine", Ct);
+        var rescue = Path.Combine(_dir, "rescue");
+
+        var outcome = await _host!.SignOutAsync(rescue);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        foreach (var name in names) Assert.Equal("mine", await File.ReadAllTextAsync(Path.Combine(rescue, Personal, name), Ct));
     }
 
     [Fact]
@@ -539,21 +770,6 @@ public sealed class WindowsHostTests : IAsyncLifetime
         AssertKept(Local(Personal, "Docs", "lokal.txt"), "only here");
     }
 
-
-    [Fact]
-    public async Task Unsynced_files_include_new_files_with_8_hex_digits()
-    {
-        RequireWindows();
-        await StartAsync();
-        Reader.List(Local(Personal));
-        await File.WriteAllTextAsync(Local(Personal, "20261130"), "a note", Ct); // uploaded only once it stays unchanged
-        await File.WriteAllTextAsync(Local(Personal, "A1B2C3D4.tmp"), "scratch", Ct);
-
-        var unsynced = _host!.UnsyncedLocalPaths();
-
-        Assert.Contains($"{Personal}/20261130", unsynced);
-        Assert.DoesNotContain($"{Personal}/A1B2C3D4.tmp", unsynced);
-    }
 
     [Fact]
     public async Task Sign_out_rescues_files_at_the_account_level()
@@ -728,7 +944,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
             var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.ApplyFailed));
             Assert.Equal($"{Personal}/held.txt", problem.Path);
             Assert.Equal(delays.Length + 1, _log.Count("Applying a remote change of " + file.Id));
-            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} failed; given up."));
+            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} keeps failing;"));
             Assert.True(File.Exists(path));
         }
         finally
@@ -818,6 +1034,62 @@ public sealed class WindowsHostTests : IAsyncLifetime
         Assert.False(_host!.Placeholders.Dehydrate(rel, mtime, size)); // stamps differ
         Assert.False(IsDehydrated(path));
         Assert.Equal("server text + local edit", await File.ReadAllTextAsync(path, Ct));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task File_renamed_on_either_side_still_follows_the_server(bool onServer)
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "old.txt", "version one");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.Hash(Local(Personal, "old.txt"));
+        var path = Local(Personal, "new.txt");
+        if (onServer)
+        {
+            await _api.PatchItemAsync(file.Id, "new.txt", null, null, Ct);
+            _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999998"));
+            await Eventually(() => File.Exists(path));
+        }
+        else
+        {
+            Reader.Run($"Rename-Item -LiteralPath '{Local(Personal, "old.txt")}' -NewName 'new.txt'");
+            await Eventually(() => _api.Locked(() => _server[file.Id].Name) == "new.txt");
+        }
+        await Eventually(() => _host!.FileSystem.IsInSync($"{Personal}/new.txt"));
+
+        _api.Locked(() => _server.Write(file.Id, "version two, longer"));
+        _ = _events!.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999999"));
+
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("version two, longer")), Reader.Hash(path));
+        Assert.Equal(0, _api.Count("put"));
+    }
+
+    [Fact]
+    public async Task Edit_that_keeps_time_and_size_is_uploaded_and_never_dropped()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "doc.txt", "content");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var rel = $"{Personal}/doc.txt";
+        var path = Local(Personal, "doc.txt");
+        Reader.Hash(path);
+        var stamp = new FileInfo(path);
+        var (mtime, size) = (stamp.LastWriteTimeUtc.Ticks, stamp.Length);
+        Assert.True(_host!.FileSystem.IsInSync(rel));
+
+        // In place: the file stays a placeholder.
+        Reader.Run($"$t = [IO.File]::GetLastWriteTimeUtc('{path}'); $f = [IO.File]::OpenWrite('{path}'); $f.WriteByte(67); $f.Close(); [IO.File]::SetLastWriteTimeUtc('{path}', $t)");
+
+        Assert.Equal((mtime, size), (new FileInfo(path).LastWriteTimeUtc.Ticks, new FileInfo(path).Length));
+        Assert.False(_host.Placeholders.DeleteIfUnchanged(rel, mtime, size));
+        await Eventually(() => _api.Locked(() => _server.ContentText(file.Id)) == "Content");
+        await Eventually(() => _host.FileSystem.IsInSync(rel));
+        Assert.Equal("Content", await File.ReadAllTextAsync(path, Ct));
     }
 
     [Fact]

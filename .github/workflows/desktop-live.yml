@@ -1,0 +1,47 @@
+name: Desktop live
+
+# The desktop sync core against a real server: scripts/desktop-live-tests.sh builds the images from the checkout,
+# starts a throwaway stack and runs LiveServerTests, which skip in the Desktop workflow. Nightly as well, because a
+# change of the server alone does not start it.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/desktop/src/Synclet.Sync.Core/**
+      - apps/desktop/tests/Synclet.Sync.Core.Tests/**
+      - scripts/desktop-live-tests.sh
+      - .github/workflows/desktop-live.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: '47 2 * * *'
+  workflow_dispatch:
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: desktop-live-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 10.0.x
+      - run: bash scripts/desktop-live-tests.sh
+        env:
+          DESKTOPLIVE_LOGS: '1'

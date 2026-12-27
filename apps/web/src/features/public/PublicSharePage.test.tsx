@@ -126,4 +126,54 @@ describe('PublicSharePage', () => {
     expect(screen.getByText(/the owner has turned off downloads/)).toBeInTheDocument();
     noSessionCalls(urls);
   });
+
+  const viewOnly = (name: string, mime: string) => ({ ...folderInfo, id: 'f_t', name, type: 'file', mime, size: 20, allowDownload: false, allowUpload: false });
+  const showFile = (name: string, mime: string, content: Response) => {
+    const urls = mockServer((url) => (url === BASE ? json(200, viewOnly(name, mime)) : url === `${BASE}/items/f_t/content` ? content : undefined));
+    renderAt(`/s/${TOKEN}`);
+    return urls;
+  };
+
+  it('shows the text of a view-only text file, never as markup', async () => {
+    const urls = showFile('notes.txt', 'text/plain', new Response('Hello <img src=x onerror=alert(1)>'));
+    expect(await screen.findByText('Hello <img src=x onerror=alert(1)>')).toBeInTheDocument();
+    expect(document.querySelector('img[src="x"]')).toBeNull();
+    expect(screen.queryByText(/There's no preview/)).toBeNull();
+    noSessionCalls(urls);
+  });
+
+  it('renders a view-only markdown file sanitized', async () => {
+    showFile('README.md', 'text/markdown', new Response('# Trip\n\n<script>window.pwned = 1</script><img src=x onerror="alert(1)">\n\n[x](javascript:alert(1))'));
+    expect(await screen.findByRole('heading', { name: 'Trip' })).toBeInTheDocument();
+    const article = document.querySelector('article')!;
+    expect(article.querySelector('script, img, [onerror], [href]')).toBeNull();
+    expect(article.textContent).not.toContain('pwned');
+  });
+
+  it('highlights a view-only code file', async () => {
+    showFile('app.js', 'text/javascript', new Response('const x = "<b>";'));
+    await vi.waitFor(() => expect(document.querySelector('.hljs-keyword')?.textContent).toBe('const'));
+    expect(document.querySelector('code b')).toBeNull();
+  });
+
+  it('falls back to the no-preview panel when the server refuses the content', async () => {
+    showFile('data.json', 'application/json', json(403, { code: 'forbidden' }));
+    expect(await screen.findByText(/There's no preview/)).toBeInTheDocument();
+  });
+
+  it('loads the other share when the token in the address changes', async () => {
+    mockServer((url) => (url === BASE ? json(200, folderInfo)
+      : url === '/api/public/shares/other' ? json(200, { ...folderInfo, id: 'd_2', name: 'Rechnungen' })
+        : url.endsWith('/items') ? json(200, []) : undefined));
+    const router = renderAt(`/s/${TOKEN}`);
+    expect(await screen.findByRole('heading', { name: 'Urlaub 2026' })).toBeInTheDocument();
+    await act(async () => { await router.navigate('/s/other'); });
+    expect(await screen.findByRole('heading', { name: 'Rechnungen' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Urlaub 2026' })).toBeNull();
+  });
+
+  it('frames a PDF without passing the address of the share on', async () => {
+    showFile('plan.pdf', 'application/pdf', new Response(''));
+    expect(await screen.findByTitle('plan.pdf')).toHaveAttribute('referrerpolicy', 'no-referrer');
+  });
 });

@@ -8,10 +8,15 @@
     <string name="uploads_conflict_copy">Saved as a conflict copy: %1$s</string>
     <string name="uploads_retry">Try Again</string>
     <string name="uploads_remove">Remove</string>
+    <string name="uploads_discard">Discard Change</string>
     <string name="uploads_cancel">Cancel</string>
     <string name="uploads_clear_done">Remove Finished</string>
     <string name="uploads_to">To %1$s</string>
     <string name="uploads_menu">Menu</string>
+    <plurals name="uploads_not_added">
+        <item quantity="one">%1$d file could not be added: %2$s</item>
+        <item quantity="other">%1$d files could not be added: %2$s</item>
+    </plurals>
     <string name="share_sign_in_hint">Sign in to Synclet in the app first.</string>
     <string name="share_open_app">Open Synclet</string>
     <string name="share_destination">Destination</string>

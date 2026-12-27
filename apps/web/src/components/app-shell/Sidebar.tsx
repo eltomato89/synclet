@@ -1,15 +1,15 @@
 import type { SyncAccount } from '@synclet/shared';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronsUpDown, Clock, Folder, Lock, LogOut, Share2, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
+import { useQuery } from '@tanstack/react-query';
+import { ChevronsUpDown, Clock, Folder, Lock, LogOut, MonitorSmartphone, Share2, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import { Wordmark } from '@/components/brand/Logo';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useUpdateAvailable } from '@/features/admin/queries';
 import { SpaceIcon } from '@/features/spaces/SpaceIcon';
@@ -88,7 +88,7 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
       <SpacesNav current={currentSpace} onNavigate={onNavigate} />
       <div className="mt-auto flex flex-col gap-3 p-2 pb-3">
         <StorageMeter />
-        <UserMenu />
+        <UserMenu onNavigate={onNavigate} />
       </div>
     </div>
   );
@@ -140,37 +140,37 @@ function StorageMeter() {
     queryFn: () => api<SyncAccount>('/sync/v1/account'),
   });
   if (isError) return null;
-  const locale = i18n.language;
-  const hasQuota = !!data && data.quotaBytes > 0;
-  const percent = hasQuota ? Math.min(100, (data.usedBytes / data.quotaBytes) * 100) : 0;
   return (
     <div className="px-2.5">
       <div className="mb-1.5 text-xs font-medium text-foreground">{t('shell.storage')}</div>
       {isPending ? (
         <Skeleton className="h-4 w-24" />
       ) : (
-        <>
-          {hasQuota && <Progress value={percent} className="mb-1.5 h-1 bg-border" aria-label={t('shell.storage')} />}
-          <p className="text-xs text-muted-foreground tabular-nums">
-            {hasQuota
-              ? t('shell.storageOf', { used: formatBytes(data.usedBytes, locale), quota: formatBytes(data.quotaBytes, locale) })
-              : t('shell.storageUsed', { used: formatBytes(data?.usedBytes ?? 0, locale) })}
-          </p>
-        </>
+        <p className="text-xs text-muted-foreground tabular-nums">
+          {t('shell.storageUsed', { used: formatBytes(data.usedBytes, i18n.language) })}
+        </p>
       )}
     </div>
   );
 }
 
-function UserMenu() {
+function UserMenu({ onNavigate }: { onNavigate?: () => void }) {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   if (!user) return null;
   const onLogout = async () => {
-    await logout();
-    queryClient.clear();
+    try {
+      await logout();
+    } catch {
+      // The refresh cookie is still valid: showing the login page would only pretend to be signed out.
+      toast.error(t('shell.logoutFailed'), {
+        id: 'logout-failed', duration: Infinity, closeButton: true,
+        action: { label: t('common.retry'), onClick: () => void onLogout() },
+      });
+      return;
+    }
+    toast.dismiss('logout-failed');
     navigate('/login', { replace: true });
   };
   return (
@@ -199,6 +199,13 @@ function UserMenu() {
           </span>
           <span className="block truncate text-xs text-muted-foreground">{user.email ?? user.username}</span>
         </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem asChild>
+          <Link to="/devices" onClick={onNavigate}>
+            <MonitorSmartphone className="text-muted-foreground" />
+            {t('shell.devices')}
+          </Link>
+        </DropdownMenuItem>
         <DropdownMenuSeparator />
         <ThemeToggle />
         <DropdownMenuSeparator />

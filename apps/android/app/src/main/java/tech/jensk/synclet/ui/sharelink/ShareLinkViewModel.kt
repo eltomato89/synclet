@@ -11,16 +11,26 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl
 import tech.jensk.synclet.core.api.CreateShareLink
+import tech.jensk.synclet.core.api.ErrorCodes
 import tech.jensk.synclet.core.api.Patch
 import tech.jensk.synclet.core.api.ShareLink
 import tech.jensk.synclet.core.api.ShareLinkPatch
 import tech.jensk.synclet.core.api.ShareLinks
 import tech.jensk.synclet.core.api.SyncApi
+import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.core.api.createShareLink
 import tech.jensk.synclet.core.api.deleteShareLink
 import tech.jensk.synclet.core.api.patchShareLink
 import tech.jensk.synclet.core.api.shareLinks
+
+/** Shortest new password of a share link, as in the web form. */
+internal const val PASSWORD_MIN = 6
+
+/** The server names the refused field: `400 invalid_request`, "password: ...". */
+internal fun isPasswordRefused(error: Throwable): Boolean =
+    error is SyncError.Http && error.code == ErrorCodes.INVALID_REQUEST &&
+        error.serverMessage.orEmpty().split("; ").any { it.startsWith("password:") }
 
 class ShareLinkViewModel(
     private val api: SyncApi, private val origin: HttpUrl, val item: SyncItem, private val now: () -> Instant = Instant::now,
@@ -35,7 +45,11 @@ class ShareLinkViewModel(
         val error: Throwable? = null, val url: String? = null, val shareEvent: Int = 0,
         /** False until the existing links were read; saving before that could create a duplicate link. */
         val loaded: Boolean = false,
+        /** Why the last save was not sent; cleared by the next edit. */
+        val passwordProblem: PasswordProblem? = null,
     )
+
+    enum class PasswordProblem { REQUIRED, TOO_SHORT }
 
     private val mutable = MutableStateFlow(State())
     val state: StateFlow<State> = mutable.asStateFlow()
@@ -69,13 +83,17 @@ class ShareLinkViewModel(
     /** The UI has opened the system chooser for the current [State.shareEvent]. */
     fun shareConsumed() = mutable.update { it.copy(shareEvent = 0) }
 
-    fun edit(transform: (Form) -> Form) = mutable.update { it.copy(form = transform(it.form)) }
+    fun edit(transform: (Form) -> Form) = mutable.update { it.copy(form = transform(it.form), passwordProblem = null) }
 
     /** Creates the link or saves the changes, then asks the UI to open the share sheet (shareEvent + 1). */
     fun save() = viewModelScope.launch {
         val s = mutable.value
         if (!s.loaded || s.busy) return@launch
         val f = s.form
+        passwordProblem(f, s.active)?.let { problem ->
+            mutable.update { it.copy(passwordProblem = problem, error = null) }
+            return@launch
+        }
         mutable.update { it.copy(busy = true, error = null) }
         try {
             val link = s.active?.let { active ->
@@ -101,6 +119,14 @@ class ShareLinkViewModel(
         } catch (e: Exception) {
             mutable.update { it.copy(busy = false, error = e) }
         }
+    }
+
+    /** The rule of the web form; an empty field on a protected link keeps the current password. */
+    private fun passwordProblem(form: Form, active: ShareLink?): PasswordProblem? = when {
+        !form.usePassword || (form.password.isEmpty() && active?.hasPassword == true) -> null
+        form.password.isEmpty() -> PasswordProblem.REQUIRED
+        form.password.length < PASSWORD_MIN -> PasswordProblem.TOO_SHORT
+        else -> null
     }
 
     fun revoke() = viewModelScope.launch {

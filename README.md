@@ -27,7 +27,7 @@ Synclet turns a folder on your server into a cloud drive you can use from the br
 ## What you get
 
 - **Web app:** upload, browse and search, including the text inside your documents. Previews for photos (HEIC too), videos, PDFs and text. Select many files at once to move, copy or download them as a ZIP.
-- **Apps** for Mac, [iPhone & iPad](https://apps.apple.com/us/app/synclet/id6823623120) and [Android](https://play.google.com/store/apps/details?id=tech.jensk.synclet).
+- **Apps** for Mac, [iPhone & iPad](https://apps.apple.com/us/app/synclet/id6823623120) and [Android](https://play.google.com/store/apps/details?id=tech.jensk.synclet), plus a [Windows app](docs/apps.md#windows-client-preview) as a preview.
 - **Share links** with an optional password and expiry date.
 - **Trash** for 30 days, and optional file versions.
 - **Optional:** edit Office documents in the browser (Euro-Office) and sign in with your identity provider (OIDC or forward-auth).
@@ -66,7 +66,7 @@ Then check `SYNCLET_DATA` and `SYNCLET_META` in `.env`, and set `SYNCLET_VERSION
 docker compose up -d
 ```
 
-Open `http://localhost:8080` and create your account. Your username becomes your folder in `/srv/files`. If a folder with that name already exists, its files show up right away.
+Open `http://localhost:8080` and create your account. The setup code it asks for is in the server log: `docker compose logs server | grep 'Setup code'`. Your username becomes your folder in `/srv/files`. If a folder with that name already exists, its files show up right away.
 
 Next steps: [put it behind your reverse proxy](docs/configuration.md#behind-another-reverse-proxy), [add shared folders and NAS shares](deploy/README.md#team-folders-and-external-storage), [install the apps](docs/apps.md).
 

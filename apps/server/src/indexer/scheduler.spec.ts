@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -8,6 +9,11 @@ import { DiscoveryService } from '../spaces/discovery.service';
 import { trashStagingName } from '../common/names';
 import { FilesService } from '../files/files.service';
 import { TrashService } from '../trash/trash.service';
+import { DerivativesGc } from '../derivatives/derivatives-gc';
+import { ItemStore } from '../journal/item-store';
+import { JournalService } from '../journal/journal.service';
+import { TusService } from '../uploads/tus';
+import { VersionsService } from '../versions/versions.service';
 import { IndexerService } from './indexer.service';
 import { SchedulerService } from './scheduler.service';
 import { WatcherService } from './watcher.service';
@@ -20,7 +26,7 @@ describe('SchedulerService', () => {
   it('removes leftover temp files at startup and scans all users', async () => {
     const user = await createTestUser(ctx);
     const root = path.join(ctx.config.dataRoot, user.username);
-    await writeFile(path.join(root, '.synclet-tmp-dead'), 'partial');
+    await writeFile(path.join(root, '.synclet-tmp-00000000000dead0'), 'partial');
     await writeFile(path.join(root, 'real.txt'), 'x');
     const s = ctx.app.get(SchedulerService);
     expect(await s.startupCleanup()).toBe(1);
@@ -49,22 +55,41 @@ describe('SchedulerService', () => {
     const user = await createTestUser(ctx);
     const root = path.join(ctx.config.dataRoot, user.username);
     const outside = await mkdtemp(path.join(os.tmpdir(), 'synclet-outside-'));
-    await writeFile(path.join(outside, '.synclet-tmp-keep'), 'x');
+    await writeFile(path.join(outside, '.synclet-tmp-0000000000000ee9'), 'x');
     await mkdir(path.join(root, 'a', 'b'), { recursive: true });
-    await mkdir(path.join(root, '.synclet-tmp-dir', 'inner'), { recursive: true });
-    await writeFile(path.join(root, '.synclet-tmp-dir', 'inner', 'f'), 'x');
-    await writeFile(path.join(root, 'a', 'b', '.synclet-tmp-deep'), 'x');
-    await writeFile(path.join(root, 'a', '.synclet-tmp-fresh'), 'x');
+    await mkdir(path.join(root, '.synclet-tmp-000000000000d140', 'inner'), { recursive: true });
+    await writeFile(path.join(root, '.synclet-tmp-000000000000d140', 'inner', 'f'), 'x');
+    await writeFile(path.join(root, 'a', 'b', '.synclet-tmp-0000000000deeb00'), 'x');
+    await writeFile(path.join(root, 'a', '.synclet-tmp-000000000f4e5400'), 'x');
     await mkdir(path.join(root, '.synclet-trash-x'));
-    await writeFile(path.join(root, '.synclet-trash-x', '.synclet-tmp-intrash'), 'x');
+    await writeFile(path.join(root, '.synclet-trash-x', '.synclet-tmp-00000000014a5400'), 'x');
     await symlink(outside, path.join(root, 'a', 'link'));
-    await symlink(outside, path.join(root, '.synclet-tmp-link'));
+    await symlink(outside, path.join(root, '.synclet-tmp-0000000000114c00'));
     expect(await ctx.app.get(SchedulerService).startupCleanup()).toBe(3);
-    expect((await readdir(root)).sort()).toEqual(['.synclet-tmp-link', '.synclet-trash-x', 'a']);
+    expect((await readdir(root)).sort()).toEqual(['.synclet-tmp-0000000000114c00', '.synclet-trash-x', 'a']);
     expect((await readdir(path.join(root, 'a'))).sort()).toEqual(['b', 'link']);
-    expect(await readdir(path.join(root, '.synclet-trash-x'))).toEqual(['.synclet-tmp-intrash']);
-    expect(await readdir(outside)).toEqual(['.synclet-tmp-keep']);
+    expect(await readdir(path.join(root, '.synclet-trash-x'))).toEqual(['.synclet-tmp-00000000014a5400']);
+    expect(await readdir(outside)).toEqual(['.synclet-tmp-0000000000000ee9']);
     await rm(outside, { recursive: true, force: true });
+  });
+
+  it('cleanup spares names that only look like temp entries of the server', async () => {
+    const user = await createTestUser(ctx);
+    const nas = await createTestSpace(ctx, 'NAS', 'external');
+    const names = ['.synclet-tmp-backup', '.synclet-tmp-2024', '.synclet-tmp-0A1B2C3D4E5F6A7B', '.synclet-tmp-0a1b2c3d4e5f6a7', '.synclet-tmp-0a1b2c3d4e5f6a7b8'].sort();
+    for (const dir of [path.join(ctx.config.dataRoot, user.username), path.join(ctx.config.dataRoot, user.username, 'a'), path.join(nas.rootPath, 'a')]) {
+      for (const n of names) {
+        await mkdir(path.join(dir, n), { recursive: true });
+        await writeFile(path.join(dir, n, 'mine.txt'), 'x');
+      }
+    }
+    const s = ctx.app.get(SchedulerService);
+    expect(await s.startupCleanup()).toBe(0);
+    expect(await s.deepCleanup(new Date(Date.now() + 1000))).toBe(0);
+    expect(await readdir(path.join(ctx.config.dataRoot, user.username, 'a'))).toEqual(names);
+    expect(await readdir(path.join(nas.rootPath, 'a', names[0]))).toEqual(['mine.txt']);
+    await s.scanAll(); // still ignored, as before
+    expect((await ctx.prisma.item.findMany()).map((i) => i.path)).toEqual(['a', 'a']);
   });
 
   it('scanAll refreshes the watcher user map (disabled users are dropped)', async () => {
@@ -196,10 +221,41 @@ describe('SchedulerService', () => {
     }
   });
 
-  it('maintenance expires old trash entries', async () => {
-    const expire = jest.spyOn(ctx.app.get(TrashService), 'expire').mockResolvedValue(0);
+  it('one failing maintenance step does not skip the others', async () => {
+    const user = await createTestUser(ctx);
+    const bob = await createTestUser(ctx, 'bob');
+    const fail = (name: string) => () => Promise.reject(new Error(`${name} broken`));
+    const trim = jest.spyOn(ctx.app.get(JournalService), 'trim').mockImplementation(fail('trim'));
+    const steps = [
+      jest.spyOn(ctx.app.get(ItemStore), 'purgeTombstones').mockImplementation(fail('tombstones')),
+      jest.spyOn(ctx.app.get(TrashService), 'expire').mockImplementation(fail('trash')),
+      jest.spyOn(ctx.app.get(VersionsService), 'prune').mockImplementation(fail('versions')),
+      jest.spyOn(ctx.app.get(TusService), 'expire').mockImplementation(fail('uploads')),
+      jest.spyOn(ctx.app.get(DerivativesGc), 'run').mockImplementation(fail('derivatives')),
+    ];
+    const old = new Date(Date.now() - 40 * 24 * 3600 * 1000);
+    await ctx.prisma.session.create({ data: { userId: user.id, tokenHash: 'old', expiresAt: old } });
+    await ctx.prisma.operation.create({ data: { userId: user.id, kind: 'delete', status: 'done', finishedAt: old } });
+    const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     await ctx.app.get(SchedulerService).maintenance();
-    expect(expire).toHaveBeenCalledTimes(1);
+    expect(trim.mock.calls.map(([id]) => id).sort()).toEqual([user.id, bob.id].sort());
+    for (const s of steps) expect(s).toHaveBeenCalledTimes(1);
+    expect(await ctx.prisma.session.count()).toBe(0);
+    expect(await ctx.prisma.operation.count()).toBe(0);
+    const logged = error.mock.calls.map(([m]) => String(m)).join('\n');
+    for (const name of ['trim', 'tombstones', 'trash', 'versions', 'uploads', 'derivatives']) expect(logged).toContain(`${name} broken`);
+  });
+
+  it('maintenance expires old trash entries', async () => {
+    const user = await createTestUser(ctx);
+    const files = ctx.app.get(FilesService);
+    for (const name of ['old.txt', 'young.txt']) await files.remove(personalSpace(ctx, user), (await files.upload(personalSpace(ctx, user), null, name, Readable.from([Buffer.from('x')]), {})).id);
+    await files.pendingTrash();
+    const old = await ctx.prisma.trashEntry.findFirstOrThrow({ where: { name: 'old.txt' } });
+    await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: new Date(Date.now() - 1000) } });
+    await ctx.app.get(SchedulerService).maintenance();
+    expect((await ctx.prisma.trashEntry.findMany()).map((e) => e.name)).toEqual(['young.txt']);
+    expect(existsSync(old.storePath)).toBe(false);
   });
 
   it('maintenance purges sessions expired or revoked more than 30 days ago', async () => {
@@ -240,9 +296,24 @@ describe('SchedulerService', () => {
     expect(s.lastFullScanAt).toBeInstanceOf(Date);
   });
 
+  it('a partial scan does not count as a completed one', async () => {
+    const user = await createTestUser(ctx);
+    await mkdir(path.join(ctx.config.dataRoot, user.username, 'a'));
+    const s = ctx.app.get(SchedulerService);
+    const indexer = ctx.app.get(IndexerService) as unknown as { listDisk(abs: string): Promise<unknown> };
+    const orig = indexer.listDisk.bind(indexer);
+    const spy = jest.spyOn(indexer, 'listDisk').mockImplementation((abs) =>
+      path.basename(abs) === 'a' ? Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' })) : orig(abs));
+    await s.scanAll();
+    expect(s.lastFullScanAt).toBeNull();
+    spy.mockRestore();
+    await s.scanAll();
+    expect(s.lastFullScanAt).toBeInstanceOf(Date);
+  });
+
   it('startup discovers spaces and cleans temp leftovers in team and storage roots', async () => {
     await mkdir(path.join(ctx.config.teamsRoot, 'Familie'));
-    await writeFile(path.join(ctx.config.teamsRoot, 'Familie', '.synclet-tmp-dead'), 'x');
+    await writeFile(path.join(ctx.config.teamsRoot, 'Familie', '.synclet-tmp-00000000000dead0'), 'x');
     await writeFile(path.join(ctx.config.teamsRoot, 'Familie', 'keep.txt'), 'x');
     const s = ctx.app.get(SchedulerService);
     await s.startup();
@@ -254,25 +325,25 @@ describe('SchedulerService', () => {
     const nas = await createTestSpace(ctx, 'NAS', 'external');
     const team = await createTestSpace(ctx, 'Familie');
     await mkdir(path.join(nas.rootPath, 'a', 'b'), { recursive: true });
-    await writeFile(path.join(nas.rootPath, '.synclet-tmp-top'), 'x');
-    await writeFile(path.join(nas.rootPath, 'a', 'b', '.synclet-tmp-deep'), 'x');
+    await writeFile(path.join(nas.rootPath, '.synclet-tmp-0000000000007090'), 'x');
+    await writeFile(path.join(nas.rootPath, 'a', 'b', '.synclet-tmp-0000000000deeb00'), 'x');
     await mkdir(path.join(team.rootPath, 'd'));
-    await writeFile(path.join(team.rootPath, 'd', '.synclet-tmp-deep'), 'x');
+    await writeFile(path.join(team.rootPath, 'd', '.synclet-tmp-0000000000deeb00'), 'x');
     const s = ctx.app.get(SchedulerService);
     expect(await s.startupCleanup()).toBe(1);
     expect(await readdir(nas.rootPath)).toEqual(['a']);
-    expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual(['.synclet-tmp-deep']);
-    expect(await readdir(path.join(team.rootPath, 'd'))).toEqual(['.synclet-tmp-deep']);
+    expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual(['.synclet-tmp-0000000000deeb00']);
+    expect(await readdir(path.join(team.rootPath, 'd'))).toEqual(['.synclet-tmp-0000000000deeb00']);
 
     // Background sweep after listen: only leftovers from before the boot, never an in-flight temp.
     await new Promise((r) => setTimeout(r, 30));
     const bootAt = new Date();
     await new Promise((r) => setTimeout(r, 30));
-    await writeFile(path.join(nas.rootPath, 'a', '.synclet-tmp-inflight'), 'x');
+    await writeFile(path.join(nas.rootPath, 'a', '.synclet-tmp-0000000000f11687'), 'x');
     expect(await s.deepCleanup(bootAt)).toBe(2);
     expect(await readdir(path.join(nas.rootPath, 'a', 'b'))).toEqual([]);
     expect(await readdir(path.join(team.rootPath, 'd'))).toEqual([]);
-    expect((await readdir(path.join(nas.rootPath, 'a'))).sort()).toEqual(['.synclet-tmp-inflight', 'b']);
+    expect((await readdir(path.join(nas.rootPath, 'a'))).sort()).toEqual(['.synclet-tmp-0000000000f11687', 'b']);
   });
 
   it('honours a per-space scan interval for periodic cycles', async () => {
@@ -292,5 +363,21 @@ describe('SchedulerService', () => {
     fullScan.mockClear();
     await s.scanAll();
     expect(fullScan.mock.calls.map(([sp]) => sp.id).sort()).toEqual([fast.id, slow.id].sort());
+  });
+
+  it('every periodic cycle retries failed moves to the trash', async () => {
+    const s = ctx.app.get(SchedulerService);
+    jest.spyOn(s, 'scanAll').mockResolvedValue();
+    const called = new Promise<void>((resolve) => {
+      jest.spyOn(ctx.app.get(TrashService), 'retryMoves').mockImplementation(async () => { resolve(); return 0; });
+    });
+    const inner = s as unknown as { cycleMs: number; scheduleNextScan(): void };
+    inner.cycleMs = 5;
+    inner.scheduleNextScan();
+    try {
+      await called;
+    } finally {
+      s.onModuleDestroy();
+    }
   });
 });

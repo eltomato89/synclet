@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readdir, readFile, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { logFsOps } from '../../test/fs-log';
 import { isIgnored, isTempName } from '../common/names';
 import { copyNoReplace, copyThenRemove, copyTreeTracked, linkNoReplace, moveAcrossFs, moveNoReplace, replaceAtomic } from './fs-ops';
 
@@ -80,6 +81,64 @@ describe('cross-device move (copyThenRemove, the EXDEV half of moveAcrossFs)', (
     expect(await readFile(path.join(dir, 'out', 'f'), 'utf8')).toBe('host');
     expect(await readFile(path.join(dir, 'f'), 'utf8')).toBe('mine');
     expect((await readdir(path.join(dir, 'out'))).sort()).toEqual(['d', 'f']);
+  });
+
+  it('flushes every copied file and folder and the published name before the source goes', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'synclet-ops-'));
+    await mkdir(path.join(dir, 'd', 'sub'), { recursive: true });
+    await writeFile(path.join(dir, 'd', 'x'), 'x');
+    await writeFile(path.join(dir, 'd', 'sub', 'y'), 'y');
+    await mkdir(path.join(dir, 'out'));
+    const log = logFsOps();
+    try {
+      await copyThenRemove(path.join(dir, 'd'), path.join(dir, 'out', 'd'));
+    } finally {
+      jest.restoreAllMocks();
+    }
+    const rel = log.map((l) => l.replace(`${dir}/`, '').replace(/\.synclet-tmp-[0-9a-f]+/, 'TMP'));
+    const published = rel.indexOf('rename out/d');
+    expect(rel.slice(0, published).sort()).toEqual(['sync out/TMP', 'sync out/TMP/sub', 'sync out/TMP/sub/y', 'sync out/TMP/x']);
+    expect(rel.slice(published + 1).filter((l) => l !== 'rm out/TMP')).toEqual(['sync out', 'rm d']);
+  });
+
+  it('keeps the source when the copy cannot be flushed', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'synclet-ops-'));
+    await writeFile(path.join(dir, 'f'), 'only copy');
+    await mkdir(path.join(dir, 'out'));
+    const fsp = jest.requireActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const real = fsp.open;
+    jest.spyOn(fsp, 'open').mockImplementation(async (...args: Parameters<typeof real>) => {
+      const fh = await real(...args);
+      fh.sync = () => Promise.reject(Object.assign(new Error('EIO'), { code: 'EIO' }));
+      return fh;
+    });
+    try {
+      await expect(copyThenRemove(path.join(dir, 'f'), path.join(dir, 'out', 'f'))).rejects.toMatchObject({ code: 'EIO' });
+    } finally {
+      jest.restoreAllMocks();
+    }
+    expect(await readFile(path.join(dir, 'f'), 'utf8')).toBe('only copy');
+    expect(await readdir(path.join(dir, 'out'))).toEqual([]);
+  });
+
+  it('works on file systems that cannot fsync folders', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'synclet-ops-'));
+    await writeFile(path.join(dir, 'f'), 'file');
+    await mkdir(path.join(dir, 'out'));
+    const fsp = jest.requireActual<typeof import('node:fs/promises')>('node:fs/promises');
+    const real = fsp.open;
+    jest.spyOn(fsp, 'open').mockImplementation(async (...args: Parameters<typeof real>) => {
+      const fh = await real(...args);
+      if ((await fh.stat()).isDirectory()) fh.sync = () => Promise.reject(Object.assign(new Error('EINVAL'), { code: 'EINVAL' }));
+      return fh;
+    });
+    try {
+      await copyThenRemove(path.join(dir, 'f'), path.join(dir, 'out', 'f'));
+    } finally {
+      jest.restoreAllMocks();
+    }
+    expect(await readdir(dir)).toEqual(['out']);
+    expect(await readFile(path.join(dir, 'out', 'f'), 'utf8')).toBe('file');
   });
 
   it('uses temp names the indexer ignores', () => {

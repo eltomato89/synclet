@@ -35,6 +35,9 @@ public interface ISyncHost
     /// <summary>
     /// Items of listed folders changed: on the server (drains, listings) or through this client's own writes
     /// (<see cref="ItemChange.Local"/>; content of local changes must not be replaced, see there).
+    /// Returning means the platform took them (applied, or durably remembered to apply): remote changes whose call
+    /// threw or did not return before the process ended are reported again at the next start, from the state before to
+    /// the then current one, so applying a change twice must be harmless.
     /// </summary>
     void OnRemoteChanged(IReadOnlyList<ItemChange> changes);
 }

@@ -56,6 +56,8 @@ const MESSAGES: Record<string, string> = {
   'username or email already in use': 'userTaken',
   'folder is already assigned to a user': 'folderTaken',
   'folder to adopt does not exist': 'folderMissing',
+  'folder already exists and was not selected to be adopted': 'folderExists',
+  'the entry with this name in the data folder is not a real folder': 'folderNotReal',
   'invalid username': 'usernameInvalid',
 };
 
@@ -76,7 +78,7 @@ export function userErrorField(err: unknown): keyof UserFormErrors | 'role' | un
   if (!(err instanceof ApiError)) return undefined;
   switch (MESSAGES[err.message]) {
     case 'emailTaken': return 'email';
-    case 'usernameInvalid': case 'folderTaken': case 'folderMissing': return 'username';
+    case 'usernameInvalid': case 'folderTaken': case 'folderMissing': case 'folderExists': case 'folderNotReal': return 'username';
     case 'lastAdmin': return 'role';
     default: return undefined;
   }

@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { constants } from 'node:fs';
-import { mkdir, mkdtemp, open, rm } from 'node:fs/promises';
+import { type FileHandle, mkdir, mkdtemp, open, rm } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { APP_CONFIG, AppConfig } from '../config';
@@ -32,27 +32,40 @@ const HEIF_EXTS = new Set(['heic', 'heif']);
 
 const tryOpen = async (abs: string) => open(abs, constants.O_RDONLY | constants.O_NOFOLLOW);
 
+/** The first `length` bytes (fewer at the end of the file); one read() may return less than asked for. */
+async function readStart(fh: FileHandle, length: number): Promise<Buffer> {
+  const buf = Buffer.alloc(length);
+  let done = 0;
+  while (done < length) {
+    const { bytesRead } = await fh.read(buf, done, length - done, done);
+    if (bytesRead === 0) break;
+    done += bytesRead;
+  }
+  return buf.subarray(0, done);
+}
+
 /** Reads at most `max` bytes; throws BadInputError if the file is larger. */
 async function readCapped(abs: string, max: number): Promise<Buffer> {
   const fh = await tryOpen(abs);
   try {
     const st = await fh.stat();
     if (!st.isFile() || st.size > max) throw new BadInputError(`file too large to rasterize (${st.size} bytes)`);
-    const buf = Buffer.alloc(st.size);
-    const { bytesRead } = await fh.read(buf, 0, st.size, 0);
-    return buf.subarray(0, bytesRead);
+    return await readStart(fh, st.size);
   } finally {
     await fh.close();
   }
 }
 
-/** True if the file starts like XML/SVG (libvips would otherwise sniff and render it from the path). */
+/**
+ * True if the file starts like XML/SVG (libvips would otherwise sniff and render it from the path).
+ * Throws BadInputError for gzip data: no image format we accept, but libvips would open it as SVGZ.
+ */
 async function looksLikeXml(abs: string): Promise<boolean> {
   const fh = await tryOpen(abs);
   try {
-    const buf = Buffer.alloc(512);
-    const { bytesRead } = await fh.read(buf, 0, 512, 0);
-    const head = buf.subarray(0, bytesRead).toString('utf8').replace(/^﻿/, '').trimStart();
+    const buf = await readStart(fh, 512);
+    if (buf[0] === 0x1f && buf[1] === 0x8b) throw new BadInputError('gzip data is not an image');
+    const head = buf.toString('utf8').replace(/^﻿/, '').trimStart();
     return head.startsWith('<');
   } finally {
     await fh.close();
@@ -70,7 +83,7 @@ export class Thumbnailer {
   ) {}
 
   /**
-   * Writes `thumb-256.webp` and `thumb-1024.webp` (plus `poster.webp` for videos) for `job.sha`.
+   * Writes `thumb-256.webp` and `thumb-1024.webp` for `job.sha`.
    * Throws BadInputError for undecodable input and tool errors for tool failures/timeouts.
    */
   async generateThumb(job: { sha: string }, src: ThumbSource): Promise<ThumbResult> {
@@ -86,18 +99,16 @@ export class Thumbnailer {
     const tmpDir = await mkdtemp(path.join(tmpRoot, 'job-'));
     try {
       let input: string | Buffer = src.abs;
-      let poster = false;
       if (HEIF_EXTS.has(ext)) {
         input = await this.tool(() => heifToJpeg(src.abs, path.join(tmpDir, 'heif'), this.toolOptions));
       } else if (PDF_EXTS.includes(ext)) {
         input = await this.tool(() => pdfFirstPage(src.abs, path.join(tmpDir, 'page'), this.toolOptions));
       } else if (VIDEO_EXTS.includes(ext)) {
         input = await this.tool(() => videoFrame(src.abs, path.join(tmpDir, 'frame'), this.toolOptions));
-        poster = true;
       } else if (SVG_EXTS.includes(ext) || (IMAGE_EXTS.includes(ext) && (await looksLikeXml(src.abs)))) {
         input = await readCapped(src.abs, SVG_MAX_BYTES);
       }
-      const meta = await this.render(job.sha, input, poster);
+      const meta = await this.render(job.sha, input);
       return { status: 'done', meta };
     } finally {
       await rm(tmpDir, { recursive: true, force: true });
@@ -114,7 +125,7 @@ export class Thumbnailer {
     }
   }
 
-  private async render(sha: string, input: string | Buffer, poster: boolean): Promise<Record<string, unknown>> {
+  private async render(sha: string, input: string | Buffer): Promise<Record<string, unknown>> {
     try {
       const info = await sharp(input, SHARP_INPUT).metadata();
       if (!info.format || !RASTER_FORMATS.has(info.format)) throw new BadInputError(`unsupported image format ${info.format ?? 'unknown'}`);
@@ -128,18 +139,14 @@ export class Thumbnailer {
       const small = await sharp(large, SHARP_INPUT).timeout(SHARP_TIMEOUT)
         .resize({ width: 256, height: 256, fit: 'inside', withoutEnlargement: true })
         .webp({ quality: QUALITY }).toBuffer();
-      if (poster) {
-        const p = await sharp(input, SHARP_INPUT).timeout(SHARP_TIMEOUT).rotate()
-          .resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true })
-          .webp({ quality: QUALITY }).toBuffer();
-        await this.store.writeAtomic(this.store.pathFor(sha, 'poster'), p);
-      }
       await this.store.writeAtomic(this.store.pathFor(sha, 'thumb', 1024), large);
       await this.store.writeAtomic(this.store.pathFor(sha, 'thumb', 256), small);
-      return { sizes: [256, 1024], poster, width, height, format: info.format };
+      return { sizes: [256, 1024], width, height, format: info.format };
     } catch (e) {
       if (e instanceof BadInputError) throw e;
-      // sharp/libvips errors (pixel limit, truncated or corrupt data, timeout) describe the input.
+      // sharp reports its time limit as a libvips progress line without an error code.
+      if (e instanceof Error && /^timeout: \d+% complete$/m.test(e.message)) throw e;
+      // Other code-less errors include the pixel limit and truncated or corrupt data.
       if (e instanceof Error && !('code' in e)) throw new BadInputError(e.message);
       throw e;
     }

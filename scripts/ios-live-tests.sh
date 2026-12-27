@@ -19,7 +19,8 @@
 #                                        # token (debug sign-in, device checklist) until Ctrl-C
 #
 # Env: SYNCLET_IOSLIVE_PORT / _TLS_PORT (default: the first free port from 18281 / 18644 up),
-# SYNCLET_LIVE_SIZE_MB (interrupted-transfer tests, default 48), IOS_DEVICE (simulator device
+# SYNCLET_LIVE_SIZE_MB (interrupted-transfer tests, default 48),
+# SYNCLET_LIVE_INTERRUPT (default: kills and restarts this run's server), IOS_DEVICE (simulator device
 # type, default "iPhone 18 Pro"; the UI flow expects the compact iPhone layout), IOSLIVE_LOGS=1
 # prints the server log on failure.
 set -euo pipefail
@@ -44,18 +45,21 @@ TAG=ioslive-$$
 USER_NAME=ioslive
 PASSWORD='correct horse battery staple'
 WORK=$(mktemp -d)
+SLEEP_PID=
 UDID=
 TEAM_NAME=UITeam
 mkdir -p "$WORK/files" "$WORK/meta" "$WORK/teams"
+# Loopback only: the throwaway stack (known password, test tokens) must not be reachable from the network.
 cat > "$WORK/.env" <<ENV
+SYNCLET_SETUP_TOKEN=script-setup-token
 SYNCLET_DATA=$WORK/files
 SYNCLET_META=$WORK/meta
 SYNCLET_TEAMS=$WORK/teams
 PUID=$(id -u)
 PGID=$(id -g)
 POSTGRES_PASSWORD=ioslive
-SYNCLET_PORT=$PORT
-SYNCLET_TLS_PORT=$TLS_PORT
+SYNCLET_PORT=127.0.0.1:$PORT
+SYNCLET_TLS_PORT=127.0.0.1:$TLS_PORT
 SYNCLET_SITE_ADDRESS=:80
 SYNCLET_PUBLIC_URL=http://localhost:$PORT
 SYNCLET_VERSIONS=on
@@ -74,6 +78,7 @@ YML
 DC=(docker compose -p "$PROJECT" -f "$ROOT/deploy/compose.yml" -f "$ROOT/deploy/compose.build.yml" -f "$WORK/compose.ioslive.yml" --env-file "$WORK/.env")
 cleanup() {
   local rc=$?
+  if [ -n "$SLEEP_PID" ]; then kill "$SLEEP_PID" 2>/dev/null || true; fi
   if [ "$rc" -ne 0 ] && [ "${IOSLIVE_LOGS:-0}" = 1 ]; then "${DC[@]}" logs --tail 200 server worker 2>/dev/null || true; fi
   if [ -n "$UDID" ]; then
     xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
@@ -102,7 +107,7 @@ curl -fs "localhost:$PORT/api/health" >/dev/null || fail "stack did not become h
 
 B=http://localhost:$PORT/api
 SETUP=$(curl -fsS -XPOST "$B/setup" -H 'content-type: application/json' \
-  -d "{\"username\":\"$USER_NAME\",\"displayName\":\"iOS Live\",\"password\":\"$PASSWORD\"}")
+  -d "{\"setupToken\":\"script-setup-token\",\"username\":\"$USER_NAME\",\"displayName\":\"iOS Live\",\"password\":\"$PASSWORD\"}")
 ACCESS=$(jq -r .accessToken <<<"$SETUP")
 USER_ID=$(jq -r .user.id <<<"$SETUP")
 [ -n "$ACCESS" ] && [ "$ACCESS" != null ] || fail "setup returned no access token"
@@ -112,7 +117,9 @@ USER_ID=$(jq -r .user.id <<<"$SETUP")
 # the admin spaces API (404) only skips this; the team space UI test then skips itself (no
 # TEST_RUNNER_SYNCLET_UITEST_TEAM). Admin kind `team` = Sync API kind `shared`.
 TEAM=
-if [ "$(curl -s -o /dev/null -w '%{http_code}' "$B/admin/spaces" -H "authorization: Bearer $ACCESS")" = 200 ]; then
+SPACES_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$B/admin/spaces" -H "authorization: Bearer $ACCESS") || true
+[ "$SPACES_STATUS" = 200 ] || [ "$SPACES_STATUS" = 404 ] || fail "GET /api/admin/spaces answered $SPACES_STATUS"
+if [ "$SPACES_STATUS" = 200 ]; then
   TEAM_ID=$(curl -fsS -XPOST "$B/admin/spaces" -H "authorization: Bearer $ACCESS" -H 'content-type: application/json' \
     -d "{\"name\":\"$TEAM_NAME\",\"members\":[{\"kind\":\"user\",\"id\":\"$USER_ID\",\"role\":\"write\"}]}" \
     | jq -r '.id // empty') || fail "creating the team folder $TEAM_NAME failed"
@@ -143,10 +150,13 @@ if [ "$MODE" = "--serve" ]; then
    stop/start the server: docker compose -p $PROJECT stop server / start server
    Ctrl-C removes the stack.
 INFO
-  while true; do sleep 3600; done
+  # sleep in the background + wait: the INT/TERM trap runs at once, not only after the sleep.
+  while true; do sleep 3600 & SLEEP_PID=$!; wait "$SLEEP_PID"; done
 fi
 
 if [ "$MODE" = all ] || [ "$MODE" = --kit ]; then
+  # Takes the server down and returns; it starts again in the background (LiveInterruption.swift).
+  INTERRUPT="docker compose -p $PROJECT kill server && { (sleep 5; docker compose -p $PROJECT start server) >/dev/null 2>&1 & }"
   echo "== swift test --filter Live against http://localhost:$PORT (user $USER_NAME)"
   (cd "$ROOT/apps/apple/SyncletKit" &&
     SYNCLET_LIVE_URL="http://localhost:$PORT" \
@@ -154,6 +164,8 @@ if [ "$MODE" = all ] || [ "$MODE" = --kit ]; then
     SYNCLET_LIVE_PASSWORD="$PASSWORD" \
     SYNCLET_LIVE_TOKEN="$KIT_TOKEN" \
     SYNCLET_LIVE_SIZE_MB="${SYNCLET_LIVE_SIZE_MB:-48}" \
+    SYNCLET_LIVE_INTERRUPT="${SYNCLET_LIVE_INTERRUPT:-$INTERRUPT}" \
+    SYNCLET_LIVE_RESTART_WAIT="${SYNCLET_LIVE_RESTART_WAIT:-60}" \
     swift test --filter Live)
 fi
 
@@ -179,7 +191,9 @@ if [ "$MODE" = all ] || [ "$MODE" = --ui ]; then
     return "$status"
   }
   # LaunchTests needs the fresh install (no account), so it runs before the signed-in flow
-  # (the second run only rebuilds what changed, i.e. nothing).
+  # (the second run only rebuilds what changed, i.e. nothing). The other UI test classes skip
+  # themselves here: DeviceUploadUITests needs a physical iPhone, HeroFlowUITests and
+  # StoreScreenshotsUITests are driven by hero-motion.ts and ios-store-screenshots.sh.
   run_xcodebuild launch test -only-testing:SyncletUITests/LaunchTests
   run_xcodebuild flow test -only-testing:SyncletUITests/BrowserFlowUITests
 fi

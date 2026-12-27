@@ -1,6 +1,6 @@
 # Single sign-on
 
-Synclet supports two kinds of SSO, configured by an admin in the web app (admin area, "Single sign-on"); the settings are stored in the database (the OIDC client secret is encrypted).
+Synclet supports two kinds of SSO, configured by an admin in the web app (admin area, "Single sign-on"); the settings are stored in the database (the OIDC client secret is encrypted; see [Backup](installation.md#backup) for the key).
 
 - **OpenID Connect (OIDC):** a "Sign in with ..." button on the login page. Works with Authentik, Keycloak, Authelia and any other standards-compliant IdP.
 - **Forward-auth:** a trusted reverse proxy in front of Synclet authenticates users and passes the identity in headers (Authelia, Authentik proxy outpost, ...).
@@ -30,7 +30,7 @@ Settings (defaults in brackets):
 | Link by email (off) | See below. |
 | Button label | Text of the login button. |
 
-Claims are read from the ID token and, if the IdP has a userinfo endpoint, supplemented from there.
+Claims are read from the ID token and, if the IdP has a userinfo endpoint, supplemented from there. If the userinfo endpoint fails, the login still works as long as the ID token has every claim the settings depend on: the groups claim with allowed or admin groups, `email` and `email_verified` with "Link by email". Otherwise it is refused (`idp_unavailable`) and can be tried again, so an outage never changes a role or creates a second account.
 
 **Authentik.** Create an OAuth2/OpenID Provider (client type *Confidential*, redirect URI mode *Strict* with the URI above, a signing key selected) and an Application using it. Issuer: `https://authentik.example.com/application/o/<application-slug>/`. The default `profile` scope mapping already provides `groups`. Create a group such as `synclet-admins` and enter it as admin group.
 
@@ -67,7 +67,7 @@ The proxy authenticates the visitor and forwards identity headers; the web app t
 
 Two layers decide who may assert an identity, and **both must be configured**:
 
-1. **Caddy** removes the identity headers from every `/api/*` request whose direct peer is not in `SYNCLET_FORWARD_AUTH_PROXIES`. Set it to the **exact address of your authenticating proxy** only, e.g. `192.168.1.10/32` (or its fixed address on a Docker network shared with Caddy). **Never use `private_ranges` or a whole subnet:** every host in it (any device in your LAN, any container on the host, and with Docker's userland proxy even outside clients that appear as the gateway address) could then send `Remote-User: <admin>` and sign in as that user. Empty (the default) means nothing is trusted and the headers are always stripped. This variable is independent of `SYNCLET_TRUSTED_PROXIES`, which only governs `X-Forwarded-For`. **If you configure custom header names, add them to the `request_header @untrusted_auth_headers -<Name>` lines of the Caddyfile** (they are not stripped otherwise): copy [`deploy/Caddyfile`](../deploy/Caddyfile), add the lines and mount your copy over the built-in one in a `compose.override.yml` (`services: caddy: volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro"]`), or edit `deploy/Caddyfile` in a checkout and rebuild (`compose.build.yml`, `up -d --build`).
+1. **Caddy** removes the identity headers from every `/api/*` request whose direct peer is not in `SYNCLET_FORWARD_AUTH_PROXIES`. Set it to the **exact address of your authenticating proxy** only, e.g. `192.168.1.10/32` (or its fixed address on a Docker network shared with Caddy). **Never use `private_ranges` or a whole subnet:** every host in it (any device in your LAN, any container on the host, and with Docker's userland proxy even outside clients that appear as the gateway address) could then send `Remote-User: <admin>` and sign in as that user. Empty (the default) means nothing is trusted and the headers are always stripped. This variable is independent of `SYNCLET_TRUSTED_PROXIES`, which only governs `X-Forwarded-For`. Caddy also tells the server whether the peer was trusted (`X-Synclet-Forward-Auth-Peer`, always overwritten), and the server ignores the identity headers of an untrusted peer. Custom header names therefore need no change to the Caddyfile. **If you mount your own Caddyfile or use another proxy in place of the bundled Caddy**, take over the `X-Synclet-Forward-Auth-Peer` lines of [`deploy/Caddyfile`](../deploy/Caddyfile); without them, custom header names are refused. If your proxy cannot send that header but provably strips your custom names from every client request, set `SYNCLET_FORWARD_AUTH_CUSTOM_HEADERS_STRIPPED=1`.
 2. **The Synclet server** accepts the headers only if its direct TCP peer is inside the *trusted proxies* of the forward-auth settings. In the shipped setup that peer is the Caddy container. Enter **only Caddy's address** there, not the whole Docker network of the stack (that network also holds the worker and the Document Server, which fetches URLs on users' behalf). Give Caddy a fixed address in a `compose.override.yml`, for example:
 
    ```yaml
@@ -89,10 +89,17 @@ Outer proxy example with Caddy and Authelia:
 
 ```
 files.example.com {
+	# Never pass on identity headers sent by the client: copy_headers below only sets the headers
+	# the gate actually returned (e.g. no Remote-Groups for a user without groups).
+	request_header -Remote-User
+	request_header -Remote-Groups
+	request_header -Remote-Email
+	request_header -Remote-Name
+
 	# Everything that authenticates itself (Synclet tokens, share links) or carries no secret
 	# (the SPA's static files) bypasses the SSO gate. /documentserver/*: only with Office (the
 	# Document Server checks its own JWTs).
-	@open path /api/sync/* /api/auth/app/* /api/public/* /s/* /assets/* /favicon.svg /index.html /documentserver/*
+	@open path /api/sync/* /api/auth/app/* /api/auth/logout /api/auth/me /api/shares /api/shares/* /api/trash /api/trash/* /api/health /api/public/* /s/* /assets/* /favicon.svg /index.html /documentserver/*
 	handle @open {
 		reverse_proxy synclet-caddy:80
 	}
@@ -106,11 +113,11 @@ files.example.com {
 }
 ```
 
-For Authentik use its outpost instead: add `handle /outpost.goauthentik.io/* { reverse_proxy authentik-outpost:9000 }` before the other blocks, and `forward_auth authentik-outpost:9000 { uri /outpost.goauthentik.io/auth/caddy; copy_headers X-authentik-username X-authentik-email X-authentik-name X-authentik-groups }` (with the matching header names in the Synclet settings and in `deploy/Caddyfile`).
+For Authentik use its outpost instead: add `handle /outpost.goauthentik.io/* { reverse_proxy authentik-outpost:9000 }` before the other blocks, strip the Authentik names instead (`request_header -X-authentik-username`, `-X-authentik-email`, `-X-authentik-name`, `-X-authentik-groups`), and use `forward_auth authentik-outpost:9000 { uri /outpost.goauthentik.io/auth/caddy; copy_headers X-authentik-username X-authentik-email X-authentik-name X-authentik-groups }` (with the matching header names in the Synclet settings).
 
-Why these paths bypass: `/s/<token>` is a route of the single-page app, so anonymous visitors of a public share link get the app shell (`index.html`, `/assets/*`, `/favicon.svg`) and then call `/api/public/*`; without the static files the share page does not load. Native apps and sync clients send Synclet tokens to `/api/sync/*` and sign in through `/api/auth/app/*`. **Tradeoff:** the bypass of `/api/auth/app/*` exposes the (rate-limited) password authorize endpoint outside the SSO gate. If you don't want password sign-in reachable that way, turn off password login for users in the SSO settings (admins keep it, by design); the apps then sign in through the browser with an existing SSO session. The `Remote-*` headers are only needed on the web login entry: what must stay behind the gate is `/`, `/login` and `/api/auth/forward`, not the API (the web app also calls `/api/sync/v1/*` with Synclet tokens, which authenticate themselves). The gate must **not** wrap `/documentserver/*` (or the office subdomain): the Document Server loads in an iframe, uses WebSockets and fetches files from Synclet with its own tokens.
+Why these paths bypass: `/s/<token>` is a route of the single-page app, so anonymous visitors of a public share link get the app shell (`index.html`, `/assets/*`, `/favicon.svg`) and then call `/api/public/*`; without the static files the share page does not load. Native apps and sync clients send Synclet tokens to `/api/sync/*`, `/api/shares`, `/api/trash` and `/api/auth/logout` and sign in through `/api/auth/app/*`. **Tradeoff:** the bypass of `/api/auth/app/*` exposes the (rate-limited) password authorize endpoint outside the SSO gate. If you don't want password sign-in reachable that way, turn off password login for users in the SSO settings (admins keep it, by design); the apps then sign in through the browser with an existing SSO session. The `Remote-*` headers are only needed on the web login entry: what must stay behind the gate is `/`, `/login` and `/api/auth/forward`, not the API (the web app also calls `/api/sync/v1/*` with Synclet tokens, which authenticate themselves). The gate must **not** wrap `/documentserver/*` (or the office subdomain): the Document Server loads in an iframe, uses WebSockets and fetches files from Synclet with its own tokens.
 
-nginx and Traefik work the same way with `auth_request` / the `forwardAuth` middleware; copy the four headers to the upstream request. Put the proxy's exact address into `SYNCLET_FORWARD_AUTH_PROXIES` (and `SYNCLET_TRUSTED_PROXIES` for the client IP), enter Caddy's address in the forward-auth trusted proxies as described, and keep the bypass list above.
+nginx and Traefik work the same way with `auth_request` / the `forwardAuth` middleware; remove the four headers from the client's request first, then copy them from the gate's answer to the upstream request. Put the proxy's exact address into `SYNCLET_FORWARD_AUTH_PROXIES` (and `SYNCLET_TRUSTED_PROXIES` for the client IP), enter Caddy's address in the forward-auth trusted proxies as described, and keep the bypass list above.
 
 ## Locked out? Emergency recovery
 

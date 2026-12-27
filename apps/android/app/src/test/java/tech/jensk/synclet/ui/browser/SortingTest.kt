@@ -14,9 +14,9 @@ class SortingTest {
     private val collator = Collator.getInstance(Locale.ENGLISH)
 
     private fun file(name: String, size: Long = 5, modified: String = "2026-10-16T08:00:00.000Z") =
-        fileItem("f_$name", name, size = size).copy(modifiedAt = modified)
+        fileItem("f_${name.replace('.', '_')}", name, size = size).copy(modifiedAt = modified)
     private fun folder(name: String, modified: String = "2026-10-16T08:00:00.000Z") =
-        folderItem("d_$name", name).copy(modifiedAt = modified)
+        folderItem("d_${name.replace('.', '_')}", name).copy(modifiedAt = modified)
     private fun names(items: List<SyncItem>) = items.map { it.name }
 
     @Test fun foldersAlwaysComeFirst() {

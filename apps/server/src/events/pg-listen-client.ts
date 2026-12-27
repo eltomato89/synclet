@@ -32,7 +32,7 @@ export function listenConnectionString(databaseUrl: string, prismaDir: string = 
 }
 
 /** Prisma's transaction-pooling flag: LISTEN through such a pooler never receives notifications. */
-export const usesTransactionPooler = (databaseUrl: string) => new URL(databaseUrl).searchParams.get('pgbouncer') === 'true';
+export const usesTransactionPooler = (databaseUrl: string) => URL.canParse(databaseUrl) && new URL(databaseUrl).searchParams.get('pgbouncer') === 'true';
 
 /**
  * Returns a factory for LISTEN clients. `sslmode=prefer` (libpq, Prisma) falls back to an

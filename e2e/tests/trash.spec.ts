@@ -16,7 +16,7 @@ test('delete a folder, find it in the trash, restore it into its old place', asy
 
   await page.getByRole('navigation').getByRole('link', { name: 'Trash' }).click();
   await expect(page).toHaveURL(/\/trash$/);
-  const trash = page.getByRole('table', { name: 'Trash' });
+  const trash = page.getByRole('grid', { name: 'Trash' });
   await expect(trash.getByRole('row').filter({ hasText: 'Projects' })).toBeVisible();
   await trash.getByRole('button', { name: 'Restore Projects' }).click();
   await expect(page.getByText('“Projects” restored')).toBeVisible();

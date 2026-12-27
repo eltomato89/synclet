@@ -1,0 +1,75 @@
+name: Apple
+
+# Pushes and pull requests touching the Apple clients: SyncletKit tests, iOS app tests on a simulator and the
+# macOS app with its extension. Everything is unsigned and needs no secrets. The live tests, which need a running
+# server, skip themselves (scripts/ios-live-tests.sh, scripts/macos-live-tests.sh); the UI tests are not run.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/apple/**
+      - apps/ios/**
+      - apps/macos/**
+      - packages/sync-contract/openapi.yaml
+      - scripts/ios-test.sh
+      - .github/workflows/apple.yml
+  pull_request:
+    paths: *paths
+  workflow_dispatch:
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: apple-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  kit:
+    name: SyncletKit
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - name: Tests
+        working-directory: apps/apple/SyncletKit
+        run: swift test
+
+  ios:
+    name: iOS app
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - run: brew install xcodegen
+      - name: Tests on a simulator
+        env:
+          IOS_DEVICE: iPhone 17 Pro
+        run: scripts/ios-test.sh CODE_SIGNING_ALLOWED=NO
+
+  macos:
+    name: macOS app
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - run: brew install xcodegen
+      - name: Tests
+        working-directory: apps/macos
+        run: |
+          xcodegen generate --quiet
+          xcodebuild test -scheme Synclet -destination 'platform=macOS,arch=arm64' -derivedDataPath DerivedData \
+            -collect-test-diagnostics never CODE_SIGNING_ALLOWED=NO

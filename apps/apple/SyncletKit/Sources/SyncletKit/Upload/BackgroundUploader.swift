@@ -21,6 +21,9 @@ import Synchronization
 ///   suspended, the task waits offline). After a launch only abandoned `uploading` entries go
 ///   back to `waiting`: our own without a live task, or any whose lease expired – never one
 ///   whose owner's task may still be running.
+/// - Before a request that publishes the file (single `POST`, last `PATCH`) the entry is marked
+///   ``UploadEntry/maybePublished``. When such an upload would start over, the target folder is
+///   searched first (size, sha256 and name), so a lost answer never produces `"<name> (2)"`.
 /// - Chunk files carry the session identifier, so the two processes never share one.
 /// - `drainOnly` (the app's uploader for the Share extension's session): it receives that
 ///   session's completions and records final results, but starts nothing – a step that needs
@@ -34,7 +37,8 @@ import Synchronization
 public final class BackgroundUploader: NSObject, Sendable {
     /// In-flight entries per process.
     public static let maxConcurrent = 2
-    /// Attempts until an entry fails with ``UploadFailure/network``.
+    /// Attempts until an entry fails with ``UploadFailure/network``. Tries without a connection
+    /// (``isOffline(_:)``) do not count: the upload waits as long as it takes.
     public static let maxAttempts = 10
     /// Upper bound of the retry delay (seconds).
     public static let maxBackoff: TimeInterval = 300
@@ -70,6 +74,9 @@ public final class BackgroundUploader: NSObject, Sendable {
         var inFlight: Set<String> = []
         /// Current task per entry (for cancel and for dropping stale completions).
         var tasks: [String: URLSessionTask] = [:]
+        /// Started tasks whose completion was not handled yet, and scheduled pumps (``isIdle``).
+        var running: Set<URLSessionTask> = []
+        var pendingPumps = 0
         /// Response bodies per task identifier.
         var bodies: [Int: Data] = [:]
         /// Entries cancelled while in flight; their completions are dropped.
@@ -132,6 +139,8 @@ public final class BackgroundUploader: NSObject, Sendable {
         }()
         // Bounds every task's lifetime, so a lease set at its start outlives it (``leaseDuration``).
         configuration.timeoutIntervalForResource = Self.resourceTimeout
+        // The foreground session waits for the network like a background session always does.
+        configuration.waitsForConnectivity = true
         let delegateQueue = OperationQueue()
         delegateQueue.maxConcurrentOperationCount = 1
         delegateQueue.name = "tech.jensk.synclet.upload.delegate"
@@ -148,10 +157,19 @@ public final class BackgroundUploader: NSObject, Sendable {
         session.invalidateAndCancel()
     }
 
+    /// Every started request was handled to its end and no pump is scheduled (tests).
+    var isIdle: Bool { state.withLock { $0.running.isEmpty && $0.pendingPumps == 0 } }
+
+    /// Started requests whose completion was not handled yet (tests).
+    var runningTaskCount: Int { state.withLock { $0.running.count } }
+
     /// `timeoutIntervalForResource` of the session (tests).
     var sessionResourceTimeout: TimeInterval {
         session.configuration.timeoutIntervalForResource
     }
+
+    /// `waitsForConnectivity` of the session (tests).
+    var sessionWaitsForConnectivity: Bool { session.configuration.waitsForConnectivity }
 
     /// Switches a running uploader to drain-only (tests: a task started earlier completes while draining).
     func enterDrainOnly() {
@@ -333,13 +351,22 @@ public final class BackgroundUploader: NSObject, Sendable {
             return
         }
         onChange(entry)
-        let step: UploadStep
-        if entry.tusURL != nil {
-            step = .tusHead
-        } else {
-            step = UploadRequestBuilder.plan(size: entry.size) == .tus ? .tusCreate : .single
+        start(entry, entry.tusURL != nil ? .tusHead : Self.firstStep(entry))
+    }
+
+    /// The step that starts an upload from the beginning.
+    private static func firstStep(_ entry: UploadEntry) -> UploadStep {
+        if entry.maybePublished == true { return .lookup(pageToken: nil) }
+        return UploadRequestBuilder.plan(size: entry.size) == .tus ? .tusCreate : .single
+    }
+
+    /// Whether the request of `step` publishes the file when it succeeds.
+    private static func publishes(_ step: UploadStep, _ entry: UploadEntry) -> Bool {
+        switch step {
+        case .single: true
+        case .tusPatch(let offset, let length): offset + length >= entry.size
+        case .tusCreate, .tusHead, .lookup: false
         }
-        start(entry, step)
     }
 
     /// Creates and resumes the task of `step` (or applies the result that makes it unnecessary).
@@ -370,6 +397,9 @@ public final class BackgroundUploader: NSObject, Sendable {
                                           fromFile: copy)
             case .tusCreate:
                 task = session.downloadTask(with: try UploadRequestBuilder.tusCreate(api: api, entry: entry, token: token))
+            case .lookup(let pageToken):
+                task = session.downloadTask(with: try UploadRequestBuilder.lookup(api: api, entry: entry, pageToken: pageToken,
+                                                                                  token: token))
             case .tusHead:
                 // A stored URL must not carry the token to another host.
                 guard let url = entry.tusURL, UploadRequestBuilder.isSameOrigin(url, account.serverURL) else {
@@ -403,6 +433,10 @@ public final class BackgroundUploader: NSObject, Sendable {
             release(entry.id)
             return
         }
+        if Self.publishes(step, entry), entry.maybePublished != true {
+            queue.update(id: entry.id) { $0.maybePublished = true }
+        }
+        state.withLock { _ = $0.running.insert(task) }
         task.resume()
     }
 
@@ -421,14 +455,20 @@ public final class BackgroundUploader: NSObject, Sendable {
         if case .tusPatch(let offset, _) = tag.step {
             try? FileManager.default.removeItem(at: chunkURL(of: tag.entryId, offset: offset))
         }
-        // Another task of this entry is current (a stale event of an earlier launch): drop it.
-        let current = state.withLock { s -> Bool in
-            if let known = s.tasks[tag.entryId], known !== task { return false }
+        let answer = error == nil ? interpret(task, tag.step, body) : nil
+        // Another task of this entry is current (this is a stale event of an earlier launch):
+        // drop it, unless it published the file; then the current one is pointless.
+        let (current, superseded) = state.withLock { s -> (Bool, URLSessionTask?) in
+            let known = s.tasks[tag.entryId]
+            if let known, known !== task {
+                guard case .finished = answer else { return (false, nil) }
+            }
             s.tasks.removeValue(forKey: tag.entryId)
             s.inFlight.insert(tag.entryId)
-            return true
+            return (true, known === task ? nil : known)
         }
         guard current else { return }
+        superseded?.cancel()
 
         let result: UploadStepResult
         if let error {
@@ -451,14 +491,9 @@ public final class BackgroundUploader: NSObject, Sendable {
                 return
             }
             Log.upload.info("upload request failed: \(error.localizedDescription, privacy: .public)")
-            result = .retry
-        } else if let http = task.response as? HTTPURLResponse {
-            var headers: [String: String] = [:]
-            for (key, value) in http.allHeaderFields {
-                if let key = key as? String { headers[key] = "\(value)" }
-            }
-            result = UploadRequestBuilder.interpret(status: http.statusCode, headers: headers, body: body,
-                                                    for: tag.step, requestURL: task.originalRequest?.url)
+            result = Self.isOffline(error) ? .offline : .retry
+        } else if let answer {
+            result = answer
             if case .tusPatch(_, 0) = tag.step, case .tusOffset = result {
                 // An empty PATCH (publish retry) that did not publish: back off instead of looping.
                 return apply(.retry, entryId: tag.entryId, step: tag.step)
@@ -477,6 +512,16 @@ public final class BackgroundUploader: NSObject, Sendable {
             return
         }
         apply(result, entryId: tag.entryId, step: tag.step)
+    }
+
+    private func interpret(_ task: URLSessionTask, _ step: UploadStep, _ body: Data) -> UploadStepResult? {
+        guard let http = task.response as? HTTPURLResponse else { return nil }
+        var headers: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            if let key = key as? String { headers[key] = "\(value)" }
+        }
+        return UploadRequestBuilder.interpret(status: http.statusCode, headers: headers, body: body,
+                                              for: step, requestURL: task.originalRequest?.url)
     }
 
     /// Records `result` and either starts the entry's next step or frees its slot.
@@ -528,6 +573,7 @@ public final class BackgroundUploader: NSObject, Sendable {
             updated = queue.update(id: entryId) { e in
                 guard e.status == .uploading, e.owner == identifier else { return }
                 mine = true
+                e.offlineAttempts = nil
                 if offset <= e.size {
                     e.tusOffset = offset
                     e.leaseUntil = lease
@@ -550,7 +596,23 @@ public final class BackgroundUploader: NSObject, Sendable {
                 e.tusOffset = 0
                 e.leaseUntil = lease
             }
-            next = .tusCreate
+            next = updated.map(Self.firstStep)
+        case .listed(let page):
+            let entries = queue.all()
+            if let entry = entries.first(where: { $0.id == entryId }),
+               let item = UploadRequestBuilder.published(
+                   entry, in: page.items, excluding: Set(entries.compactMap { $0.id == entryId ? nil : $0.itemId }),
+                   hash: { try? TransferEngine.sha256(of: self.queue.fileURL(for: entryId)) }) {
+                Log.upload.info("an earlier attempt had published the file")
+                return apply(.finished(itemId: item.id, name: item.name), entryId: entryId, step: step)
+            }
+            updated = queue.update(id: entryId) { e in
+                guard e.status == .uploading, e.owner == identifier else { return }
+                mine = true
+                e.leaseUntil = lease
+                if page.nextPageToken == nil { e.maybePublished = nil }
+            }
+            next = page.nextPageToken.map { .lookup(pageToken: $0) } ?? updated.map(Self.firstStep)
         case .retry:
             updated = queue.update(id: entryId) { e in
                 guard e.status == .uploading, e.owner == identifier else { return }
@@ -558,6 +620,7 @@ public final class BackgroundUploader: NSObject, Sendable {
                 // Delay 2 s · 2^n, n = retries before this one (2, 4, 8 … 300 s).
                 let delay = Self.backoff(retriesBefore: e.attempts)
                 e.attempts += 1
+                e.offlineAttempts = nil
                 e.owner = nil
                 e.leaseUntil = nil
                 if e.attempts >= Self.maxAttempts {
@@ -568,6 +631,17 @@ public final class BackgroundUploader: NSObject, Sendable {
                     e.status = .waiting
                     e.nextAttemptAt = at.addingTimeInterval(delay)
                 }
+            }
+        case .offline:
+            updated = queue.update(id: entryId) { e in
+                guard e.status == .uploading, e.owner == identifier else { return }
+                mine = true
+                let tries = e.offlineAttempts ?? 0
+                e.offlineAttempts = tries + 1
+                e.status = .waiting
+                e.nextAttemptAt = at.addingTimeInterval(Self.backoff(retriesBefore: e.attempts + tries))
+                e.owner = nil
+                e.leaseUntil = nil
             }
         case .fail(let failure, let message):
             updated = queue.update(id: entryId) { e in
@@ -599,6 +673,15 @@ public final class BackgroundUploader: NSObject, Sendable {
         } else {
             release(entryId)
             pumpLater()
+        }
+    }
+
+    /// The device is offline or the server cannot be reached; nothing is wrong with the upload.
+    static func isOffline(_ error: Error) -> Bool {
+        switch (error as? URLError)?.code {
+        case .notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .cannotFindHost,
+             .dnsLookupFailed, .dataNotAllowed, .internationalRoamingOff, .callIsActive: return true
+        default: return false
         }
     }
 
@@ -640,7 +723,11 @@ public final class BackgroundUploader: NSObject, Sendable {
     }
 
     private func pumpLater() {
-        Task { await self.pump() }
+        state.withLock { $0.pendingPumps += 1 }
+        Task {
+            await self.pump()
+            self.state.withLock { $0.pendingPumps -= 1 }
+        }
     }
 
     // MARK: - Chunk files
@@ -663,15 +750,7 @@ public final class BackgroundUploader: NSObject, Sendable {
         let target = chunkURL(of: entryId, offset: offset)
         do {
             try fm.createDirectory(at: chunksDirectory, withIntermediateDirectories: true)
-            let handle = try FileHandle(forReadingFrom: queue.fileURL(for: entryId))
-            defer { try? handle.close() }
-            try handle.seek(toOffset: UInt64(offset))
-            let data = length > 0 ? (try handle.read(upToCount: Int(length)) ?? Data()) : Data()
-            guard data.count == length else {
-                Log.upload.error("copy shorter than expected")
-                return nil
-            }
-            try data.write(to: target, options: .atomic)
+            try FileBlocks.copy(queue.fileURL(for: entryId), offset: offset, length: length, to: target)
             return target
         } catch {
             Log.upload.error("chunk not written: \(error.localizedDescription, privacy: .public)")
@@ -711,12 +790,13 @@ extension BackgroundUploader: URLSessionDataDelegate, URLSessionDownloadDelegate
         switch tag.step {
         case .single: onProgress(tag.entryId, totalBytesSent)
         case .tusPatch(let offset, _): onProgress(tag.entryId, offset + totalBytesSent)
-        case .tusCreate, .tusHead: break
+        case .tusCreate, .tusHead, .lookup: break
         }
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         complete(task, error: error)
+        state.withLock { _ = $0.running.remove(task) }
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

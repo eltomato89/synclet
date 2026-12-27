@@ -1,6 +1,7 @@
 import { chmod, mkdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 import { AuthService } from './auth.service';
 import { RateLimiter, RateLimits } from './rate-limit';
 
@@ -26,6 +27,21 @@ describe('RateLimiter', () => {
   });
 });
 
+describe('RateLimiter keys', () => {
+  it('stores long keys at a fixed size and still tells them apart', () => {
+    const rl = new RateLimiter({ capacity: 1, refillPerSec: 0.001 });
+    const long = 'x'.repeat(500_000);
+    expect(rl.take(`${long}a`)).toBe(true);
+    expect(rl.take(`${long}a`)).toBe(false);
+    expect(rl.take(`${long}b`)).toBe(true);
+    expect(rl.retryAfterSec(`${long}a`)).toBeGreaterThan(0);
+    const keys = [...(rl as unknown as { buckets: Map<string, unknown> }).buckets.keys()];
+    expect(Math.max(...keys.map((k) => k.length))).toBeLessThanOrEqual(128);
+    rl.reset(`${long}a`);
+    expect(rl.take(`${long}a`)).toBe(true);
+  });
+});
+
 describe('auth hardening', () => {
   let ctx: TestContext;
   let ipSeq = 0;
@@ -48,6 +64,48 @@ describe('auth hardening', () => {
     expect((await login('user99')).statusCode).toBe(401); // other IP unaffected
   });
 
+  describe('refresh and logout with unknown tokens', () => {
+    const send = (route: 'refresh' | 'logout', remoteAddress: string, token?: string) =>
+      ctx.app.inject({ method: 'POST', url: `/api/auth/${route}`, remoteAddress, ...(token ? { cookies: { synclet_refresh: token } } : {}) });
+    const cookieOf = (res: { cookies: { name: string; value: string }[] }) => res.cookies.find((c) => c.name === 'synclet_refresh')!.value;
+
+    it('are limited per IP before the database is asked; the session of others there survives', async () => {
+      const rt = cookieOf(await setup());
+      const ip = freshIp();
+      for (let i = 0; i < 60; i++) {
+        const res = await send(i % 2 ? 'refresh' : 'logout', ip, `syr_guess${i}`);
+        expect(res.statusCode).toBe(i % 2 ? 401 : 204);
+      }
+      const lookup = jest.spyOn(ctx.prisma.session, 'findUnique');
+      for (const route of ['refresh', 'logout'] as const) {
+        const res = await send(route, ip, 'syr_guess');
+        expect(res.statusCode).toBe(429);
+        expect(res.json().code).toBe('rate_limited');
+        expect(Number(res.headers['retry-after'])).toBeGreaterThan(0);
+      }
+      // A signed-in browser behind the same address has to wait, but keeps its cookie and session.
+      const waiting = await send('refresh', ip, rt);
+      expect(waiting.statusCode).toBe(429);
+      expect(waiting.cookies).toEqual([]);
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockRestore();
+      expect((await send('refresh', freshIp(), rt)).statusCode).toBe(200);
+    });
+
+    it('valid tokens and requests without a cookie are never counted', async () => {
+      const ip = freshIp();
+      let rt = cookieOf(await setup());
+      for (let i = 0; i < 70; i++) {
+        expect((await send('refresh', ip)).statusCode).toBe(401);
+        const res = await send('refresh', ip, rt);
+        expect(res.statusCode).toBe(200);
+        rt = cookieOf(res);
+      }
+      expect((await send('logout', ip, rt)).statusCode).toBe(204);
+      expect((await send('refresh', ip, rt)).statusCode).toBe(401);
+    });
+  });
+
   it('per-(ip+login) bucket: 10 failures block that pair only, before the password check; other IPs can still log in', async () => {
     await setup();
     const attacker = freshIp();
@@ -61,6 +119,29 @@ describe('auth hardening', () => {
     expect(argon).not.toHaveBeenCalled();
     argon.mockRestore();
     expect((await login('jens', freshIp(), 'correct horse battery')).statusCode).toBe(200); // victim from elsewhere
+  });
+
+  it('limits guesses against one account from many networks, but not for a network the account signed in from', async () => {
+    await setup();
+    const home = freshIp();
+    expect((await login('jens', home, 'correct horse battery')).statusCode).toBe(200);
+    const argon = jest.spyOn(ctx.app.get(AuthService), 'login');
+    for (let i = 0; i < 20; i++) expect((await login('jens', freshIp())).statusCode).toBe(401);
+    argon.mockClear();
+    const blocked = await login(' Jens ', freshIp());
+    expect(blocked.statusCode).toBe(429);
+    expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+    expect(argon).not.toHaveBeenCalled();
+    argon.mockRestore();
+    expect((await login('other', freshIp())).statusCode).toBe(401); // other accounts unaffected
+    // The owner is not locked out by the attack.
+    expect((await login('jens', home, 'correct horse battery')).statusCode).toBe(200);
+  });
+
+  it('parallel guesses count before their password check', async () => {
+    await setup();
+    const codes = await Promise.all(Array.from({ length: 30 }, () => login('jens', freshIp()).then((r) => r.statusCode)));
+    expect(codes.filter((c) => c === 429)).toHaveLength(10);
   });
 
   it('successful logins do not consume the per-login bucket; success resets it', async () => {
@@ -113,12 +194,12 @@ describe('auth hardening', () => {
     expect((await setup()).statusCode).toBe(201);
   });
 
-  const isRoot = () => process.getuid?.() === 0;
-
   it('unwritable data root: 500 data folder not writable, no user, retry works', async () => {
     await chmod(ctx.config.dataRoot, 0o500);
     try {
-      if (!isRoot()) {
+      if (isRoot()) {
+        skipForEnvironment('running as root: unwritable data folder');
+      } else {
         const res = await setup();
         expect(res.statusCode).toBe(500);
         expect(res.json()).toMatchObject({ code: 'invalid_request' });
@@ -137,7 +218,9 @@ describe('auth hardening', () => {
     await mkdir(dir);
     await chmod(dir, 0o500);
     try {
-      if (!isRoot()) {
+      if (isRoot()) {
+        skipForEnvironment('running as root: unwritable data folder');
+      } else {
         expect((await setup()).statusCode).toBe(500);
         expect(await ctx.prisma.user.count()).toBe(0);
       }

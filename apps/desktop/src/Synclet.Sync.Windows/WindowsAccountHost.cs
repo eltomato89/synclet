@@ -35,6 +35,9 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     /// <summary>Fallback device name for conflict copies.</summary>
     public const string FallbackDevice = "Windows";
 
+    /// <summary>The engine's state (<see cref="LocalState"/>) in the account's state directory.</summary>
+    public const string StateFile = "placeholders.db";
+
     private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(10);
 
     private readonly ITokenVault _vault;
@@ -44,12 +47,17 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private readonly ISyncApi _api;
     private readonly RuntimeAdapter _adapter;
     private readonly HydrationQueue _hydrator;
+    private readonly DownloadRetries _downloadRetries;
     private readonly LocalWatcher _watcher;
     private readonly SemaphoreSlim _stopGate = new(1, 1);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _folderGates = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Task, byte> _background = new();
     private readonly object _backgroundLock = new();
     private readonly HostRelay _relay = new();
+    /// <summary>Shown <see cref="HostProblemCodes.ApplyFailed"/> problems by item id, until the change is applied.</summary>
+    private readonly ConcurrentDictionary<string, LocalProblem> _applyFailed = new(StringComparer.Ordinal);
+    /// <summary>Shown <see cref="HostProblemCodes.DownloadFailed"/> problems by item id, until the file is here.</summary>
+    private readonly ConcurrentDictionary<string, LocalProblem> _downloadFailed = new(StringComparer.Ordinal);
     private bool _closing; // under _backgroundLock: no new background work
     private readonly AsyncLocal<List<string>?> _capture = new();
     private readonly ConcurrentDictionary<string, List<string>> _deferred = new(StringComparer.Ordinal);
@@ -85,44 +93,71 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         Engine.ApplyDeferred += (itemId, error, delay) =>
             _log.Warn($"Applying a remote change of {itemId} failed; tried again in {delay.TotalSeconds:0} s.", error);
         Engine.ApplyFailed += OnApplyFailed;
+        Engine.ApplyRecovered += itemId =>
+        {
+            if (_applyFailed.TryRemove(itemId, out var problem)) RaiseResolved(problem);
+        };
         Engine.Problem += RaiseProblem;
+        _downloadRetries = new DownloadRetries(id =>
+        {
+            if (!Runtime.IsPinned(id) || State.GetByItem(id) is not { } entry)
+            {
+                if (_downloadFailed.TryRemove(id, out var problem)) RaiseResolved(problem);
+                return false;
+            }
+            _hydrator.Enqueue(entry.Path);
+            return true;
+        });
         _hydrator.Failed += (path, e) =>
         {
-            _log.Warn($"Download of {path} given up.", e);
-            RaiseProblem(new LocalProblem(path, HostProblemCodes.DownloadFailed));
+            _log.Warn($"Download of {path} failed; tried again later.", e);
+            if (State.Get(path)?.ItemId is not { } id || !_downloadRetries.Failed(id)) return;
+            var problem = new LocalProblem(path, HostProblemCodes.DownloadFailed);
+            _downloadFailed[id] = problem;
+            RaiseProblem(problem);
+        };
+        _hydrator.Succeeded += path =>
+        {
+            if (State.Get(path)?.ItemId is { } id && _downloadRetries.Succeeded(id) && _downloadFailed.TryRemove(id, out var problem))
+                RaiseResolved(problem);
         };
         Engine.LocalMoveWins += path => RaiseProblem(new LocalProblem(path, LocalProblemCodes.LocalMoveWins));
         Processor.Problem += RaiseProblem;
-        Processor.ProblemResolved += problem =>
-        {
-            try
-            {
-                ProblemResolved?.Invoke(problem);
-            }
-            catch (Exception ex)
-            {
-                _log.Warn("Problem handler failed.", ex);
-            }
-        };
+        Processor.ProblemResolved += RaiseResolved;
         Processor.Error += e => _log.Error("Evaluating local changes failed.", e);
         Processor.PinChanged += Pins.OnAttributesChanged;
         Provider.ActionDenied += (full, reason) => RaiseProblem(new LocalProblem(FileSystem.ToRelPath(full) ?? full, reason));
         Runtime.ContentNeeded += OnRuntimeContentNeeded;
+        Runtime.Connected += _downloadRetries.RetryNow;
     }
 
     /// <summary>
     /// The engine retried a failed apply (file open in a program, access denied, …; see
     /// <see cref="PlaceholderEngine.DefaultRetryDelays"/>) and gave up: the user is told.
     /// </summary>
+    private void RaiseResolved(LocalProblem problem)
+    {
+        try
+        {
+            ProblemResolved?.Invoke(problem);
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("Problem handler failed.", ex);
+        }
+    }
+
     private void OnApplyFailed(string itemId, Exception error)
     {
-        _log.Warn($"Applying a remote change of {itemId} failed; given up.", error);
-        RaiseProblem(new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed));
+        _log.Warn($"Applying a remote change of {itemId} keeps failing; reported and still tried again.", error);
+        var problem = new LocalProblem(State.GetByItem(itemId)?.Path ?? itemId, HostProblemCodes.ApplyFailed);
+        _applyFailed[itemId] = problem;
+        RaiseProblem(problem);
     }
 
     private void OnEventsLost()
     {
-        Background(Processor.ScanAsync);
+        Background(() => Processor.ScanAsync(afterStart: false));
         Pins.RescanAll(); // pin attribute changes were lost too
     }
 
@@ -170,14 +205,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         CancellationToken ct = default) =>
         StartAsync(account, vault, paths, (db, host, token) =>
         {
-            // Composed like SyncAccountRuntime.Create (shared client, tus state in db), but by hand: sign-out needs the
-            // API for UnregisterCurrentDeviceAsync, which the runtime does not expose.
-            var http = SyncHttp.Shared;
-            var api = SyncApiClient.Create(http, account.Origin, token, db);
-            var events = new EventStream(http, account.Origin, token);
-            var runtime = new SyncAccountRuntime(account, api, events, db, host, TimeProvider.System,
-                CultureInfo.CurrentUICulture, account.DeviceName, FallbackDevice);
-            return (runtime, api);
+            var runtime = SyncAccountRuntime.Create(account, token, db, host, CultureInfo.CurrentUICulture, FallbackDevice);
+            return (runtime, runtime.Api);
         }, log ?? NullSyncLog.Instance, ct);
 
     internal static async Task<WindowsAccountHost> StartAsync(Account account, ITokenVault vault, AppPaths paths,
@@ -187,13 +216,6 @@ public sealed class WindowsAccountHost : IAsyncDisposable
             ?? throw new InvalidOperationException($"No device token stored for {account.Slug}@{account.Origin.Host}.");
         var root = paths.SyncRootPath(account);
         var id = SyncRootRegistrar.SyncRootId(AccountStore.Key16(account.Key));
-        if (!SyncRootRegistrar.IsRegistered(id, root))
-        {
-            await SyncRootRegistrar.RegisterAsync(new SyncRootSettings(id, root, AppPaths.SyncRootName(account), paths.IconPath,
-                paths.Version)).ConfigureAwait(false);
-            log.Info($"Sync root registered: {root}");
-        }
-
         var dir = paths.AccountDirectory(account);
         SyncStateDb? db = null;
         LocalState? state = null;
@@ -201,13 +223,21 @@ public sealed class WindowsAccountHost : IAsyncDisposable
         try
         {
             db = SyncStateDb.Open(Path.Combine(dir, "sync.db"));
-            state = LocalState.Open(Path.Combine(dir, "placeholders.db"));
+            state = LocalState.Open(Path.Combine(dir, StateFile));
+            if (!SyncRootRegistrar.IsRegistered(id, root))
+            {
+                // Stored first: a stop in between must not leave a registered root whose missing items look deleted.
+                state.RebuildPending = true;
+                await SyncRootRegistrar.RegisterAsync(new SyncRootSettings(id, root, AppPaths.SyncRootName(account), paths.IconPath,
+                    paths.Version)).ConfigureAwait(false);
+                log.Info($"Sync root registered: {root}");
+            }
             host = new WindowsAccountHost(account, vault, paths, log, root, id, db, state, factory, token, applyRetryDelays);
             host.Provider.Connect();
             host._watcher.Start();
-            host.Engine.RefreshSpaces(); // the spaces known from the last run
+            host.Engine.RefreshSpaces(); // the spaces known from the last run; after a new registration also the items
             await host.Runtime.StartAsync(ct).ConfigureAwait(false);
-            host.Background(host.Processor.ScanAsync);
+            host.Background(() => host.Processor.ScanAsync());
             log.Info($"Account started: {account.Slug}@{account.Origin.Host}");
             return host;
         }
@@ -256,6 +286,8 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     private async Task<bool> ShutdownAsync(Func<bool, Task>? beforeDisconnect)
     {
         Runtime.ContentNeeded -= OnRuntimeContentNeeded;
+        Runtime.Connected -= _downloadRetries.RetryNow;
+        _downloadRetries.Dispose();
         lock (_backgroundLock) _closing = true;
         Engine.Dispose(); // pending retries of failed applies (remembered for the next start)
         _watcher.Dispose();
@@ -568,61 +600,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     // ------------------------------------------------------------ unsynced files
 
     /// <summary>
-    /// Local files whose content is not on the server yet: local-only items, files waiting for their upload, tracked
-    /// files changed since their last sync and new files nobody saw yet (not ignored, not temporary), in every folder
-    /// on disk. Sync-root relative <see cref="RelPath"/> paths, ordered. Throws when a folder cannot be read (the caller
-    /// must then assume unsynced files exist).
+    /// Local files whose content is not on the server yet (<see cref="UnsyncedFiles"/>). Throws when a folder cannot be
+    /// read (the caller must then assume unsynced files exist).
     /// </summary>
-    public IReadOnlyList<string> UnsyncedLocalPaths()
-    {
-        var result = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var path in Engine.UnsyncedLocalPaths()) AddFiles(path, result);
-        foreach (var upload in State.Uploads()) AddFiles(upload.CurrentPath, result);
-        Walk("", result);
-        return [.. result];
-    }
-
-    private void Walk(string folder, SortedSet<string> result)
-    {
-        foreach (var disk in FileSystem.GetChildren(folder))
-        {
-            var stored = State.Get(disk.Path);
-            if (stored is null)
-            {
-                // Also at the account level (next to the space folders): it never syncs, so it is unsynced.
-                if (!Excluded(disk)) AddFiles(disk.Path, result);
-                continue;
-            }
-            if (disk.IsFolder)
-            {
-                // Also folders never opened (or whose listing was abandoned): a user may have written into them.
-                Walk(disk.Path, result);
-            }
-            else if (stored.ItemId is not null && (disk.Size != stored.LocalSize || disk.ModifiedTicksUtc != stored.LocalMtime))
-            {
-                result.Add(disk.Path);
-            }
-        }
-    }
-
-    private static bool Excluded(FileEntry e)
-    {
-        var name = RelPath.Name(e.Path);
-        // 8 hex digits: uploaded once it stays unchanged, so until then it is a file only this device has.
-        return IgnoreRules.IsIgnored(name) || (IgnoreRules.IsTemporary(name, e.IsFolder) && !IgnoreRules.IsHexScratchName(name));
-    }
-
-    /// <summary>A file, or every file below a folder.</summary>
-    private void AddFiles(string path, SortedSet<string> result)
-    {
-        if (FileSystem.GetEntry(path) is not { } e || Excluded(e)) return;
-        if (!e.IsFolder)
-        {
-            result.Add(e.Path);
-            return;
-        }
-        foreach (var child in FileSystem.GetChildren(path)) AddFiles(child.Path, result);
-    }
+    public IReadOnlyList<string> UnsyncedLocalPaths() => UnsyncedFiles.List(FileSystem, State);
 
     // ------------------------------------------------------------ downloads
 
@@ -867,7 +848,9 @@ public sealed class WindowsAccountHost : IAsyncDisposable
 
         public void OnSpacesChanged(IReadOnlyList<SpaceView> spaces) => Target?.OnSpacesChanged(spaces);
 
-        public void OnRemoteChanged(IReadOnlyList<ItemChange> changes) => Target?.OnRemoteChanged(changes);
+        /// <summary>Without a target (shutting down) it throws: the changes were not applied and must come again at the next start.</summary>
+        public void OnRemoteChanged(IReadOnlyList<ItemChange> changes) =>
+            (Target ?? throw new InvalidOperationException("The host is stopping.")).OnRemoteChanged(changes);
     }
 }
 
@@ -886,6 +869,8 @@ internal sealed class RuntimeAdapter(SyncAccountRuntime runtime) : IAccountView,
     public IReadOnlyList<SpaceView> GetSpaceViews() => runtime.GetSpaceViews();
 
     public void EnqueueUpload(UploadRequest request) => runtime.EnqueueUpload(request);
+
+    public void CancelUpload(string key) => runtime.CancelUpload(key);
 
     public Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default) =>
         runtime.CreateFolderAsync(parentId, name, ct);
@@ -943,7 +928,7 @@ public static class HostProblemCodes
     /// is tried on the next change of the item.
     /// </summary>
     public const string ApplyFailed = "apply_failed";
-    /// <summary>A pinned file could not be downloaded.</summary>
+    /// <summary>A pinned file could not be downloaded for now; it is tried again until it is here or no longer pinned.</summary>
     public const string DownloadFailed = "download_failed";
 }
 

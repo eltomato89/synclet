@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import os
 import SyncletKit
+import UserNotifications
 
 extension Logger {
     static let app = Logger(subsystem: "tech.jensk.synclet", category: "app")
@@ -25,6 +26,7 @@ final class AppEnvironment {
     let credentials: CredentialStore
     let manager: AccountManager
     let accounts: AccountsModel
+    let problems: ProblemsModel
     @ObservationIgnored private let domains: FileProviderDomainControlling
     @ObservationIgnored private var launched = false
 
@@ -38,6 +40,7 @@ final class AppEnvironment {
         manager = AccountManager(credentials: credentials, accounts: accountStore, domains: domains,
                                  deviceName: AccountManager.iOSDeviceName())
         accounts = AccountsModel(manager: manager)
+        problems = ProblemsModel(container: accountStore.directory)
     }
 
     /// API client of an account (token read from the keychain per request).
@@ -63,9 +66,10 @@ final class AppEnvironment {
         #endif
     }
 
-    /// Re-adds domains the system lost.
+    /// Removes domains without an account and re-adds domains the system lost.
     func restoreDomains() async {
         do {
+            if let saved = try await manager.removeOrphanDomains().first { accounts.savedChanges = saved }
             try await manager.restoreMissingDomains()
         } catch {
             Logger.app.error("restoring domains failed: \(String(describing: error), privacy: .public)")
@@ -77,6 +81,15 @@ final class AppEnvironment {
     func didBecomeActive() {
         accounts.processAuthFailures()
         accounts.startMonitoring()
+        problems.reload()
+        requestNotifications()
+    }
+
+    /// Lets the File Provider extension announce conflict copies. Provisional: no question, the
+    /// notifications arrive quietly and the user decides there.
+    private func requestNotifications() {
+        guard !accounts.entries.isEmpty else { return }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .provisional]) { _, _ in }
     }
 
     /// App went to the background: streams stop, the background refresh takes over.

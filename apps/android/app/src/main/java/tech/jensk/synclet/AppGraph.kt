@@ -35,6 +35,7 @@ import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.cache.ListingCache
 import tech.jensk.synclet.core.cache.ThumbnailCache
 import tech.jensk.synclet.core.events.FolderChange
+import tech.jensk.synclet.core.upload.EnqueueResult
 import tech.jensk.synclet.core.upload.UploadEntry
 import tech.jensk.synclet.core.upload.UploadEnvironment
 import tech.jensk.synclet.core.upload.UploadFailure
@@ -42,12 +43,14 @@ import tech.jensk.synclet.core.upload.UploadNames
 import tech.jensk.synclet.core.upload.UploadQueue
 import tech.jensk.synclet.core.upload.UploadScheduler
 import tech.jensk.synclet.core.upload.Uploader
+import tech.jensk.synclet.core.upload.WorkingCopies
+import tech.jensk.synclet.core.upload.enqueueEach
 import tech.jensk.synclet.provider.ContentResolverNotifier
 import tech.jensk.synclet.provider.ProviderEnvironment
 import tech.jensk.synclet.share.ShareIntentParser
 import tech.jensk.synclet.provider.ProviderNotifier
-import tech.jensk.synclet.provider.SyncletDocumentsProvider
 import tech.jensk.synclet.sync.ForegroundSync
+import tech.jensk.synclet.sync.RevokeWorker
 import tech.jensk.synclet.core.R as CoreR
 
 /**
@@ -66,6 +69,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     val tokenVault = TokenVault.create(app)
     val settings = AppSettings.create(app)
     override val uploadQueue = UploadQueue(File(app.filesDir, "uploads"))
+    override val workingCopies = WorkingCopies(File(app.filesDir, "provider-work"))
     override val fileCache = FileCache(File(app.cacheDir, "files"))
     override val listingCache = ListingCache()
     val imageLoader: ImageLoader = ThumbnailCache.newImageLoader(app, http, File(app.cacheDir, "thumbnails"))
@@ -79,6 +83,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         onAccountsChanged = { notifier.rootsChanged() },
         onSignedIn = { key -> resumeAfterSignIn(key); foregroundSync.onAccountsChanged(accounts()) },
         onSignedOut = { key -> forgetAccount(key) },
+        onRevokePending = { RevokeWorker.schedule(app) },
     )
     val foregroundSync: ForegroundSync = ForegroundSync(scope, accounts, sseHttp, listingCache, notifier, ready = { awaitReady() })
     val folderChanges: SharedFlow<FolderChange> get() = foregroundSync.changes
@@ -93,12 +98,16 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
             try {
                 accounts.load()
                 uploadQueue.load()
+                // Before the ready gate opens (no document is open yet) and before prune() sweeps unknown copies.
+                workingCopies.recover(uploadQueue, accounts.accounts.value.map { it.key }.toSet())
                 uploadQueue.prune()          // finished entries leave the list after 24 h even without new uploads
                 ready.complete(Unit)
             } catch (e: Throwable) {
                 ready.completeExceptionally(e)
                 return@launch
             }
+            // Normally scheduled already; not when the process died during the sign-out.
+            launch { if (runCatching { accounts.hasPendingRevokes() }.getOrDefault(false)) RevokeWorker.schedule(app) }
             // Only now: sessions exist for every stored account.
             launch { accounts.accounts.collect { foregroundSync.onAccountsChanged(it) } }
             accounts.accounts.value.forEach { if (uploadQueue.hasWork(it.key)) UploadScheduler.schedule(app, it.key) }
@@ -126,14 +135,24 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         publishLocalChange(FolderChange.Folders(entry.accountKey, setOf(item.parentId ?: entry.parentId)))
     }
 
+    override fun onUploadFailed(entry: UploadEntry) = editChanged(entry)
+
+    /** A local edit failed or was discarded: what the provider shows for the file changes. */
+    fun editChanged(entry: UploadEntry) {
+        val itemId = entry.itemId ?: return
+        notifier.documentChanged(entry.accountKey, itemId)
+        notifier.childrenChanged(entry.accountKey, entry.parentId)
+    }
+
     /** A change the app made itself: listings stale, provider notified, open views refreshed. */
     fun publishLocalChange(change: FolderChange) = foregroundSync.publish(change)
 
-    suspend fun enqueueUploads(accountKey: String, parentId: String, parentName: String, uris: List<Uri>): Int {
-        var count = 0
+    /** Queues every source it can; the result names the ones that could not be read or stored. */
+    suspend fun enqueueUploads(accountKey: String, parentId: String, parentName: String, uris: List<Uri>): EnqueueResult<Uri> {
+        var queued = false
         try {
-            for (uri in uris) {
-                if (!isSafeSource(uri)) continue
+            return enqueueEach(uris) { uri ->
+                if (!isSafeSource(uri)) throw SecurityException("refused source")
                 val (display, mime) = withContext(Dispatchers.IO) { nameAndType(uri) }
                 val name = UploadNames.forShared(display, mime, ZonedDateTime.now(), app.getString(CoreR.string.upload_fallback_name)) {
                     MimeTypeMap.getSingleton().getExtensionFromMimeType(it)
@@ -141,17 +160,16 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
                 uploadQueue.enqueueCreate(accountKey, parentId, parentName, name, {
                     app.contentResolver.openInputStream(uri) ?: throw FileNotFoundException(uri.toString())
                 })
-                count++
+                queued = true
             }
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Files already queued stay queued; only a failure before the first one is an error.
-            if (count == 0) throw e
         } finally {
-            if (count > 0) UploadScheduler.schedule(app, accountKey)
+            if (queued) UploadScheduler.schedule(app, accountKey)       // also when cancelled half-way
         }
-        return count
+    }
+
+    /** Name to show for a source that could not be queued. */
+    suspend fun displayName(uri: Uri): String = withContext(Dispatchers.IO) {
+        runCatching { nameAndType(uri).first }.getOrNull() ?: app.getString(CoreR.string.upload_fallback_name)
     }
 
     /** Foreign `content://` sources only; nothing of this app's own data (defence in depth behind ShareIntentParser). */
@@ -163,12 +181,11 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         return roots.none { canonical == it || canonical.startsWith(it + File.separator) }
     }
 
-    suspend fun enqueueText(accountKey: String, parentId: String, parentName: String, text: String, subject: String?): Int {
+    suspend fun enqueueText(accountKey: String, parentId: String, parentName: String, text: String, subject: String?) {
         val name = UploadNames.forShared(subject?.let { "$it.txt" }, "text/plain", ZonedDateTime.now(),
             app.getString(R.string.shared_text_name)) { "txt" }
         uploadQueue.enqueueCreate(accountKey, parentId, parentName, name, { text.byteInputStream(Charsets.UTF_8) })
         UploadScheduler.schedule(app, accountKey)
-        return 1
     }
 
     suspend fun clearCaches() {
@@ -199,7 +216,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         UploadScheduler.cancel(app, key)
         uploadQueue.removeAccount(key)
         fileCache.clearAccount(key)
-        withContext(Dispatchers.IO) { SyncletDocumentsProvider.clearWorkCopies(app, key) }
+        withContext(Dispatchers.IO) { workingCopies.clearAccount(key) }
         listingCache.clear(key)
         withContext(Dispatchers.IO) {
             imageLoader.diskCache?.clear()

@@ -74,4 +74,14 @@ public static class LocalProblemCodes
     /// it is on the server already and is not uploaded twice.
     /// </summary>
     public const string AdoptFailed = "adopt_failed";
+    /// <summary>
+    /// Very many items of a space were missing when the app started (<see cref="LocalChangeProcessor.MassDeleteLimit"/>):
+    /// they were not deleted on the server but restored as online-only items. The path is the space folder.
+    /// </summary>
+    public const string MassDeleteStopped = "mass_delete_stopped";
+    /// <summary>
+    /// The item cannot be read here (access denied, disk error): its changes are not synced and it is not deleted on the
+    /// server. It is tried again until it can be read.
+    /// </summary>
+    public const string Unreadable = "unreadable";
 }

@@ -1,5 +1,5 @@
 # Optional: the Euro-Office Document Server on its OWN SUBDOMAIN (e.g. office.example.com) instead
-# of the default /documentserver path of the Synclet site (see README "Office"). A separate origin
+# of the default /documentserver path of the Synclet site (see docs/office.md). A separate origin
 # isolates the Document Server's pages from Synclet's; it needs a second DNS name (and certificate).
 # Use together with compose.yml (both files next to each other; the office Caddy site is baked into
 # the synclet-web image):

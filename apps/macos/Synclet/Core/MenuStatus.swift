@@ -1,4 +1,5 @@
 import Foundation
+import SyncletKit
 
 /// Connection state of an account's live-change stream, as the menu shows it.
 enum SyncConnectionState: Equatable, Sendable {

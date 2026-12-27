@@ -49,7 +49,7 @@ const RETRY_AFTER: Record<LimitName, number> = { requests: 1, unlock: 10, unlock
 export class ShareRateLimits {
   /** Every public request, per client: generous (a folder view loads many thumbnails). */
   requests = new RateLimiter({ capacity: 600, refillPerSec: 20 });
-  /** Password checks per client: same budget as login (5 burst, one more per 10 s). */
+  /** Password checks per client: 5 burst, one more per 10 s. */
   unlock = new RateLimiter({ capacity: 5, refillPerSec: 1 / 10 });
   /** Password checks per share (key `unlock:<shareId>`), whatever the number of clients. */
   unlockShare = new RateLimiter({ capacity: 20, refillPerSec: 1 / 30 });
@@ -135,11 +135,12 @@ export class ShareAuth {
     return share;
   }
 
-  /** Full resolution of a public request (404 / 410 / 401 share_password_required / 404). */
+  /** Full resolution of a public request (404 / 410 / 401 share_password_required); nobody is asked for the password of a dead link. */
   async resolve(token: string, req: FastifyRequest): Promise<ResolvedShare> {
     const share = await this.findActive(token);
+    const rs = await this.load(share);
     if (share.passwordHash && !(await this.unlocked(req, share))) throw new SyncError('share_password_required');
-    return this.load(share);
+    return rs;
   }
 
   /**

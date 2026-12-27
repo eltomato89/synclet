@@ -79,6 +79,10 @@ public struct SyncProblem: Sendable, Hashable {
         case permission
         /// `412` on a replace: the local version was uploaded as a conflict copy (info).
         case conflictCopy = "conflict_copy"
+        /// macOS: a file kept offline could not be downloaded several times in a row.
+        case downloadFailed = "download_failed"
+        /// iOS Share extension: a shared attachment could not be loaded or copied.
+        case attachmentFailed = "attachment_failed"
     }
 
     public var code: Code
@@ -113,6 +117,10 @@ public struct SyncProblem: Sendable, Hashable {
         case .conflictCopy:
             let format = L10n.string("problem.conflictCopy", "Changed elsewhere – your version was saved as “%@”.", bundle: bundle)
             return String(format: format, detail ?? fileName)
+        case .downloadFailed:
+            return L10n.string("problem.downloadFailed", "Couldn’t be downloaded for offline use – will retry later.", bundle: bundle)
+        case .attachmentFailed:
+            return L10n.string("problem.attachmentFailed", "Couldn’t be added when it was shared – not uploaded.", bundle: bundle)
         }
     }
 }

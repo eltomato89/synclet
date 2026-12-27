@@ -256,11 +256,12 @@ final class SyncAPIClientTests: XCTestCase {
     func testDeleteAndDeviceEndpoints() async throws {
         MockURLProtocol.reset { _ in .empty(204) }
         let client = Fixtures.client()
-        try await client.deleteItem(id: "f_1")
+        try await client.deleteItem(id: "f_1", ifMatch: "v3")
         try await client.revokeCurrentDevice()
         try await client.revokeDevice(id: "dev-2")
         let requests = MockURLProtocol.requests
         XCTAssertEqual(requests.map(\.method), ["DELETE", "DELETE", "DELETE"])
+        XCTAssertEqual(requests.map { $0.header("If-Match") }, ["\"v3\"", nil, nil])
         XCTAssertEqual(requests.map(\.path), ["/api/sync/v1/items/f_1", "/api/sync/v1/devices/current",
                                               "/api/sync/v1/devices/dev-2"])
     }
@@ -295,6 +296,22 @@ final class SyncAPIClientTests: XCTestCase {
         XCTAssertEqual(MockURLProtocol.requests.first?.header("Range"), "bytes=6-")
         XCTAssertEqual(MockURLProtocol.requests.first?.header("If-Range"), "\"v3\"")
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "Hallo Welt")
+    }
+
+    /// A `206` that does not start where the local file ends is never appended.
+    func testDownloadRejectsA206ForAnotherOffset() async throws {
+        let destination = Fixtures.tempFile("Hallo ")
+        defer { try? FileManager.default.removeItem(at: destination) }
+        for (range, offset) in [("bytes 5-9/10", Int64(6)), (nil, 6), ("bytes 4-9/10", 4)] {
+            MockURLProtocol.reset { _ in .data(206, Data("Welt".utf8), headers: range.map { ["Content-Range": $0] } ?? [:]) }
+            do {
+                _ = try await Fixtures.client().downloadContent(itemID: "f_1", to: destination, resumeFrom: offset, ifRange: "v3")
+                XCTFail("error expected")
+            } catch SyncAPIError.transport(let code, _) {
+                XCTAssertEqual(code, .cannotParseResponse)
+            }
+            XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "Hallo ")
+        }
     }
 
     func testDownloadNotModifiedAndError() async throws {

@@ -31,6 +31,9 @@ export async function issuerProblem(issuer: string, allowHttp: boolean): Promise
   return null;
 }
 
+/** The issuer URL itself is not allowed (nothing was requested yet). */
+export class IssuerError extends Error {}
+
 export interface OidcClientParams { issuer: string; clientId: string; clientSecret: string | null }
 
 /**
@@ -39,7 +42,7 @@ export interface OidcClientParams { issuer: string; clientId: string; clientSecr
  */
 export async function discoverOidc(params: OidcClientParams, allowHttp: boolean): Promise<OidcConfiguration> {
   const problem = await issuerProblem(params.issuer, allowHttp);
-  if (problem) throw new Error(problem);
+  if (problem) throw new IssuerError(problem);
   const client = await oidcLib();
   const insecure = new URL(params.issuer).protocol === 'http:';
   const options: Oidc.DiscoveryRequestOptions = { timeout: 10, ...(insecure ? { execute: [client.allowInsecureRequests] } : {}) };

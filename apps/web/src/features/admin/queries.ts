@@ -7,7 +7,7 @@ import { api } from '@/lib/api';
 import type { GroupWire, SpacePatch, SpaceWire } from './types';
 
 export const ADMIN_KEY = ['admin'] as const;
-/** `/sync/v1/account` (sidebar spaces, quota). */
+/** `/sync/v1/account` (sidebar spaces, used storage). */
 const ACCOUNT_KEY = ['account'] as const;
 const usersKey = [...ADMIN_KEY, 'users'] as const;
 const userKey = (id: string) => [...usersKey, id] as const;

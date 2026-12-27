@@ -20,9 +20,20 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         public string? PlaceholderId;
         public bool InSync;
         public bool ReadOnly;
+        public bool IsLink;
 
         /// <summary>Content present locally (folders and regular files always).</summary>
         public bool Hydrated => IsFolder || PlaceholderId is null || Content is not null;
+    }
+
+    /// <summary>Paths whose access is denied, with everything below them.</summary>
+    public HashSet<string> Denied { get; } = new(Comparer);
+    /// <summary>Folders that cannot be listed.</summary>
+    public HashSet<string> Unlistable { get; } = new(Comparer);
+
+    private void CheckAccess(string path)
+    {
+        if (Denied.Any(d => RelPath.IsSameOrDescendant(path, d, StringComparison.OrdinalIgnoreCase))) throw new UnauthorizedAccessException(path);
     }
 
     private readonly Dictionary<string, Node> _nodes = new(Comparer);
@@ -52,6 +63,15 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         n.InSync = false;
     }
 
+    /// <summary>Changes the content but neither size nor time (Windows still marks the placeholder as not in sync).</summary>
+    public void UserWriteKeepingStamps(string path, string text)
+    {
+        var n = Find(path) ?? throw new FileNotFoundException(path);
+        n.Content = Encoding.UTF8.GetBytes(text);
+        if (n.Content.Length != n.Size) throw new ArgumentException("Another size.", nameof(text));
+        n.InSync = false;
+    }
+
     public void UserCreateFolder(string path)
     {
         path = RelPath.Normalize(path);
@@ -59,14 +79,29 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         _nodes[path] = new Node { Path = path, IsFolder = true };
     }
 
-    /// <summary>Renames on disk only (e.g. a case change not yet seen by the engine); times stay.</summary>
-    public void UserRename(string from, string to) => Move(from, to);
+    /// <summary>A junction to a folder outside the sync root that holds <paramref name="names"/>.</summary>
+    public void UserLink(string path, params string[] names)
+    {
+        UserCreateFolder(path);
+        foreach (var name in names) UserWrite(RelPath.Combine(path, name), "outside");
+        Find(path)!.IsLink = true;
+    }
+
+    /// <summary>
+    /// Renames on disk only (e.g. a case change not yet seen by the engine); times stay. Like on Windows, the renamed
+    /// placeholder itself is no longer in sync.
+    /// </summary>
+    public void UserRename(string from, string to)
+    {
+        Move(from, to);
+        Find(to)!.InSync = false;
+    }
 
     /// <summary>Renames onto an existing file, replacing it (an atomic save: <c>rename(tmp, original)</c>).</summary>
     public void UserReplace(string from, string to)
     {
         if (Find(to) is { IsFolder: false } existing) _nodes.Remove(existing.Path);
-        Move(from, to);
+        UserRename(from, to);
     }
 
     /// <summary>Deletes a file or a folder with everything below it.</summary>
@@ -93,19 +128,42 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
 
     public FileEntry? GetEntry(string path)
     {
+        CheckAccess(path);
         var n = Find(path);
-        return n is null || n.Path.Length == 0 ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
+        return n is null || n.Path.Length == 0 || IsLink(n.Path) ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
     }
+
+    /// <summary>Runs before a folder is listed.</summary>
+    public Action<string>? Listing { get; set; }
 
     public IReadOnlyList<FileEntry> GetChildren(string folderPath)
     {
         folderPath = RelPath.Normalize(folderPath);
+        Listing?.Invoke(folderPath);
+        CheckAccess(folderPath);
+        if (Unlistable.Contains(folderPath)) throw new UnauthorizedAccessException(folderPath);
         return _nodes.Values
-            .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath))
+            .Where(n => n.Path.Length > 0 && Comparer.Equals(RelPath.Parent(n.Path), folderPath) && !IsLink(n.Path))
             .OrderBy(n => n.Path, StringComparer.Ordinal)
-            .Select(n => GetEntry(n.Path)!)
+            .Select(n => new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime))
             .ToList();
     }
+
+    public bool IsLink(string path)
+    {
+        for (var p = RelPath.Normalize(path); p.Length > 0; p = RelPath.Parent(p))
+            if (Find(p) is { IsLink: true }) return true;
+        return false;
+    }
+
+    public string? GetItemId(string path) => Find(path)?.PlaceholderId;
+
+    public bool IsInSync(string path) => Find(path) is { PlaceholderId: not null, InSync: true };
+
+    public bool IsOnlineOnly(string path) => Find(path) is { Hydrated: false };
+
+    public bool HasLinks(string folderPath) =>
+        _nodes.Values.Any(n => n.IsLink && Comparer.Equals(RelPath.Parent(n.Path), RelPath.Normalize(folderPath)));
 
     // ----- primitives for the fake provider -----
 
@@ -140,7 +198,7 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     internal void Remove(string path)
     {
         var n = Find(path) ?? throw new FileNotFoundException(path);
-        if (n.IsFolder && GetChildren(n.Path).Count > 0) throw new IOException($"Not empty: {path}");
+        if (n.IsFolder && _nodes.Values.Any(c => c.Path.Length > 0 && Comparer.Equals(RelPath.Parent(c.Path), n.Path))) throw new IOException($"Not empty: {path}");
         _nodes.Remove(n.Path);
     }
 }

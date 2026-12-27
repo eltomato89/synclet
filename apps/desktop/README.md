@@ -1,7 +1,7 @@
 # Synclet desktop clients (Linux, Windows)
 
-Work in progress (Windows: preview). The Linux client will show your Synclet files and spaces as an on-demand file system
-(FUSE), the Windows client through the Cloud Files API. Both share one .NET 10 core.
+The Windows client (preview) shows your Synclet files and spaces in Explorer through the Cloud Files API. A Linux client
+with an on-demand file system (FUSE) on the same .NET 10 core is planned; so far only its libfuse3 binding and a spike exist.
 See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 
 ## Layout
@@ -12,15 +12,16 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 | `src/Synclet.Sync.Linux` | libfuse3 low-level binding (P/Invoke): structures, session, dispatcher, `IFuseFileSystem` |
 | `src/Synclet.Sync.Placeholders` | Platform-neutral placeholder logic (remote to local, local to remote, save patterns), tested with an in-memory file system |
 | `src/Synclet.Sync.Windows` | Cloud Files API binding (Vanara), Windows only |
-| `src/Synclet.Desktop.UI` | Avalonia UI shared by the Linux and Windows clients |
+| `src/Synclet.Desktop.UI` | Avalonia UI of the Windows client, platform-neutral so that a Linux client can share it |
 | `src/Synclet.Windows.App` | The Windows process (tray, engine in the same process), WinExe |
 | `spike/Synclet.FuseSpike` | Mounts an in-memory tree through that binding; used to prove the approach |
 | `tests/Synclet.Sync.Core.Tests` | Unit tests of the core (in-memory fake server) and the live server tests; run on Linux and Windows |
-| `tests/Synclet.Sync.Linux.Tests` | Struct layouts against the C headers, in-memory tree, real mounts |
+| `tests/Synclet.Sync.Linux.Tests` | Tests the libfuse3 binding and the FUSE spike, not a Linux client (there is none yet): struct layouts against the C headers, in-memory tree, real mounts |
 | `tests/Synclet.Sync.Placeholders.Tests`, `tests/Synclet.Desktop.UI.Tests` | Platform-neutral; run on Linux and Windows |
 | `tests/Synclet.Sync.Windows.Tests` | Windows only |
 | `packaging/windows/build.ps1` | Windows build tasks (`test`, `publish`, `setup`, `integration`); `Synclet.iss`: the Inno Setup 6 installer script |
 | `tools/make-ico.py` | Rebuilds `Synclet.Windows.App/Assets/synclet.ico` (16, 32, 48, 64, 128, 256 px) from the macOS icon PNGs |
+| `tools/check_skips.py` | CI: fails when a test was skipped that must run |
 | `docs/windows-checklist.md` | Manual Explorer checklist for the Windows client (German) |
 | `scripts/` | `linux.sh` (build/test container with `/dev/fuse`), `windows-remote.sh` (tests on the Windows build server), `smoke.sh`, `distro-smoke.sh` |
 
@@ -49,7 +50,7 @@ directly; tests that need FUSE or the libfuse3 headers are skipped there.
 To run the tests on Windows from a Mac or Linux machine, `windows-remote.sh` ships the current working tree
 (tracked and untracked files that are not ignored, so uncommitted work counts) over SSH to
 `C:\src\synclet-build\<worktree folder>` on the build server, runs `dotnet test` there, streams the output and
-exits with its exit code. Extra arguments go to `dotnet test`; `WIN_HOST` (default `jens@172.20.90.23`) selects the server:
+exits with its exit code. Extra arguments go to `dotnet test`; set `WIN_HOST` to the server's SSH destination (`user@host`):
 
 ```bash
 apps/desktop/scripts/windows-remote.sh test --project tests/Synclet.Sync.Core.Tests
@@ -65,10 +66,12 @@ apps/desktop/scripts/windows-remote.sh setup     # publish + Inno Setup: apps/de
 rights, installs to `%LOCALAPPDATA%\Programs\Synclet`, Start menu entry, optional autostart (`HKCU\...\Run\Synclet`; unchecked by default),
 "Start Synclet" at the end. It is not code-signed yet (SmartScreen warns). Building needs Inno Setup 6 on the Windows
 machine (`winget install JRSoftware.InnoSetup`; `build.ps1` finds `ISCC.exe` per user, in Program Files or on the PATH).
+`build.ps1 -Task setup` writes it to `out/setup/` (CI uploads it from there); `windows-remote.sh setup` copies it to
+`out/windows/` on your machine.
 
 Uninstall quits the running app through its own switch (`Synclet.exe --quit`, by the app's per-user mutex, never by process
 name), then asks whether to unregister the sync folders from Windows (`Synclet.exe --unregister-roots`: files that were only
-online are removed, they stay on the server; files with local content stay as normal files; `--dry-run` only counts) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). The cleanup never leaves the sync folder
+online are removed, they stay on the server and come back as online-only files after a reinstall with the sign-in kept; files with local content stay as normal files; `--dry-run` only counts) and whether to remove the sign-in and local state (`%LOCALAPPDATA%\Synclet`). The cleanup never leaves the sync folder
 (junctions and symbolic links inside it are not entered).
 If the app does not quit, the uninstall aborts before anything is touched. An update over a running app restarts it (also
 silently). A silent uninstall keeps both unless `/REMOVEROOTS` and `/REMOVEDATA` are passed:
@@ -85,7 +88,7 @@ copy `out/windows/Synclet-Setup-<version>.exe` to `Synclet-Setup.exe` and create
 The Windows projects (`Sync.Windows`, `Windows.App` and their tests) do not build on Linux: on Linux test the
 neutral projects with `--project tests/<name>`; only Windows builds and tests the whole solution.
 
-CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution).
+CI (`.github/workflows/desktop.yml`) runs `dotnet test` on Ubuntu 24.04 (platform-neutral projects and the Linux binding, with libfuse3) and Windows (whole solution, including the real Cloud Files tests). A test that is skipped there without being on the allow-list of `tools/check_skips.py` fails the job.
 
 ## Windows client
 
@@ -119,7 +122,8 @@ Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotn
 ## Live server tests
 
 `LiveServerTests` in `tests/Synclet.Sync.Core.Tests` run the API client against a real Synclet server (account and
-spaces, create/upload/replace/conflict/rename/delete with awkward names, the event stream, a 40 MiB tus upload).
+spaces, create/upload/replace/conflict/rename/delete with awkward names, the event stream, a 40 MiB tus upload) and the
+account runtime (changes both ways, an edit conflict).
 They are skipped unless both variables are set:
 
 | Variable | Meaning |
@@ -130,7 +134,11 @@ They are skipped unless both variables are set:
 Every test works in its own folder `synclet-core-live-<guid>` of the personal space and deletes it, including its
 trash entry, at the end, also when the test fails. Use a throwaway server, not one with data you care about.
 
-A local server from a checkout (Docker; ports and project name are examples):
+`scripts/desktop-live-tests.sh` (repository root) does all of this: it builds a throwaway stack from the checkout, creates
+the account and the token, runs the tests and removes everything. CI runs it for changes of the core and every night
+(`.github/workflows/desktop-live.yml`).
+
+By hand, a local server from a checkout (Docker; ports and project name are examples):
 
 ```bash
 mkdir -p /tmp/synclet-live/{data,meta,teams}
@@ -142,6 +150,7 @@ PUID=$(id -u)
 PGID=$(id -g)
 POSTGRES_PASSWORD=live
 SYNCLET_PORT=18193
+SYNCLET_SETUP_TOKEN=live
 SYNCLET_TLS_PORT=18194
 EOF
 docker compose -p synclet-live -f deploy/compose.yml -f deploy/compose.build.yml \
@@ -150,7 +159,7 @@ docker compose -p synclet-live -f deploy/compose.yml -f deploy/compose.build.yml
 # first administrator and a device token (or: web app -> Settings -> Devices)
 B=http://localhost:18193/api
 AT=$(curl -s -X POST $B/setup -H 'content-type: application/json' \
-  -d '{"username":"live","displayName":"Live","password":"a-long-password"}' | jq -r .accessToken)
+  -d '{"setupToken":"live","username":"live","displayName":"Live","password":"a-long-password"}' | jq -r .accessToken)
 export SYNCLET_LIVE_TOKEN=$(curl -s -X POST $B/sync/v1/devices -H "authorization: Bearer $AT" \
   -H 'content-type: application/json' \
   -d '{"name":"core-live","platform":"linux","appVersion":"0.0.0","installationId":"live-0001"}' | jq -r .token)

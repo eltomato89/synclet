@@ -43,6 +43,8 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
         Queued.Add(request.Key);
     }
 
+    public void CancelUpload(string key) => Queued.Remove(key);
+
     public Task<ItemRecord> CreateFolderAsync(string parentId, string name, CancellationToken ct = default)
     {
         Record($"CreateFolder {parentId} {name}");

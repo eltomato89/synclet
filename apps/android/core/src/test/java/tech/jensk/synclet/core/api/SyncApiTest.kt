@@ -65,11 +65,6 @@ class SyncApiTest {
         assertEquals(0, server.requestCount)
     }
 
-    @Test fun capabilitiesFallsBackOnPlain404() = runBlocking {
-        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"statusCode":404,"message":"Not Found","error":"Not Found"}"""))
-        assertEquals(ServerCapabilities(), api.capabilities())
-    }
-
     @Test fun uploadNewSendsRawBodyAndQuery() = runBlocking {
         val file = Files.createTempFile("up", ".txt").toFile().apply { writeText("hello") }
         server.json(itemJson(F1, "a b.txt"), 201)
@@ -140,7 +135,13 @@ class SyncApiTest {
         assertEquals(server.hostName, resolved.host)
         assertEquals(server.port, resolved.port)
         assertEquals("/api/sync/v1/items/x/content", resolved.encodedPath)
-        assertEquals("https://other.example/s/abc", api.resolve("https://other.example/s/abc").toString())
+        assertEquals(resolved, api.resolve(resolved.toString()))
+    }
+
+    @Test fun urlsOfAnotherOriginAreRefused() {
+        for (url in listOf("https://evil.example/video.mp4", "//evil.example/v", "http://192.168.1.1/", "http://${server.hostName}:1/v")) {
+            try { api.resolve(url); fail(url) } catch (e: SyncError.InvalidResponse) { }
+        }
     }
 
     @Test fun tokenIsNeverSentToAnotherOrigin() = runBlocking {

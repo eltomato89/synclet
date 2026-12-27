@@ -25,7 +25,7 @@ public static class SyncHttp
 
     /// <summary>
     /// A client for <see cref="SyncApiClient"/>, <see cref="TusUploader"/> and <see cref="EventStream"/> (no
-    /// <c>BaseAddress</c>, infinite <see cref="HttpClient.Timeout"/>, the limits above). The caller owns it.
+    /// <c>BaseAddress</c>, no redirects, infinite <see cref="HttpClient.Timeout"/>, the limits above). The caller owns it.
     /// </summary>
     public static HttpClient CreateClient(TimeProvider? time = null)
     {
@@ -34,6 +34,9 @@ public static class SyncHttp
             ConnectTimeout = ConnectTimeout,
             PooledConnectionLifetime = PooledConnectionLifetime,
             AutomaticDecompression = DecompressionMethods.None,
+            // The API never redirects. A redirect (misconfigured proxy, http → https) is an error instead of a repeat of
+            // the request, with its cookie or one-time code, at another host.
+            AllowAutoRedirect = false,
         };
         return new HttpClient(new InactivityTimeoutHandler(InactivityTimeout, time) { InnerHandler = sockets })
         {

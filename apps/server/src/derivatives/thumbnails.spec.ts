@@ -1,6 +1,7 @@
-import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import { itIfTool } from '../../test/tools';
 import { AppConfig, loadConfig } from '../config';
@@ -36,7 +37,7 @@ describe('Thumbnailer', () => {
 
   it('jpg: honors the EXIF orientation and writes both webp sizes', async () => {
     const r = await run('rotated.jpg');
-    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024], poster: false, width: 32, height: 64 } });
+    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024], width: 32, height: 64 } });
     const m = await meta1024();
     expect(m.format).toBe('webp');
     expect([m.width, m.height]).toEqual([32, 64]); // portrait after rotation, not enlarged
@@ -47,7 +48,6 @@ describe('Thumbnailer', () => {
     expect(at(16, 5)[0]).toBeGreaterThan(200);
     expect(at(16, 58)[2]).toBeGreaterThan(200);
     expect((await meta256()).format).toBe('webp');
-    expect(await store.has(store.pathFor(SHA, 'poster'))).toBe(false);
     await noTempLeft();
   });
 
@@ -80,6 +80,27 @@ describe('Thumbnailer', () => {
     expect(r).toMatchObject({ status: 'done', meta: { format: 'svg' } });
   });
 
+  it('a gzipped SVG disguised as .png is refused before libvips sees it', async () => {
+    const abs = path.join(data, 'zipped.png');
+    await writeFile(abs, gzipSync(await readFile(path.join(FIXTURES, 'script.svg'))));
+    await expect(thumbs.generateThumb({ sha: SHA }, { abs, name: 'zipped.png', size: 0n })).rejects.toThrow(new BadInputError('gzip data is not an image'));
+  });
+
+  it('reads the whole SVG when the file system returns it in pieces', async () => {
+    const fh = await open(path.join(FIXTURES, 'script.svg'));
+    const proto = Object.getPrototypeOf(fh) as { read(...a: unknown[]): Promise<unknown> };
+    await fh.close();
+    const real = proto.read;
+    const read = jest.spyOn(proto, 'read').mockImplementation(function (this: unknown, buf: unknown, off: unknown, len: unknown, pos: unknown) {
+      return real.call(this, buf, off, Math.min(len as number, 16), pos);
+    });
+    try {
+      expect(await run('script.svg', 'disguised.png')).toMatchObject({ status: 'done', meta: { format: 'svg' } });
+    } finally {
+      read.mockRestore();
+    }
+  });
+
   itIfTool('heif-convert', 'heic via heif-convert', async () => {
     const r = await run('sample.heic');
     expect(r.status).toBe('done');
@@ -96,11 +117,12 @@ describe('Thumbnailer', () => {
     await noTempLeft();
   });
 
-  itIfTool(['ffmpeg', 'ffprobe'], 'mp4: poster frame and thumbnails', async () => {
+  itIfTool(['ffmpeg', 'ffprobe'], 'mp4: thumbnails of a frame, nothing else', async () => {
     const r = await run('sample.mp4');
-    expect(r).toMatchObject({ status: 'done', meta: { poster: true } });
-    const poster = await sharp(store.pathFor(SHA, 'poster')).metadata();
-    expect([poster.format, poster.width, poster.height]).toEqual(['webp', 96, 64]);
+    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024] } });
+    const large = await meta1024();
+    expect([large.format, large.width, large.height]).toEqual(['webp', 96, 64]);
+    expect((await readdir(path.dirname(store.pathFor(SHA, 'thumb', 256)))).sort()).toEqual(['thumb-1024.webp', 'thumb-256.webp']);
     expect((await meta256()).format).toBe('webp');
     await noTempLeft();
   });
@@ -131,6 +153,17 @@ describe('Thumbnailer', () => {
     const abs = path.join(data, 'huge.svg');
     await writeFile(abs, '<svg xmlns="http://www.w3.org/2000/svg" width="50000" height="50000"><rect width="10" height="10"/></svg>');
     await expect(thumbs.generateThumb({ sha: SHA }, { abs, name: 'huge.svg', size: 0n })).rejects.toThrow(/pixel limit/i);
+  });
+
+  it('leaves a sharp timeout retryable even when the error has no code', async () => {
+    const timeout = new Error('timeout: 15% complete\nVipsImage: killed for image "temp-96"');
+    const render = jest.spyOn(sharp.prototype, 'toBuffer').mockRejectedValueOnce(timeout);
+    try {
+      await expect(run('sample.png')).rejects.toBe(timeout);
+      await noTempLeft();
+    } finally {
+      render.mockRestore();
+    }
   });
 
   it('corrupt image → BadInputError', async () => {

@@ -28,6 +28,33 @@ public sealed class SyncHttpTests
         Assert.Same(SyncHttp.Shared, SyncHttp.Shared);
     }
 
+    /// <summary>A 307 would repeat the request, cookie and one-time code included, at whatever host it names.</summary>
+    [Fact]
+    public async Task Redirects_are_not_followed()
+    {
+        using var elsewhere = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        elsewhere.Start();
+        using var server = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        server.Start();
+        var answer = Task.Run(async () =>
+        {
+            using var connection = await server.AcceptTcpClientAsync(Ct);
+            var stream = connection.GetStream();
+            _ = await stream.ReadAsync(new byte[4096], Ct);
+            await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes("HTTP/1.1 307 Temporary Redirect\r\n"
+                + $"Location: http://127.0.0.1:{((IPEndPoint)elsewhere.LocalEndpoint).Port}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), Ct);
+        }, Ct);
+        using var client = SyncHttp.CreateClient();
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/api/auth/logout");
+        req.Headers.TryAddWithoutValidation("Cookie", "synclet_refresh=x");
+
+        using var res = await client.SendAsync(req, Ct).WaitAsync(Wait, Ct);
+        await answer;
+
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, res.StatusCode);
+        Assert.False(elsewhere.Pending());
+    }
+
     [Fact]
     public async Task Waiting_for_headers_too_long_is_a_timeout()
     {

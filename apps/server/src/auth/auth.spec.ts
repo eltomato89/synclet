@@ -1,6 +1,69 @@
-import { stat } from 'node:fs/promises';
+import { JwtService } from '@nestjs/jwt';
+import { mkdir, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
-import { createTestApp, TestContext } from '../../test/context';
+import { createTestApp, TEST_SETUP_TOKEN, TestContext } from '../../test/context';
+import type { AppConfig } from '../config';
+import { AuthService } from './auth.service';
+import { RateLimits } from './rate-limit';
+import { ServerConfigService } from './server-config.service';
+import { SetupToken } from './setup-token';
+
+describe('first-run setup', () => {
+  let ctx: TestContext;
+  const post = (body: object) => ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery', ...body } });
+  afterEach(() => ctx.close());
+
+  it('needs the setup token', async () => {
+    ctx = await createTestApp();
+    for (const setupToken of ['', 'wrong', null]) {
+      const res = await post({ setupToken });
+      expect(res.statusCode).toBe(403);
+    }
+    expect(await ctx.prisma.user.count()).toBe(0);
+    expect((await post({ setupToken: ` ${TEST_SETUP_TOKEN}\n` })).statusCode).toBe(201); // copied with blanks
+    expect((await post({ setupToken: 'wrong' })).json().code).toBe('setup_done');
+  });
+
+  it('without a configured token, a generated one is needed', async () => {
+    ctx = await createTestApp({ setupToken: null });
+    expect((await post({})).statusCode).toBe(403);
+    const generated = ctx.app.get(SetupToken).value;
+    expect(generated.length).toBeGreaterThanOrEqual(20);
+    expect((await post({ setupToken: generated })).statusCode).toBe(201);
+  });
+
+  it('two concurrent setups: exactly one administrator', async () => {
+    ctx = await createTestApp();
+    const codes = await Promise.all(['anna', 'bert', 'carl'].map((username) => post({ username }).then((r) => r.statusCode)));
+    expect(codes.sort()).toEqual([201, 409, 409]);
+    expect((await ctx.prisma.user.findMany()).length).toBe(1);
+    expect(await readdir(ctx.config.dataRoot)).toHaveLength(1);
+  });
+});
+
+describe('Secure flag of the session cookie', () => {
+  const cookie = async (config: Partial<AppConfig>, headers: Record<string, string>) => {
+    const ctx = await createTestApp(config);
+    try {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/setup', headers, payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery' } });
+      return String(res.headers['set-cookie']);
+    } finally {
+      await ctx.close();
+    }
+  };
+  const https = { 'x-forwarded-proto': 'https' };
+
+  it('follows the scheme of the request when nothing is configured', async () => {
+    expect(await cookie({ trustProxy: true }, https)).toContain('Secure');
+    expect(await cookie({ trustProxy: true }, {})).not.toContain('Secure');
+    expect(await cookie({ trustProxy: false }, https)).not.toContain('Secure');
+  });
+
+  it('an explicit setting wins', async () => {
+    expect(await cookie({ trustProxy: true, secureCookies: false }, https)).not.toContain('Secure');
+    expect(await cookie({ secureCookies: true }, {})).toContain('Secure');
+  });
+});
 
 describe('auth', () => {
   let ctx: TestContext;
@@ -9,6 +72,9 @@ describe('auth', () => {
 
   const setup = (body: object = {}) =>
     ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery', ...body } });
+
+  /** Moves the rotations so far out of the grace period for concurrent refreshes. */
+  const agePastGrace = () => ctx.prisma.session.updateMany({ where: { revokedReason: 'rotated' }, data: { revokedAt: new Date(Date.now() - 60_000) } });
 
   it('reports needsSetup until the first admin exists', async () => {
     expect((await ctx.app.inject({ method: 'GET', url: '/api/setup/status' })).json()).toEqual({ needsSetup: true });
@@ -23,6 +89,15 @@ describe('auth', () => {
   it('creates (or adopts) the user folder', async () => {
     await setup();
     expect((await stat(path.join(ctx.config.dataRoot, 'jens'))).isDirectory()).toBe(true);
+  });
+
+  it('setup takes over an existing folder but refuses a symlink', async () => {
+    const outside = path.join(ctx.config.metaRoot, 'outside');
+    await mkdir(outside);
+    await symlink(outside, path.join(ctx.config.dataRoot, 'linked'));
+    await mkdir(path.join(ctx.config.dataRoot, 'jens'));
+    expect((await setup({ username: 'linked' })).statusCode).toBe(400);
+    expect((await setup()).statusCode).toBe(201);
   });
 
   it('rejects unsafe usernames', async () => {
@@ -47,9 +122,49 @@ describe('auth', () => {
     const rt2 = r2.cookies.find((c) => c.name === 'synclet_refresh')!.value;
     expect(rt2).not.toBe(rt1);
 
-    // Reusing the rotated token revokes every session of the user.
+    // Reusing the rotated token (after the grace period for concurrent refreshes) revokes every session of the user.
+    await agePastGrace();
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt1 } })).statusCode).toBe(401);
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt2 } })).statusCode).toBe(401);
+  });
+
+  it('refuses an oversized login or password before any lookup or limiter entry', async () => {
+    await setup();
+    const verify = jest.spyOn(ctx.app.get(AuthService), 'login');
+    const take = jest.spyOn(ctx.app.get(RateLimits).login, 'take');
+    const big = 'x'.repeat(500_000);
+    for (const payload of [{ login: big, password: 'nope' }, { login: 'jens', password: big }]) {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe('invalid_request');
+    }
+    expect(verify).not.toHaveBeenCalled();
+    expect(take).not.toHaveBeenCalled();
+  });
+
+  it('concurrent refreshes with one cookie all succeed; logging out ends every session that came from it', async () => {
+    const rt = (await setup()).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const other = (await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload: { login: 'jens', password: 'correct horse battery' } }))
+      .cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = (synclet_refresh: string) => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh } });
+    const all = await Promise.all([refresh(rt), refresh(rt), refresh(rt)]);
+    expect(all.map((r) => r.statusCode)).toEqual([200, 200, 200]);
+    const tokens = all.map((r) => r.cookies.find((c) => c.name === 'synclet_refresh')!.value);
+    expect(new Set(tokens).size).toBe(3);
+    expect((await refresh(tokens[1])).statusCode).toBe(200);
+
+    await ctx.app.inject({ method: 'POST', url: '/api/auth/logout', cookies: { synclet_refresh: tokens[0] } });
+    for (const t of tokens) expect((await refresh(t)).statusCode).toBe(401);
+    expect((await refresh(other)).statusCode).toBe(200); // another browser's session is not affected
+  });
+
+  it('sessions ended by reuse detection stay ended, also right afterwards', async () => {
+    const rt = (await setup()).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    const refresh = (synclet_refresh: string) => ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh } });
+    const next = (await refresh(rt)).cookies.find((c) => c.name === 'synclet_refresh')!.value;
+    await agePastGrace();
+    expect((await refresh(rt)).statusCode).toBe(401);
+    expect((await refresh(next)).statusCode).toBe(401); // no grace for these
   });
 
   it('a new login ends the session of the refresh cookie the browser still sent', async () => {
@@ -77,9 +192,33 @@ describe('auth', () => {
   });
 
   it('rejects missing/invalid bearer tokens with code unauthorized', async () => {
-    const res = await ctx.app.inject({ method: 'GET', url: '/api/auth/me', headers: { authorization: 'Bearer garbage' } });
-    expect(res.statusCode).toBe(401);
-    expect(res.json().code).toBe('unauthorized');
+    const { accessToken, user } = (await setup()).json();
+    const me = (authorization?: string) => ctx.app.inject({ method: 'GET', url: '/api/auth/me', headers: authorization === undefined ? {} : { authorization } });
+    const { jwtSecret } = await ctx.app.get(ServerConfigService).get();
+    const jwt = new JwtService();
+    const claims = { sub: user.id, username: 'jens', role: 'admin', typ: 'access', ep: 0 };
+    const b64 = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    // The same claims are accepted when they are signed as the server does it.
+    expect((await me(`Bearer ${jwt.sign(claims, { secret: jwtSecret, expiresIn: 60 })}`)).statusCode).toBe(200);
+    const [head, payload, signature] = accessToken.split('.');
+    const bad: Record<string, string | undefined> = {
+      missing: undefined,
+      empty: 'Bearer ',
+      'not a token': 'Bearer garbage',
+      'other scheme': `Basic ${accessToken}`,
+      'other secret': `Bearer ${jwt.sign(claims, { secret: 'x'.repeat(64), expiresIn: 60 })}`,
+      'alg none': `Bearer ${b64({ alg: 'none', typ: 'JWT' })}.${b64({ ...claims, iat: now, exp: now + 60 })}.`,
+      'alg none, old signature': `Bearer ${b64({ alg: 'none', typ: 'JWT' })}.${payload}.${signature}`,
+      'changed claims': `Bearer ${head}.${b64({ ...claims, iat: now, exp: now + 9999 })}.${signature}`,
+      expired: `Bearer ${jwt.sign({ ...claims, iat: now - 120, exp: now - 60 }, { secret: jwtSecret })}`,
+      'other type': `Bearer ${jwt.sign({ ...claims, typ: 'dl' }, { secret: jwtSecret, expiresIn: 60 })}`,
+      'unknown device': `Bearer syd_${'a'.repeat(43)}`,
+    };
+    for (const [name, authorization] of Object.entries(bad)) {
+      const res = await me(authorization);
+      expect([name, res.statusCode, res.json().code]).toEqual([name, 401, 'unauthorized']);
+    }
   });
 
   it('admin creates users; non-admins cannot', async () => {

@@ -8,28 +8,36 @@ final class ConflictNamingTests: XCTestCase {
     let date = Date(timeIntervalSince1970: 1_791_031_815) // 2026-10-03 12:50:15 UTC
 
     func testNameWithExtension() {
-        XCTAssertEqual(ConflictNaming.name(original: "Angebot 2026.docx", device: "Jens' MacBook", date: date, timeZone: utc),
-                       "Angebot 2026 (Konflikt Jens' MacBook 2026-10-03 12-50).docx")
+        XCTAssertEqual(ConflictNaming.name(original: "Angebot 2026.docx", device: "Jens' MacBook", date: date, timeZone: utc, word: "Conflict"),
+                       "Angebot 2026 (Conflict Jens' MacBook 2026-10-03 12-50).docx")
     }
 
     func testNameWithoutExtension() {
-        XCTAssertEqual(ConflictNaming.name(original: "README", device: "Mac", date: date, timeZone: utc),
-                       "README (Konflikt Mac 2026-10-03 12-50)")
+        XCTAssertEqual(ConflictNaming.name(original: "README", device: "Mac", date: date, timeZone: utc, word: "Conflict"),
+                       "README (Conflict Mac 2026-10-03 12-50)")
     }
 
     func testDotfileHasNoExtension() {
-        XCTAssertEqual(ConflictNaming.name(original: ".profile", device: "Mac", date: date, timeZone: utc),
-                       ".profile (Konflikt Mac 2026-10-03 12-50)")
-        XCTAssertEqual(ConflictNaming.name(original: ".env.local", device: "Mac", date: date, timeZone: utc),
-                       ".env (Konflikt Mac 2026-10-03 12-50).local")
+        XCTAssertEqual(ConflictNaming.name(original: ".profile", device: "Mac", date: date, timeZone: utc, word: "Conflict"),
+                       ".profile (Conflict Mac 2026-10-03 12-50)")
+        XCTAssertEqual(ConflictNaming.name(original: ".env.local", device: "Mac", date: date, timeZone: utc, word: "Conflict"),
+                       ".env (Conflict Mac 2026-10-03 12-50).local")
     }
 
     func testMultipleDotsSplitAtLastDot() {
-        XCTAssertEqual(ConflictNaming.name(original: "Archiv.tar.gz", device: "Mac", date: date, timeZone: utc),
-                       "Archiv.tar (Konflikt Mac 2026-10-03 12-50).gz")
+        XCTAssertEqual(ConflictNaming.name(original: "Archiv.tar.gz", device: "Mac", date: date, timeZone: utc, word: "Conflict"),
+                       "Archiv.tar (Conflict Mac 2026-10-03 12-50).gz")
         let trailingDot = ConflictNaming.split("Name.")
         XCTAssertEqual(trailingDot.base, "Name.")
         XCTAssertNil(trailingDot.ext)
+    }
+
+    /// #117: English unless the user's language is German.
+    func testWordInBothLanguages() {
+        XCTAssertEqual(TestBundles.lproj("en").localizedString(forKey: "conflict.word", value: nil, table: nil), "Conflict")
+        XCTAssertEqual(TestBundles.lproj("de").localizedString(forKey: "conflict.word", value: nil, table: nil), "Konflikt")
+        XCTAssertEqual(ConflictNaming.name(original: "README", device: "Mac", date: date, timeZone: utc),
+                       "README (\(ConflictNaming.localizedWord) Mac 2026-10-03 12-50)")
     }
 
     func testDeviceNameIsSanitized() {
@@ -105,6 +113,17 @@ final class ItemMappingTests: XCTestCase {
         XCTAssertEqual(ItemMapping.contentType(forFileName: "ohne-endung", mime: "application/pdf"), .pdf)
         XCTAssertEqual(ItemMapping.contentType(forFileName: "ohne-endung", mime: "text/plain; charset=utf-8"), .plainText)
         XCTAssertEqual(ItemMapping.contentType(forFileName: "x.unbekannt123", mime: nil), .data)
+    }
+
+    func testNamesThatAreNoFileNamesAreReplaced() {
+        func filename(_ name: String) -> String { FileProviderItem(Fixtures.item(id: "f_1", name: name), layout: Fixtures.layout).filename }
+        XCTAssertEqual(filename("a/b.txt"), "a-b.txt")
+        XCTAssertEqual(filename("."), "_")
+        XCTAssertEqual(filename(".."), "_")
+        XCTAssertEqual(filename(""), "_")
+        XCTAssertEqual(filename(".profile"), ".profile")
+        let space = SyncSpace(id: "s1", kind: .shared, name: "Sales/Marketing", rootId: "r_s1", canWrite: true)
+        XCTAssertEqual(SpaceLayout(spaces: [space]).topLevelItems().map(\.filename), ["Sales-Marketing"])
     }
 
     func testIgnoredNames() {

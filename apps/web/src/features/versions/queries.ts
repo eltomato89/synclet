@@ -1,6 +1,7 @@
 import type { SyncItem, VersionWire } from '@synclet/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api } from '@/lib/api';
+import { type DownloadFailure, downloads } from '@/lib/download';
 
 const base = (itemId: string) => `/sync/v1/items/${encodeURIComponent(itemId)}/versions`;
 
@@ -19,10 +20,17 @@ export function useVersions(itemId: string, enabled = true) {
   });
 }
 
+/** Content URL of one version for a preview (its token is valid for this version only, 6 h). */
+export async function versionPreviewUrl(itemId: string, versionId: string): Promise<string> {
+  const { token } = await api<{ token: string }>(
+    `/sync/v1/items/${encodeURIComponent(itemId)}/download-token?purpose=preview&version=${encodeURIComponent(versionId)}`, { method: 'POST' });
+  return versionContentUrl(itemId, versionId, token);
+}
+
 /** Starts a browser download of one version (the route is always an attachment). */
-export async function downloadVersion(itemId: string, versionId: string): Promise<void> {
+export async function downloadVersion(itemId: string, versionId: string, onError: (e: DownloadFailure) => void): Promise<void> {
   const { token } = await api<{ token: string }>(`/sync/v1/items/${encodeURIComponent(itemId)}/download-token`, { method: 'POST' });
-  window.location.assign(versionContentUrl(itemId, versionId, token));
+  downloads.start(versionContentUrl(itemId, versionId, token), onError);
 }
 
 /** Makes a version current again; the replaced current file is kept as a new version by the server. */

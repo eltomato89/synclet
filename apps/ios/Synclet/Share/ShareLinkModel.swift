@@ -33,6 +33,9 @@ final class ShareLinkModel {
     /// Clock for the expiry check.
     @ObservationIgnored var now: () -> Date = Date.init
 
+    /// Shortest new password, as in the web form.
+    private static let passwordMinimum = 6
+
     private static let log = Logger(subsystem: "tech.jensk.synclet", category: "share")
 
     private struct Settings: Equatable {
@@ -86,6 +89,10 @@ final class ShareLinkModel {
         isBusy = true
         defer { isBusy = false }
         error = nil
+        if let newPassword, newPassword.utf16.count < Self.passwordMinimum {
+            error = String(localized: "The password needs at least \(Self.passwordMinimum) characters.")
+            return nil
+        }
         do {
             if let active {
                 let options = changes()

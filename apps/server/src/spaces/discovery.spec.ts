@@ -2,6 +2,7 @@ import { chmod, mkdir, mkdtemp, readdir, rm, stat, symlink, writeFile } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, createTestUser, TestContext } from '../../test/context';
+import { isRoot, skipForEnvironment } from '../../test/skip';
 import { IndexerService } from '../indexer/indexer.service';
 import { JournalService } from '../journal/journal.service';
 import { DiscoveryService } from './discovery.service';
@@ -174,7 +175,7 @@ describe('DiscoveryService', () => {
   });
 
   it('testReadOnlyDetected', async () => {
-    if (process.getuid?.() === 0) { console.warn('skipped as root: testReadOnlyDetected'); return; }
+    if (isRoot()) return skipForEnvironment('running as root: testReadOnlyDetected');
     await mkdir(storage('NAS'));
     await chmod(storage('NAS'), 0o555);
     try {
@@ -262,7 +263,7 @@ describe('DiscoveryService', () => {
   });
 
   it('createTeam/renameTeam report an unwritable teams folder instead of a 500', async () => {
-    if (process.getuid?.() === 0) { console.warn('skipped as root'); return; }
+    if (isRoot()) return skipForEnvironment('running as root: unwritable teams folder');
     const t = await discovery.createTeam('Familie');
     await chmod(ctx.config.teamsRoot, 0o555);
     try {
