@@ -758,7 +758,7 @@ public sealed class WindowsHostTests : IAsyncLifetime
             var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.ApplyFailed));
             Assert.Equal($"{Personal}/held.txt", problem.Path);
             Assert.Equal(delays.Length + 1, _log.Count("Applying a remote change of " + file.Id));
-            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} failed; given up."));
+            Assert.Equal(1, _log.Count($"Applying a remote change of {file.Id} keeps failing;"));
             Assert.True(File.Exists(path));
         }
         finally

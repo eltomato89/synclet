@@ -384,8 +384,8 @@ public sealed class SyncStateDbTests : IDisposable
             cmd.CommandText = "SELECT value FROM meta WHERE key='schema'";
             Assert.Equal(SyncStateDb.SchemaVersion.ToString(CultureInfo.InvariantCulture), cmd.ExecuteScalar());
         }
-        Assert.Equal(2, SyncStateDb.SchemaVersion);
-        using (var db = SyncStateDb.Open(path)) Assert.Equal(["d"], db.GetExclusions()); // reopening a schema 2 file
+        Assert.Equal(3, SyncStateDb.SchemaVersion);
+        using (var db = SyncStateDb.Open(path)) Assert.Equal(["d"], db.GetExclusions()); // reopening the migrated file
     }
 
     [Fact]

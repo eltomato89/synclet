@@ -537,10 +537,43 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Equal(6, attempts);
         Assert.Equal("f1", Assert.Single(_applyFailures).ItemId);
         Assert.Equal(new[] { 2, 4, 8, 30, 60 }.Select(s => TimeSpan.FromSeconds(s)), deferred);
-        Assert.Empty(_state.Retries());
-        _time.Advance(TimeSpan.FromMinutes(10));
-        Assert.Equal(6, attempts);
+        Assert.Equal(["f1"], _state.Retries()); // told, but not forgotten
+        for (var i = 0; i < 10; i++) _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(16, attempts);
+        Assert.Single(_applyFailures); // told once
         Assert.NotNull(_fs.Find($"{Top}/offen.txt")); // nothing local is lost
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void New_version_of_a_file_open_for_long_is_applied_once_it_closes(bool restart)
+    {
+        var file = Add(File("f1", Root, "offen.docx"));
+        Start();
+        _expectApplyFailures = true;
+        _fs.ReadText($"{Top}/offen.docx");
+        var open = true;
+        _ph.FailCall = call => open && call.StartsWith("Update", StringComparison.Ordinal) ? new IOException("open in Word") : null;
+
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Version = 2 }))]);
+        for (var i = 0; i < 60; i++) _time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Single(_applyFailures);
+        Assert.Equal(1, _state.GetByItem("f1")!.SyncedVersion);
+
+        open = false;
+        if (restart)
+        {
+            _engine.Dispose();
+            using var restarted = new PlaceholderEngine(_fs, _ph, _state, _view, _time);
+            restarted.RefreshSpaces();
+            _time.Advance(TimeSpan.FromSeconds(2));
+        }
+        else _time.Advance(TimeSpan.FromMinutes(1));
+
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/offen.docx"));
+        Assert.Empty(_state.Retries());
     }
 
     [Fact]

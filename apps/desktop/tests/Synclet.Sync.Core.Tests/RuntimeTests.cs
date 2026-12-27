@@ -897,6 +897,49 @@ public sealed class RuntimeTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Changes_the_host_did_not_take_are_reported_again_after_a_restart()
+    {
+        var folder = _server.AddFolder("root", "Docs");
+        var gone = _server.AddFile("root", "weg.txt");
+        var renamed = _server.AddFile("root", "alt.txt");
+        var taken = _server.AddFile("root", "ok.txt");
+        await StartAsync(folder.Id);
+        _server.Write(taken.Id, "v2");
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "998"));
+        await WaitForHostChangeAsync(c => c.New?.Id == taken.Id);
+        await WaitUntilAsync(() => _runtime.Status.State == SyncState.Idle);
+
+        // The process ends after the commit, before (or while) the host applied the round.
+        _host.OnChanges = _ => throw new InvalidOperationException("killed");
+        var added = _server.AddFile(folder.Id, "neu.txt");
+        _server.Delete(gone.Id);
+        await _server.PatchItemAsync(renamed.Id, "neu.txt", null, null, Ct);
+        await _events.PushAsync(new SyncEvent.Changes(SyncIds.PersonalSpace, "999"));
+        await WaitUntilAsync(() => _runtime.Status.Problems.Any(p => p.Code == "host_callback"));
+        await _runtime.DisposeAsync();
+
+        var host = new RecordingHost();
+        await using (var restarted = NewRuntime(host))
+        {
+            await restarted.StartAsync(Ct);
+            Assert.Equal(new[] { added.Id, gone.Id, renamed.Id }.Order(StringComparer.Ordinal),
+                host.Changes.Select(c => (c.New ?? c.Old)!.Id).Order(StringComparer.Ordinal));
+            var delete = host.Changes.Single(c => c.New is null);
+            Assert.Equal((gone.Id, "weg.txt"), (delete.Old!.Id, delete.Old.Name));
+            Assert.Equal("neu.txt", host.Changes.Single(c => c.New?.Id == renamed.Id).New!.Name);
+        }
+
+        // Taken now: not reported a third time.
+        var third = new RecordingHost();
+        await using var again = NewRuntime(third);
+        await again.StartAsync(Ct);
+        Assert.Empty(third.Changes);
+    }
+
+    private SyncAccountRuntime NewRuntime(RecordingHost host) => new(_runtime.Account, _api, new FakeEventSource(), _db, host, _time,
+        new CultureInfo("de-DE"), "Annas PC", "Linux");
+
+    [Fact]
     public async Task Host_callback_failure_becomes_a_problem()
     {
         await StartAsync();

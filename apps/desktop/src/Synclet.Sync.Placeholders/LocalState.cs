@@ -307,7 +307,7 @@ public sealed class LocalState : IDisposable
     public void MarkRetry(string itemId) =>
         Exec("INSERT OR IGNORE INTO apply_retries(item_id) VALUES($i)", ("$i", itemId));
 
-    /// <summary>The change of <paramref name="itemId"/> was applied (or given up).</summary>
+    /// <summary>The change of <paramref name="itemId"/> was applied.</summary>
     public void ClearRetry(string itemId) => Exec("DELETE FROM apply_retries WHERE item_id=$i", ("$i", itemId));
 
     /// <summary>The items marked by <see cref="MarkRetry"/>, ordered by id.</summary>
