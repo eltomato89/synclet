@@ -696,7 +696,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         let arrived = item.type === 'folder' ? [updated, ...(await this.store.liveDescendants(tx, dst.id, rel))] : [updated];
         // A copy has new inodes (and possibly coarser mtimes): without this the next write would
         // take the rows for a host edit (version + 1, 412) and If-Range would never match.
-        if (copy) arrived = await this.refreshStats(tx, dst, arrived);
+        if (copy) arrived = await this.refreshStats(tx, dst, arrived, (r) => (staged as unknown as { at: string }).at + r.path.slice(rel.length));
         const ids = subtree.map((i) => i.id);
         await tx.shareLink.updateMany({ where: { itemId: { in: ids }, spaceId: src.id }, data: { spaceId: dst.id } });
         await this.moveVersions(tx, src, dst, subtree.filter((i) => i.type === 'file').map((i) => i.id), versionMoves);
@@ -734,7 +734,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * transaction under both space locks checks that the source is unchanged since the copy started
    * (else 409 `conflict`), resolves the name (`onConflict`: fail → `name_conflict` with the existing
    * row, rename → "Name (2)"), publishes the copy by rename and creates rows with new ids for the
-   * whole subtree (paths, sizes, contentHash of the source; mtime/ino/dev from the copy), journaled
+   * whole subtree (paths of the source, stats of the copy, contentHash if the source is indexed as it is), journaled
    * as upserts. `beforePublish` runs once the temp tree is complete, before the publish transaction.
    * Share links and versions are not copied. The temp tree never survives the call.
    */
@@ -810,7 +810,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
             parentId: root ? targetParent : newIds.get(r.parentId!)!,
             name: root ? name : r.name, nameKey: root ? nameKey(name) : r.nameKey,
             size: r.type === 'file' ? st.size : 0n, mtime: st.mtime, ino: st.ino, dev: st.dev,
-            contentHash: r.type === 'file' ? r.contentHash : null,
+            // Edited on the host and not indexed yet: the hash describes the old bytes, HashBackfill computes a new one.
+            contentHash: r.type === 'file' && r.size === st.size && r.mtime.getTime() === st.mtime.getTime() ? r.contentHash : null,
           });
         }
         for (let i = 0; i < rows.length; i += CREATE_CHUNK) await tx.item.createMany({ data: rows.slice(i, i + CREATE_CHUNK) });
@@ -849,12 +850,18 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     return JSON.stringify([db, disk.sort()]);
   }
 
-  /** Re-reads inode, device and mtime of moved rows from disk (after a copy). Returns the updated rows. */
-  private async refreshStats(tx: Tx, space: IndexSpace, rows: Item[]): Promise<Item[]> {
+  /**
+   * Re-reads inode, device and mtime of moved rows from disk (after a copy). A file whose source
+   * (`sourceOf`) was edited on the host and not indexed yet keeps the mtime of its row, so the next
+   * scan still sees the edit. Returns the updated rows.
+   */
+  private async refreshStats(tx: Tx, space: IndexSpace, rows: Item[], sourceOf: (row: Item) => string): Promise<Item[]> {
     const out: Item[] = [];
     for (const r of rows) {
       const st = await statEntry(this.abs(space, r.path)).catch(() => null);
-      out.push(st ? await tx.item.update({ where: { id: r.id }, data: { ino: st.ino, dev: st.dev, mtime: st.mtime } }) : r);
+      const from = r.type === 'file' ? await statEntry(sourceOf(r)).catch(() => null) : null;
+      const edited = from !== null && (from.size !== r.size || from.mtime.getTime() !== r.mtime.getTime());
+      out.push(st ? await tx.item.update({ where: { id: r.id }, data: { ino: st.ino, dev: st.dev, ...(edited ? {} : { mtime: st.mtime }) } }) : r);
     }
     return out;
   }

@@ -1,8 +1,9 @@
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { AuthService } from '../auth/auth.service';
+import { IndexerService } from '../indexer/indexer.service';
 import { FilesService } from './files.service';
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
@@ -126,6 +127,17 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       files.moveOps.afterCopy = undefined;
     });
     const temps = async () => [...(await readdir(team.rootPath)), ...(await readdir(home()))].filter((n) => n.startsWith('.synclet-'));
+
+    it('a host edit that was not indexed before the move is still found by the next scan', async () => {
+      const f = (await api('POST', '/items/upload?parentId=root&name=h.txt', { body: 'old' })).json();
+      const abs = path.join(home(), 'h.txt');
+      await writeFile(abs, 'new'); // same size
+      await utimes(abs, new Date(), new Date(Date.now() + 5000));
+      expect((await api('PATCH', `/items/${f.id}`, { payload: { parentId: `r_${team.id}` } })).statusCode).toBe(200);
+      await ctx.app.get(IndexerService).fullScan(team);
+      const row = await ctx.prisma.item.findFirstOrThrow({ where: { id: f.id.slice(2) } });
+      expect(row).toMatchObject({ spaceId: team.id, version: 2, contentHash: null });
+    });
 
     it('the copied rows get the new inodes: the next PUT with If-Match v1 succeeds', async () => {
       const f = (await api('POST', '/items/upload?parentId=root&name=i.txt', { body: 'one' })).json();
