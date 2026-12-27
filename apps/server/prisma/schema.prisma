@@ -322,6 +322,8 @@ model ShareLink {
   /// User who created the link.
   ownerId       String    @db.Uuid
   owner         User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  /// Device whose token created or last rotated the link (null = web session): revoked with the device.
+  deviceId      String?   @db.Uuid
   /// Space of the shared item.
   spaceId       String    @db.Uuid
   passwordHash  String?
@@ -334,6 +336,7 @@ model ShareLink {
 
   @@index([ownerId])
   @@index([itemId])
+  @@index([deviceId])
 }
 
 enum VersionSource {

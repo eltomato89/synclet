@@ -30,7 +30,7 @@ pnpm --filter @synclet/sync-contract typecheck
 | Variable | Meaning |
 |---|---|
 | `SYNCLET_URL` | Server origin, without `/api` (required) |
-| `SYNCLET_TOKEN` | A device token (`syd_…`) or a web access token (JWT, valid 15 min) |
+| `SYNCLET_TOKEN` | A web access token (JWT, valid 15 min) or a device token (`syd_…`, used as it is; the registration tests are skipped) |
 | `SYNCLET_USER`, `SYNCLET_PASSWORD` | Password login (also enables the password-based app login test) |
 | `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
 | `SYNCLET_CONTRACT_LENIENT=1` | Allow response properties that `openapi.yaml` does not document (default: strict, they fail) |
