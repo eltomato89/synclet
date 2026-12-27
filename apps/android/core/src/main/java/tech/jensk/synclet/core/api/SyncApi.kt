@@ -32,8 +32,12 @@ class SyncApi(val origin: HttpUrl, val client: OkHttpClient, val tokens: TokenSo
 
     fun syncUrl(vararg segments: String): HttpUrl.Builder = apiUrl("sync", "v1", *segments)
 
-    fun resolve(pathOrUrl: String): HttpUrl =
-        origin.resolve(pathOrUrl) ?: throw SyncError.InvalidResponse("not a URL: $pathOrUrl")
+    /** A URL of this server from one of its answers (e.g. a download link); another origin is refused. */
+    fun resolve(pathOrUrl: String): HttpUrl {
+        val url = origin.resolve(pathOrUrl) ?: throw SyncError.InvalidResponse("not a URL: $pathOrUrl")
+        if (!sameOrigin(url, origin)) throw SyncError.InvalidResponse("URL on another origin: ${url.host}")
+        return url
+    }
 
     fun currentToken(): String? = tokens.token()
 
