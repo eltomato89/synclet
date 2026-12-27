@@ -99,7 +99,7 @@ public final class EventStream: Sendable {
     ///     monotonic clock in seconds).
     public init(url: URL, token: @escaping @Sendable () async throws -> String, session: URLSession = .shared,
                 timing: EventStreamTiming = EventStreamTiming(),
-                sleep: @escaping @Sendable (Duration) async throws -> Void = EventStream.pause,
+                sleep: @escaping @Sendable (Duration) async throws -> Void = Pause.sleep,
                 random: @escaping @Sendable (ClosedRange<Double>) -> Double = { Double.random(in: $0) },
                 uptime: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.url = url
@@ -109,13 +109,6 @@ public final class EventStream: Sendable {
         self.sleep = sleep
         self.random = random
         self.uptime = uptime
-    }
-
-    /// `Task.sleep(for:)` in a closure as the default of `sleep` aborts when built with Xcode 26.6 ("freed
-    /// pointer was not the last allocation") once the stream ends during the delay.
-    public static let pause: @Sendable (Duration) async throws -> Void = { duration in
-        let (seconds, attoseconds) = duration.components
-        try await Task.sleep(nanoseconds: UInt64(max(0, seconds)) * 1_000_000_000 + UInt64(max(0, attoseconds) / 1_000_000_000))
     }
 
     /// `<origin>/api/sync/v1/events`.

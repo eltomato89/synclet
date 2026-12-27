@@ -16,7 +16,7 @@ public final class RangeDownloader: Sendable {
     private let sleep: @Sendable (Duration) async throws -> Void
 
     public init(api: SyncAPIClient, maxAttempts: Int = 3, retryDelay: Duration = .seconds(1),
-                sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+                sleep: @escaping @Sendable (Duration) async throws -> Void = Pause.sleep) {
         self.api = api
         self.maxAttempts = max(1, maxAttempts)
         self.retryDelay = retryDelay

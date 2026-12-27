@@ -55,7 +55,7 @@ final class ChangeMonitor {
         var now: @Sendable () -> Date = { Date() }
         /// Monotonic time and waiting on it (timers, coalescing, backoff).
         var uptime: @Sendable () -> Duration = { ChangeMonitor.launch.duration(to: .now) }
-        var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        var sleep: @Sendable (Duration) async throws -> Void = Pause.sleep
         /// Lifts the system's throttling of `.serverUnreachable` / `.insufficientQuota` items.
         var resolveErrors: @Sendable () async -> Void = {}
         /// The stored spaces changed (the app reloads its account list: pinning settings).

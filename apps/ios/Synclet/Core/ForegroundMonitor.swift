@@ -51,7 +51,7 @@ final class ForegroundMonitor {
         /// The stream ended with 401/403 (write the marker, update the account list).
         var reportAuthFailure: @MainActor () -> Void
         /// Waits between two polls (a manual clock in tests).
-        var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        var sleep: @Sendable (Duration) async throws -> Void = Pause.sleep
         /// Lifts the system's throttling of `.serverUnreachable` / `.insufficientQuota` items.
         var resolveErrors: @Sendable () async -> Void = {}
     }

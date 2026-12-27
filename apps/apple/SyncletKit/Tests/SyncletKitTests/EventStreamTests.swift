@@ -100,6 +100,12 @@ final class EventSleepRecorder: @unchecked Sendable {
 
     var delays: [Double] { lock.withLock { values } }
 
+    /// The first `count` delays. The stream reports a disconnect before it starts the delay, so the last one may still be missing.
+    func first(_ count: Int) async -> [Double] {
+        for _ in 0..<1000 where delays.count < count { try? await Task.sleep(nanoseconds: 10_000_000) }
+        return Array(delays.prefix(count))
+    }
+
     var sleep: @Sendable (Duration) async throws -> Void {
         { duration in
             self.lock.withLock { self.values.append(duration.seconds) }
@@ -194,20 +200,23 @@ final class EventStreamTests: XCTestCase {
         SSEStubProtocol.reset { _ in .status(502, contentType: "text/html", body: "<html>bad gateway</html>") }
         let signals = try await collect(stream(), count: 9)
         XCTAssertEqual(Set(signals), [.disconnected(reason: .http(status: 502))])
-        XCTAssertEqual(Array(sleeper.delays.prefix(9)), [1, 2, 4, 8, 16, 32, 60, 60, 60])
+        let delays = await sleeper.first(9)
+        XCTAssertEqual(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60])
     }
 
     func testJitterIsTwentyPercentAndCappedAtTheMaximum() async throws {
         SSEStubProtocol.reset { _ in .status(500) }
         let low = stream(random: { $0.lowerBound })
         _ = try await collect(low, count: 7)
-        XCTAssertEqual(Array(sleeper.delays.prefix(7)), [0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 48])
+        let delays = await sleeper.first(7)
+        XCTAssertEqual(delays, [0.8, 1.6, 3.2, 6.4, 12.8, 25.6, 48])
 
         sleeper = EventSleepRecorder()
         SSEStubProtocol.reset { _ in .status(500) }
         let high = stream(random: { $0.upperBound })
         _ = try await collect(high, count: 7)
-        XCTAssertEqual(Array(sleeper.delays.prefix(7)), [1.2, 2.4, 4.8, 9.6, 19.2, 38.4, 60])
+        let highDelays = await sleeper.first(7)
+        XCTAssertEqual(highDelays, [1.2, 2.4, 4.8, 9.6, 19.2, 38.4, 60])
     }
 
     func testBackoffResetsAfterAHealthyConnection() async throws {
@@ -229,28 +238,32 @@ final class EventStreamTests: XCTestCase {
             .disconnected(reason: .ended),
             .disconnected(reason: .http(status: 500)),
         ])
-        XCTAssertEqual(Array(sleeper.delays.prefix(4)), [1, 2, 1, 2])
+        let delays = await sleeper.first(4)
+        XCTAssertEqual(delays, [1, 2, 1, 2])
     }
 
     func testShortConnectionsKeepGrowingTheBackoff() async throws {
         SSEStubProtocol.reset { _ in .events([Self.hello]) }
         let signals = try await collect(stream(), count: 6)
         XCTAssertEqual(signals.filter { $0 == .disconnected(reason: .ended) }.count, 3)
-        XCTAssertEqual(Array(sleeper.delays.prefix(3)), [1, 2, 4])
+        let delays = await sleeper.first(3)
+        XCTAssertEqual(delays, [1, 2, 4])
     }
 
     func testNotFoundBacksOffAtTheMaximum() async throws {
         SSEStubProtocol.reset { _ in .status(404, body: #"{"statusCode":404,"message":"not found","code":"not_found"}"#) }
         let signals = try await collect(stream(), count: 3)
         XCTAssertEqual(signals, Array(repeating: .disconnected(reason: .unavailable(status: 404)), count: 3))
-        XCTAssertEqual(Array(sleeper.delays.prefix(3)), [60, 60, 60])
+        let delays = await sleeper.first(3)
+        XCTAssertEqual(delays, [60, 60, 60])
     }
 
     func testHTMLFromAProxyBacksOffAtTheMaximum() async throws {
         SSEStubProtocol.reset { _ in .status(200, contentType: "text/html; charset=utf-8", body: "<html>login</html>") }
         let signals = try await collect(stream(), count: 2)
         XCTAssertEqual(signals, Array(repeating: .disconnected(reason: .unavailable(status: 200)), count: 2))
-        XCTAssertEqual(Array(sleeper.delays.prefix(2)), [60, 60])
+        let delays = await sleeper.first(2)
+        XCTAssertEqual(delays, [60, 60])
     }
 
     func testRateLimitedHonoursRetryAfter() async throws {
@@ -260,7 +273,8 @@ final class EventStreamTests: XCTestCase {
                 : .status(429)
         }
         _ = try await collect(stream(), count: 2)
-        XCTAssertEqual(Array(sleeper.delays.prefix(2)), [120, 60])
+        let delays = await sleeper.first(2)
+        XCTAssertEqual(delays, [120, 60])
     }
 
     func testUnauthorizedStopsWithTheAuthError() async throws {
@@ -292,7 +306,8 @@ final class EventStreamTests: XCTestCase {
         struct KeychainError: Error {}
         let signals = try await collect(stream(token: { throw KeychainError() }), count: 3)
         XCTAssertEqual(signals, Array(repeating: .disconnected(reason: .tokenUnavailable), count: 3))
-        XCTAssertEqual(Array(sleeper.delays.prefix(3)), [1, 2, 4])
+        let delays = await sleeper.first(3)
+        XCTAssertEqual(delays, [1, 2, 4])
         XCTAssertEqual(SSEStubProtocol.requests.count, 0)
     }
 
@@ -300,7 +315,8 @@ final class EventStreamTests: XCTestCase {
         SSEStubProtocol.reset { _ in .status(403, contentType: "text/html", body: "<html>Access denied</html>") }
         let signals = try await collect(stream(), count: 2)
         XCTAssertEqual(signals, Array(repeating: .disconnected(reason: .unavailable(status: 403)), count: 2))
-        XCTAssertEqual(Array(sleeper.delays.prefix(2)), [60, 60])
+        let delays = await sleeper.first(2)
+        XCTAssertEqual(delays, [60, 60])
     }
 
     func testUnauthorizedWithoutASyncErrorBodyIsNotAnAuthFailure() async throws {
@@ -319,7 +335,8 @@ final class EventStreamTests: XCTestCase {
     func testServerRetryIsCappedAtTheMaximum() async throws {
         SSEStubProtocol.reset { _ in .events(["retry: 86400000\n\n", Self.hello]) }
         _ = try await collect(stream(), count: 2)
-        XCTAssertEqual(sleeper.delays.first, 60)
+        let delays = await sleeper.first(1)
+        XCTAssertEqual(delays, [60])
     }
 
     func testOverlongLineResetsTheConnection() async throws {
@@ -327,7 +344,8 @@ final class EventStreamTests: XCTestCase {
         SSEStubProtocol.reset { _ in .events([Self.hello, endless], keepOpen: true) }
         let signals = try await collect(stream(timing: EventStreamTiming(maxLineBytes: 1024)), count: 2)
         XCTAssertEqual(signals, [.connected(cursor: "1234"), .disconnected(reason: .unavailable(status: 200))])
-        XCTAssertEqual(sleeper.delays.first, 60)
+        let delays = await sleeper.first(1)
+        XCTAssertEqual(delays, [60])
     }
 
     func testByeReasons() async throws {
@@ -346,13 +364,15 @@ final class EventStreamTests: XCTestCase {
         ])
         // `bye` ends the connection even though the server keeps it open; another stream
         // of the user took the slot ⇒ the maximum delay.
-        XCTAssertEqual(Array(sleeper.delays.prefix(3)), [1, 2, 60])
+        let delays = await sleeper.first(3)
+        XCTAssertEqual(delays, [1, 2, 60])
     }
 
     func testServerRetryFieldIsALowerBound() async throws {
         SSEStubProtocol.reset { _ in .events(["retry: 5000\n\n", Self.hello]) }
         _ = try await collect(stream(), count: 2)
-        XCTAssertEqual(sleeper.delays.first, 5)
+        let delays = await sleeper.first(1)
+        XCTAssertEqual(delays, [5])
     }
 
     func testIdleConnectionIsTreatedAsDead() async throws {
@@ -415,6 +435,31 @@ final class EventStreamTests: XCTestCase {
                                   session: session, sleep: sleeper.sleep, random: { _ in 1 }, uptime: uptime.now)
         let signals = try await collect(refused, count: 2)
         guard case .disconnected(.network) = signals[0] else { return XCTFail("\(signals)") }
-        XCTAssertEqual(Array(sleeper.delays.prefix(2)), [1, 2])
+        let delays = await sleeper.first(2)
+        XCTAssertEqual(delays, [1, 2])
+    }
+
+    /// With the real delay instead of a recorded one.
+    func testStoppingDuringTheDelayEndsTheStream() async throws {
+        SSEStubProtocol.reset { _ in .status(500) }
+        let real = EventStream(url: url, token: { "t" }, session: SSEStubProtocol.session())
+        let signals = try await collect(real, count: 1)
+        XCTAssertEqual(signals, [.disconnected(reason: .http(status: 500))])
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(SSEStubProtocol.requests.count, 1)
+    }
+
+    func testPauseWaitsAndEndsWhenCancelled() async throws {
+        let start = ContinuousClock.now
+        try await Pause.sleep(.milliseconds(50))
+        XCTAssertGreaterThanOrEqual(ContinuousClock.now - start, .milliseconds(50))
+        let task = Task { try await Pause.sleep(.seconds(60)) }
+        try await Task.sleep(nanoseconds: 20_000_000)
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("not cancelled")
+        } catch is CancellationError {}
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(30))
     }
 }
