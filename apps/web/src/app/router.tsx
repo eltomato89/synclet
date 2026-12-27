@@ -38,7 +38,7 @@ function AuthRoot() {
   return <AuthProvider><Outlet /></AuthProvider>;
 }
 
-/** Route `lazy` loader for a named page export (keeps the admin area out of the main bundle). */
+/** Route `lazy` loader for a named page export (keeps rarely used pages out of the main bundle). */
 function lazyPage<M>(load: () => Promise<M>, name: keyof M) {
   return async () => ({ Component: (await load())[name] as ComponentType });
 }
@@ -85,6 +85,7 @@ export const routes: RouteObject[] = [
                   { path: '/recent', element: <RecentPage /> },
                   { path: '/shared', element: <SharedPage /> },
                   { path: '/trash', element: <TrashPage /> },
+                  { path: '/devices', lazy: lazyPage(() => import('@/features/devices/DevicesPage'), 'DevicesPage') },
                 ],
               },
               {
