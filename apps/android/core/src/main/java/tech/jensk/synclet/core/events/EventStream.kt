@@ -83,8 +83,10 @@ class EventStream(
                 val reason = when {
                     response == null -> Disconnect.Network
                     response.code == 401 -> {
-                        api.tokens.onUnauthorized(signed.token, SyncApi.errorFrom(response))
-                        Disconnect.Unauthorized
+                        val error = SyncApi.errorFrom(response)
+                        // Without a Sync API error it is a proxy's page and says nothing about the token.
+                        if (error.code == null) Disconnect.NotEventStream
+                        else { api.tokens.onUnauthorized(signed.token, error); Disconnect.Unauthorized }
                     }
                     response.code !in 200..299 ->
                         Disconnect.Http(response.code, response.header("Retry-After")?.trim()?.toLongOrNull())

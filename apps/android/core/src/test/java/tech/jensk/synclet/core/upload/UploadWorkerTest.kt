@@ -104,6 +104,22 @@ class UploadWorkerTest {
         assertEquals(2, server.requestCount)
     }
 
+    /** Progress is shown live but not written to the disk: after a restart an upload goes on from what the server has. */
+    @Test fun progressIsShownWithoutWritingTheQueueFile() = runBlocking {
+        val a = enqueue("a.txt")
+        val file = queue.copyFile("queue.json")
+        queue.claimNext("k")
+        val before = file.readText()
+        queue.showProgress(a.id, 3)
+        assertEquals(3L, queue.entries.value.single().sent)
+        queue.showProgress(a.id, 2)                              // never backwards
+        assertEquals(3L, queue.entries.value.single().sent)
+        assertEquals(before, file.readText())
+        queue.markFailed(a.id, UploadFailure.OTHER, null)
+        queue.showProgress(a.id, 5)
+        assertEquals(3L, queue.entries.value.single().sent)
+    }
+
     @Test fun aServerErrorForOneFileDoesNotHoldUpTheOthers() = runBlocking {
         val a = enqueue("a.txt"); val b = enqueue("b.txt")
         server.error(500, null); server.json(itemJson(F2, "b.txt"), 201)

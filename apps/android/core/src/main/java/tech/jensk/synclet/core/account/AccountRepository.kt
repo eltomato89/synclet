@@ -112,22 +112,33 @@ class AccountRepository(
         onCertificateResolved(key, true)
     }
 
-    /** Signs out at once, also offline; the device is revoked on the server now or later ([revokePending]). */
+    /**
+     * Signs out at once, also offline; the device is revoked on the server after that or later ([revokePending]). Here
+     * everything is done before the server is asked, so a sign-in meanwhile finds a clean state and is not undone.
+     */
     suspend fun signOut(key: String) {
-        sessions[key]?.let { session ->
-            session.tokens.token()?.let { token ->
-                val revoke = PendingRevoke(session.api.origin.toString(), token, clock(), session.trust?.pin)
+        var revoke: PendingRevoke? = null
+        var id: String? = null
+        try {
+            signInMutex.withLock {
+                val session = sessions[key]
+                revoke = session?.tokens?.token()?.let { PendingRevoke(session.api.origin.toString(), it, clock(), session.trust?.pin) }
                 // Recorded first: the token must not get lost with the process while the server still accepts it.
-                val id = try { vault.addPendingRevoke(revoke) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
-                if (withTimeoutOrNull(5_000) { revoked(revoke) } == true) id?.let { vault.dropPendingRevoke(it) }
+                id = revoke?.let {
+                    try { vault.addPendingRevoke(it) } catch (e: CancellationException) { throw e } catch (e: Exception) { null }
+                }
+                // When one of these fails the account stays listed and the sign-out can be repeated.
+                vault.delete(key)
+                store.remove(key)
+                sessions.remove(key)?.tokens?.clear()
+            }
+            try { onSignedOut(key) } finally { onAccountsChanged() }
+        } finally {
+            revoke?.let { r ->
+                if (withTimeoutOrNull(5_000) { revoked(r) } == true) id?.let { vault.dropPendingRevoke(it) }
                 else if (id != null) onRevokePending()
             }
         }
-        // When one of these fails the account stays listed and the sign-out can be repeated.
-        vault.delete(key)
-        store.remove(key)
-        sessions.remove(key)?.tokens?.clear()
-        try { onSignedOut(key) } finally { onAccountsChanged() }
     }
 
     suspend fun hasPendingRevokes(): Boolean = vault.pendingRevokes().isNotEmpty()
