@@ -928,7 +928,9 @@ Still accepted for older clients; new clients should use the primary form.
 against a **live** server. Every test creates its data below one top-level folder
 `contract-<random>`, which the suite deletes at the end (and removes from the trash); the suite
 also revokes the device it registered and logs out the sessions it opened. It never touches
-anything else of the account, with one exception: with an administrator's web token the spaces test
+anything else of the account, with two exceptions: the test of `DELETE /trash` empties the personal
+trash, but only on an account the suite created itself (`SYNCLET_SETUP=1` on a fresh instance) or
+with `SYNCLET_CONTRACT_DESTRUCTIVE=1`; and with an administrator's web token the spaces test
 creates and finally removes a team folder `contract-team-<random>` (the empty folder stays on the
 server's disk, see the suite's README).
 

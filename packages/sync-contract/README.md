@@ -34,6 +34,7 @@ pnpm --filter @synclet/sync-contract typecheck
 | `SYNCLET_USER`, `SYNCLET_PASSWORD` | Password login (also enables the password-based app login test) |
 | `SYNCLET_SETUP=1` | On a fresh instance: create the first administrator (`SYNCLET_SETUP_TOKEN`: the server's setup token; `SYNCLET_USER`, default `contract`; `SYNCLET_PASSWORD`, default random). On an instance that is set up already, `SYNCLET_USER`/`SYNCLET_PASSWORD` are used to log in |
 | `SYNCLET_CONTRACT_LENIENT=1` | Allow response properties that `openapi.yaml` does not document (default: strict, they fail) |
+| `SYNCLET_CONTRACT_DESTRUCTIVE=1` | Also run the test of `DELETE /trash`, which **empties the account's whole personal trash**. Only for throwaway accounts; on by itself when `SYNCLET_SETUP=1` created the account |
 | `SYNCLET_SKIP_THUMBNAILS=1` | Skip the thumbnail test (no derivatives worker running) |
 | `SYNCLET_THUMBNAIL_TIMEOUT_MS` | How long to poll for a thumbnail (default 60000) |
 | `SYNCLET_EVENTS_PING_SECONDS` | Ping interval of the server under test (default 25); the event-stream test waits that long plus 5 s for a `: ping`. Start the server with a small value (e.g. `2`) for fast runs |
@@ -47,7 +48,8 @@ The global setup registers a device (`sync-contract <random>`, platform `linux`,
 `contract-<random>`. All test data lives below that folder. The teardown deletes the folder,
 removes its trash entries (and those of items deleted inside it) for good, revokes the device and
 logs out the web session the suite's password login opened; the app-login test logs out its
-session too. Apart from the user's `lastLoginAt`, nothing else is touched; runs are independent of
+session too. Apart from the user's `lastLoginAt`, nothing else is touched (unless `SYNCLET_CONTRACT_DESTRUCTIVE=1`
+is set or `SYNCLET_SETUP=1` created the account: then the personal trash is emptied); runs are independent of
 each other and can be repeated.
 
 **Team folder (spaces test):** when the suite's web token belongs to an administrator (password
@@ -65,6 +67,7 @@ a cursor ahead of the server), disabling users, password-login settings.
 
 ## Conditional tests
 
+- **Empty trash** (`DELETE /trash`) runs only on a throwaway account, see `SYNCLET_CONTRACT_DESTRUCTIVE`.
 - **Versions** run when `GET /sync/v1/capabilities` reports `versions: true`; with versions off
   (or a server without the capabilities route) only the "disabled → 404" behavior is checked.
 - **Thumbnails** need the derivatives worker (`node dist/main.worker.js`, or the `worker` service

@@ -91,5 +91,5 @@ cd "$ROOT" && SYNCLET_URL="http://localhost:$PORT" \
 # administrator the Playwright setup created. Skipped for partial runs (Playwright arguments) or
 # with E2E_CONTRACT=0.
 if [ "${E2E_CONTRACT:-$([ $# -eq 0 ] && echo 1 || echo 0)}" = 1 ]; then
-  SYNCLET_URL="http://localhost:$PORT" SYNCLET_USER=e2e SYNCLET_PASSWORD='correct horse battery' pnpm test:contract
+  SYNCLET_CONTRACT_DESTRUCTIVE=1 SYNCLET_URL="http://localhost:$PORT" SYNCLET_USER=e2e SYNCLET_PASSWORD='correct horse battery' pnpm test:contract
 fi
