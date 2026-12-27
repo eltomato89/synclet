@@ -56,6 +56,35 @@ export class RateLimits {
   readonly ip = new RateLimiter({ capacity: 10, refillPerSec: 1 / 6 });
   /** Per (client IP + normalized login), failed password checks only: 10 burst, one more per 30 s. */
   readonly login = new RateLimiter({ capacity: 10, refillPerSec: 1 / 30 });
+  /** Per normalized login, whatever the number of clients: 20 burst, one more per 60 s; a success resets it. */
+  readonly account = new RateLimiter({ capacity: 20, refillPerSec: 1 / 60 });
+  /** (client IP + login) pairs that signed in, most recent last: guessing from elsewhere never locks them out. */
+  private readonly known = new Map<string, true>();
+
+  /**
+   * Checks the buckets of a password login before the (expensive) password check, or throws 429.
+   * Report the outcome with `failed()` (wrong password) or `succeeded()`.
+   */
+  passwordLogin(client: string, rawLogin: string, reply: FastifyReply): { failed(): void; succeeded(): void } {
+    this.takeIp(client, reply);
+    const login = rawLogin.trim().toLowerCase();
+    // Keyed by IP too, so one attacker cannot lock a victim's login name out for everybody else.
+    const key = `${client}|${login}`;
+    if (this.login.retryAfterSec(key) > 0) throw this.limited(this.login, key, reply);
+    const knownKey = hashToken(key);
+    // Taken up front, so parallel guesses count as well.
+    if (!this.known.has(knownKey) && !this.account.take(login)) throw this.limited(this.account, login, reply);
+    return {
+      failed: () => { this.login.take(key); },
+      succeeded: () => {
+        this.login.reset(key);
+        this.account.reset(login);
+        this.known.delete(knownKey);
+        this.known.set(knownKey, true);
+        if (this.known.size > 10_000) this.known.delete(this.known.keys().next().value as string);
+      },
+    };
+  }
 
   /** Throws 429 rate_limited (and sets Retry-After) when the per-IP bucket is empty. `ip` is an `ipKey()`. */
   takeIp(ip: string, reply: FastifyReply): void {

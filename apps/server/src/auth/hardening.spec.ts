@@ -78,6 +78,29 @@ describe('auth hardening', () => {
     expect((await login('jens', freshIp(), 'correct horse battery')).statusCode).toBe(200); // victim from elsewhere
   });
 
+  it('limits guesses against one account from many networks, but not for a network the account signed in from', async () => {
+    await setup();
+    const home = freshIp();
+    expect((await login('jens', home, 'correct horse battery')).statusCode).toBe(200);
+    const argon = jest.spyOn(ctx.app.get(AuthService), 'login');
+    for (let i = 0; i < 20; i++) expect((await login('jens', freshIp())).statusCode).toBe(401);
+    argon.mockClear();
+    const blocked = await login(' Jens ', freshIp());
+    expect(blocked.statusCode).toBe(429);
+    expect(Number(blocked.headers['retry-after'])).toBeGreaterThan(0);
+    expect(argon).not.toHaveBeenCalled();
+    argon.mockRestore();
+    expect((await login('other', freshIp())).statusCode).toBe(401); // other accounts unaffected
+    // The owner is not locked out by the attack.
+    expect((await login('jens', home, 'correct horse battery')).statusCode).toBe(200);
+  });
+
+  it('parallel guesses count before their password check', async () => {
+    await setup();
+    const codes = await Promise.all(Array.from({ length: 30 }, () => login('jens', freshIp()).then((r) => r.statusCode)));
+    expect(codes.filter((c) => c === 429)).toHaveLength(10);
+  });
+
   it('successful logins do not consume the per-login bucket; success resets it', async () => {
     await setup();
     const ip = freshIp();
