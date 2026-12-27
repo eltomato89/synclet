@@ -3,7 +3,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
-import { createTestApp, TestContext } from '../../test/context';
+import { createTestApp, createTestUser, TestContext } from '../../test/context';
+import { AuthService } from '../auth/auth.service';
 import { FilesService } from '../files/files.service';
 import { SchedulerService } from '../indexer/scheduler.service';
 import { VersionsService } from '../versions/versions.service';
@@ -55,6 +56,37 @@ describe('tus uploads', () => {
     base = (await ctx.app.getUrl()).replace('[::1]', '127.0.0.1');
   });
   afterEach(async () => { jest.restoreAllMocks(); await ctx.close(); });
+
+  it('limits the number and total size of unfinished uploads per user', async () => {
+    const svc = ctx.app.get(TusService);
+    svc.maxStagedCount = 2;
+    // Created at the same time: exactly two get through.
+    const res = await Promise.all(['a', 'b', 'c', 'd'].map((n) => create(1000, { name: `${n}.bin` })));
+    expect(res.map((r) => r.statusCode).sort()).toEqual([201, 201, 507, 507]);
+    expect(res.find((r) => r.statusCode === 507)!.json().code).toBe('insufficient_storage');
+    expect((await readdir(stagingDir())).filter((n) => n.endsWith('.json'))).toHaveLength(2);
+    // Another user is not affected; dropping one makes room again.
+    const own = token;
+    const bob = await createTestUser(ctx, 'bob');
+    token = await ctx.app.get(AuthService).signAccess(await ctx.prisma.user.findUniqueOrThrow({ where: { id: bob.id } }));
+    expect((await create(1000, { name: 'bob.bin' })).statusCode).toBe(201);
+    token = own;
+    expect((await tus('DELETE', res.find((r) => r.statusCode === 201)!.headers.location)).statusCode).toBe(204);
+    expect((await create(1000, { name: 'e.bin' })).statusCode).toBe(201);
+    svc.maxStagedCount = 100;
+    svc.maxStagedBytes = 10_000;
+    expect((await create(8001, { name: 'f.bin' })).statusCode).toBe(507);
+    expect((await create(8000, { name: 'g.bin' })).statusCode).toBe(201);
+  });
+
+  it('keeps free space on /meta: refuses an upload that would go below the floor', async () => {
+    const svc = ctx.app.get(TusService);
+    svc.minFreeBytes = 1000;
+    svc.freeBytes = async () => 3000;
+    expect((await create(2001, { name: 'a.bin' })).statusCode).toBe(507);
+    expect((await readdir(stagingDir()))).toEqual([]);
+    expect((await create(2000, { name: 'b.bin' })).statusCode).toBe(201);
+  });
 
   it('resumes an interrupted upload from the server offset; nothing reaches /data before completion', async () => {
     const data = randomBytes(3_000_000);

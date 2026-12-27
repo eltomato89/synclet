@@ -5,6 +5,7 @@ import { createTestApp, createTestSpace, createTestUser, TestContext } from '../
 import { AuthService } from '../auth/auth.service';
 import type { IndexUser } from '../common/types';
 import { ZIP_TICKET_TTL_MS } from './zip-tickets';
+import { ZipController } from './zip.controller';
 
 /** Entry names and file contents of a ZIP (same helper as in public-shares.e2e.spec.ts). */
 function unzip(buf: Buffer): Promise<Map<string, string>> {
@@ -82,6 +83,26 @@ describe('multi-item ZIP download', () => {
     const f2 = await upload(y.id, 'n.txt', '2');
     const both = await fetchZip((await ticket([f1.id, f2.id])).json().url);
     expect(await unzip(both.rawPayload)).toEqual(new Map([['n.txt', '1'], ['n (2).txt', '2']]));
+  });
+
+  it('limits concurrent ZIP downloads per user and overall; a refused ticket still works later', async () => {
+    const a = await upload('root', 'a.txt', 'a');
+    const slots = ctx.app.get(ZipController).slots;
+    const reply = { header: () => reply } as never;
+    slots.zipPerShare = 1;
+    const release = slots.acquireZip(alice.id, reply);
+    const { url } = (await ticket([a.id])).json();
+    const busy = await fetchZip(url);
+    expect(busy.statusCode).toBe(503);
+    expect(busy.headers['retry-after']).toBe('30');
+    release();
+    expect((await fetchZip(url)).statusCode).toBe(200);
+    // The slot is free again after the download.
+    expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(200);
+    slots.zipGlobal = 1;
+    const other = slots.acquireZip('someone else', reply);
+    expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(503);
+    other();
   });
 
   it('expired, unknown and foreign items', async () => {
