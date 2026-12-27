@@ -17,7 +17,8 @@
 # parallel runs do not collide), SYNCLET_MACLIVE_DATA_DIR (the server's files folder instead of a fresh
 # temp folder, e.g. on a small disk image for the manual 507 check; never removed by the trap),
 # SYNCLET_LIVE_SIZE_MB (size of the
-# interrupted-transfer tests, default 48 here), SYNCLET_LIVE_INTERRUPT (see LiveTransferTests),
+# interrupted-transfer tests, default 48 here), SYNCLET_LIVE_INTERRUPT (default: kills and
+# restarts this run's server; see LiveInterruption.swift),
 # SYNCLET_MACLIVE_MAX_UPLOAD_BYTES sets the server's SYNCLET_MAX_UPLOAD_BYTES (for the manual 413 check
 # with --serve; the live tests need more than 64 MB), MACLIVE_LOGS=1 prints the server log on
 # failure. macOS only (swift test needs FileProvider).
@@ -126,6 +127,8 @@ INFO
   while true; do sleep 3600; done
 fi
 
+# Takes the server down and returns; it starts again in the background (LiveInterruption.swift).
+INTERRUPT="docker compose -p $PROJECT kill server && { (sleep 5; docker compose -p $PROJECT start server) >/dev/null 2>&1 & }"
 echo "== swift test --filter $FILTER against http://localhost:$PORT (user $USER_NAME)"
 cd "$ROOT/apps/apple/SyncletKit"
 SYNCLET_LIVE_URL="http://localhost:$PORT" \
@@ -134,4 +137,6 @@ SYNCLET_LIVE_URL="http://localhost:$PORT" \
   SYNCLET_LIVE_TOKEN="$DEVICE_TOKEN" \
   SYNCLET_LIVE_TEAM="$TEAM_NAME" \
   SYNCLET_LIVE_SIZE_MB="${SYNCLET_LIVE_SIZE_MB:-48}" \
+  SYNCLET_LIVE_INTERRUPT="${SYNCLET_LIVE_INTERRUPT:-$INTERRUPT}" \
+  SYNCLET_LIVE_RESTART_WAIT="${SYNCLET_LIVE_RESTART_WAIT:-60}" \
   swift test --filter "$FILTER"
