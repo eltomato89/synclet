@@ -207,6 +207,46 @@ class LoginViewModelTest {
         }
     }
 
+    private fun MockWebServer.answerSignIn() {
+        enqueue(MockResponse().setBody("""{"accessToken":"jwt","refreshToken":"syr_x","user":{"id":"u1","username":"jens","displayName":"Jens","role":"admin"}}"""))
+        enqueue(MockResponse().setResponseCode(201).setBody("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}"""))
+        enqueue(MockResponse().setBody(accountJson)); enqueue(MockResponse().setResponseCode(204))
+    }
+
+    /** "Sign in again" with a new address, also into a new process; without it the same answer is refused. */
+    @Test fun onlySigningInAgainMovesAnAccountToAnotherAddress() = runBlocking {
+        server.answerSignIn()
+        PendingLoginStore(pendingFile).save(PendingLogin(server.url("/").toString(), "v".repeat(43), "st0", null, System.currentTimeMillis()))
+        val first = viewModel().apply { complete("synclet://oauth?code=c0&state=st0") }
+        val added = withTimeout(5_000) { first.state.first { it.done != null || it.error != null } }
+        assertTrue(!added.moved)
+
+        val certificate = selfSigned()
+        val tls = tls(certificate)
+        try {
+            suspend fun signIn(accountKey: String?): LoginViewModel.State {
+                val vm = viewModel()
+                assertNull(vm.prepare("localhost:${tls.port}", "jens", accountKey))
+                tls.enqueue(MockResponse().setBody("{}")); tls.enqueue(MockResponse().setResponseCode(404))
+                val state = vm.acceptCertificate(vm.state.value.question!!)!!.queryParameter("state")
+                tls.answerSignIn()
+                val fresh = viewModel().apply { complete("synclet://oauth?code=c1&state=$state") }
+                return withTimeout(5_000) { fresh.state.first { it.done != null || it.error != null } }
+            }
+            val moved = signIn("srv:u1")
+            assertTrue(moved.moved)
+            assertEquals("https://localhost:${tls.port}", accounts.accounts.value.single().serverUrl)
+
+            PendingLoginStore(pendingFile).save(PendingLogin(server.url("/").toString(), "v".repeat(43), "st2", null, System.currentTimeMillis()))
+            server.answerSignIn()
+            val refused = viewModel().apply { complete("synclet://oauth?code=c2&state=st2") }
+            assertTrue(withTimeout(5_000) { refused.state.first { it.done != null || it.error != null } }.error is LoginError.AccountAtOtherAddress)
+            assertEquals("https://localhost:${tls.port}", accounts.accounts.value.single().serverUrl)
+        } finally {
+            tls.shutdown()
+        }
+    }
+
     @Test fun aCertificateThatChangesDuringTheSignInStopsBeforeTheCodeIsSent() = runBlocking {
         val tls = tls(selfSigned())
         try {

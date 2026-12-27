@@ -84,7 +84,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         registrar = DeviceRegistrar(clients), deviceName = deviceName,
         installationId = DeviceRegistrar.installationId(DeviceInfo.androidId(app)), appVersion = appVersion, scope = scope,
         onAccountsChanged = { notifier.rootsChanged() },
-        onSignedIn = { key -> resumeAfterSignIn(key); foregroundSync.onAccountsChanged(accounts()) },
+        onSignedIn = { key -> resumeAfterSignIn(key); foregroundSync.restart(key) },
         onSignedOut = { key -> forgetAccount(key) },
         onRevokePending = { RevokeWorker.schedule(app) },
         onCertificateRefused = { _, certificate ->
@@ -218,7 +218,8 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
     /** After a (re-)sign-in: entries stopped by SIGNED_OUT and entries left waiting resume. */
     private suspend fun resumeAfterSignIn(key: String) {
         uploadQueue.entries.value.filter { it.accountKey == key && it.failure == UploadFailure.SIGNED_OUT }.forEach { uploadQueue.retry(it.id) }
-        if (uploadQueue.hasWork(key)) UploadScheduler.schedule(app, key)
+        // Replaces a worker that still transfers with the old token (or to the old address) or waits in a backoff.
+        if (uploadQueue.hasWork(key)) UploadScheduler.schedule(app, key, restart = true)
     }
 
     /** Uploads waiting for the certificate go on at once instead of after their backoff; a running one is left alone. */
