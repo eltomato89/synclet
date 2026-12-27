@@ -6,16 +6,18 @@
              x:Class="Synclet.Desktop.UI.Views.AccountView"
              x:DataType="vm:AccountViewModel">
   <Grid>
-    <!-- Disabled while the sign-out confirmation is open, so keyboard focus cannot leave it. -->
-    <DockPanel IsEnabled="{Binding SignOutPrompt, Converter={x:Static ObjectConverters.IsNull}}">
+    <!-- Disabled while a question is open, so keyboard focus cannot leave it. -->
+    <DockPanel IsEnabled="{Binding Prompt, Converter={x:Static ObjectConverters.IsNull}}">
       <StackPanel DockPanel.Dock="Top" Spacing="4">
         <TextBlock Classes="title" Text="{Binding DisplayName}" />
         <TextBlock Classes="muted" Text="{Binding Address}" />
         <TextBlock Margin="0,8,0,0" FontWeight="SemiBold" Text="{Binding StatusText}" TextWrapping="Wrap" />
         <TextBlock Classes="muted" FontSize="12" Text="{Binding LastSyncText}" />
         <TextBlock Classes="error" Text="{Binding ErrorText}" IsVisible="{Binding ErrorText, Converter={x:Static ObjectConverters.IsNotNull}}" />
+        <TextBlock Classes="warning" Text="{l:Loc Account_Unencrypted}" IsVisible="{Binding IsUnencrypted}" />
         <WrapPanel Margin="0,12,0,0">
-          <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_SignInAgain}" Command="{Binding SignInAgainCommand}" IsVisible="{Binding NeedsSignIn}" />
+          <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_CheckCertificate}" Command="{Binding CheckCertificateCommand}" IsVisible="{Binding NeedsCertificateCheck}" />
+          <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_SignInAgain}" Command="{Binding SignInAgainCommand}" IsVisible="{Binding OffersSignIn}" />
           <Button Margin="0,0,8,8" Content="{l:Loc Account_OpenFolder}" Command="{Binding OpenFolderCommand}" ToolTip.Tip="{Binding RootPath}" />
           <Button Margin="0,0,8,8" Content="{l:Loc Account_SignOut}" Command="{Binding SignOutCommand}" />
         </WrapPanel>
@@ -67,8 +69,8 @@
       </TabControl>
     </DockPanel>
     <Border Background="{StaticResource OverlayBrush}" Margin="-24"
-            IsVisible="{Binding SignOutPrompt, Converter={x:Static ObjectConverters.IsNotNull}}">
-      <ContentControl Content="{Binding SignOutPrompt}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+            IsVisible="{Binding Prompt, Converter={x:Static ObjectConverters.IsNotNull}}">
+      <ContentControl Content="{Binding Prompt}" HorizontalAlignment="Center" VerticalAlignment="Center" />
     </Border>
   </Grid>
 </UserControl>

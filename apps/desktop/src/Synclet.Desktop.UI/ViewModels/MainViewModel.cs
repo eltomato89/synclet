@@ -35,8 +35,8 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(IsModalOpen))]
     private object? _page;
 
-    /// <summary>The sign-out confirmation is open: everything behind it is disabled (keyboard focus stays in it).</summary>
-    public bool IsModalOpen => Page is AccountViewModel { SignOutPrompt: not null };
+    /// <summary>A question (sign-out, certificate) is open: everything behind it is disabled (keyboard focus stays in it).</summary>
+    public bool IsModalOpen => Page is AccountViewModel { Prompt: not null } or AddAccountViewModel { CertificatePrompt: not null };
 
     public bool HasAccounts => Accounts.Count > 0;
 
@@ -64,12 +64,15 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         SelectedAccount = null;
         add.Completed += OnAccountAdded;
+        add.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName == nameof(AddAccountViewModel.CertificatePrompt)) OnPropertyChanged(nameof(IsModalOpen));
+        };
         Page = add;
     }
 
     private void OnSignInAgain(AccountViewModel account) =>
-        ShowAddAccount(new AddAccountViewModel(_platform, account.Session.Account.Origin.GetLeftPart(UriPartial.Authority),
-            account.Session.Account.Slug));
+        ShowAddAccount(new AddAccountViewModel(_platform, account.Session.Account));
 
     private void OnAccountAdded(AccountSession session)
     {
@@ -109,6 +112,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         vm.SignInAgainRequested += OnSignInAgain;
         vm.SignedOut += OnSignedOut;
+        vm.Replaced += OnAccountAdded;
         vm.PropertyChanged += OnAccountPropertyChanged;
         return vm;
     }
@@ -117,6 +121,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     {
         vm.SignInAgainRequested -= OnSignInAgain;
         vm.SignedOut -= OnSignedOut;
+        vm.Replaced -= OnAccountAdded;
         vm.PropertyChanged -= OnAccountPropertyChanged;
         vm.Dispose();
     }
@@ -124,7 +129,7 @@ public sealed partial class MainViewModel : ObservableObject, IDisposable
     private void OnAccountPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(AccountViewModel.Status)) StatusChanged?.Invoke();
-        else if (e.PropertyName == nameof(AccountViewModel.SignOutPrompt)) OnPropertyChanged(nameof(IsModalOpen));
+        else if (e.PropertyName == nameof(AccountViewModel.Prompt)) OnPropertyChanged(nameof(IsModalOpen));
     }
 
     public void Dispose()

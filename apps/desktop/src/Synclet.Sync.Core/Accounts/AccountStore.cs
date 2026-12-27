@@ -3,6 +3,7 @@ using System.Text.RegularExpressions;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Synclet.Sync.Core.Api;
 
 namespace Synclet.Sync.Core.Accounts;
 
@@ -63,6 +64,23 @@ public sealed partial class AccountStore
                 accounts.Add(account);
             }
             Write(accounts);
+        }
+    }
+
+    /// <summary>
+    /// Stores the certificate the user accepted for <paramref name="origin"/>; everything else of the account stays.
+    /// Null when there is no such account at this origin (any more).
+    /// </summary>
+    public Account? AcceptCertificate(string key, Uri origin, string sha256)
+    {
+        lock (_lock)
+        {
+            var accounts = Read().ToList();
+            var index = accounts.FindIndex(a => a.Key == key && ServerUrl.SameOrigin(a.Origin, origin));
+            if (index < 0) return null;
+            accounts[index] = accounts[index] with { CertificateSha256 = sha256 };
+            Write(accounts);
+            return accounts[index];
         }
     }
 

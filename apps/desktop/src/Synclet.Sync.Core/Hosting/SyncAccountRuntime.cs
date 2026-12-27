@@ -95,7 +95,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     /// <summary>
     /// Composes a runtime the way the platforms should: <see cref="SyncApiClient"/> and <see cref="EventStream"/> on
-    /// <paramref name="http"/> (default: <see cref="SyncHttp.Shared"/>, with the timeouts large transfers need), the
+    /// <paramref name="http"/> (default: <see cref="SyncHttp.For"/> the account's origin and accepted certificate), the
     /// tus resume state in <paramref name="db"/> (survives restarts), conflict copies named after
     /// <see cref="Account.DeviceName"/>.
     /// </summary>
@@ -104,7 +104,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         CultureInfo ui, string fallbackDevice, HttpClient? http = null, TimeProvider? time = null)
     {
         ArgumentNullException.ThrowIfNull(account);
-        http ??= SyncHttp.Shared;
+        http ??= SyncHttp.For(account.Origin, account.CertificateSha256);
         time ??= TimeProvider.System;
         var api = SyncApiClient.Create(http, account.Origin, deviceToken, db, time);
         var events = new EventStream(http, account.Origin, deviceToken, time);
@@ -472,6 +472,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             if (ids.Count > 0) await _mirror.DrainAsync(ids, token).ConfigureAwait(false);
             lock (_statusLock) _lastSync = _time.GetUtcNow();
             RemoveProblem(RoundKey);
+            RemoveProblem(CertificateKey);
             SetState(SyncState.Idle);
         }
         catch (Exception e)
@@ -509,8 +510,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
             case SyncEvent.Connected:
                 SetConnected(true);
                 break;
-            case SyncEvent.Disconnected:
+            case SyncEvent.Disconnected d:
                 SetConnected(false);
+                if (ServerCertificateException.Find(d.Error) is { } refused) HandleFailure(refused, null);
                 break;
             case SyncEvent.Hello:
                 SetConnected(true);
@@ -545,7 +547,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
         get
         {
             if (!_connected) return true;
-            lock (_statusLock) return _state is SyncState.Offline or SyncState.Error;
+            lock (_statusLock) return _state is SyncState.Offline or SyncState.Error or SyncState.CertificateRefused;
         }
     }
 
@@ -792,7 +794,8 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
     }
 
     /// <summary>
-    /// 401 → AuthRequired/SignedOut and stop; transient → Offline; anything else → a problem and Error. With a
+    /// 401 → AuthRequired/SignedOut and stop; a refused certificate → CertificateRefused and its problem, until a round
+    /// succeeds; transient → Offline; anything else → a problem and Error. With a
     /// <paramref name="key"/> (the failing part), repeated failures update one problem that the part's next success clears.
     /// </summary>
     private void HandleFailure(Exception e, string? key)
@@ -805,6 +808,11 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
                 var trusted = Account.Origin.Scheme == Uri.UriSchemeHttps || Account.Origin.IsLoopback;
                 SetState(auth.IsDeviceRevoked && trusted ? SyncState.SignedOut : SyncState.AuthRequired);
                 CancelStop();
+                break;
+            case Exception when ServerCertificateException.Find(e) is not null:
+                AddProblem(CertificateKey, null, SyncProblem.CertificateRefused, CoreStrings.Format(_ui,
+                    Account.CertificateSha256 is null ? "Problem_CertificateUntrusted" : "Problem_CertificateChanged"));
+                SetState(SyncState.CertificateRefused);
                 break;
             case SyncApiException { IsTransient: true }:
                 SetState(SyncState.Offline);
@@ -843,6 +851,7 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     private const string RoundKey = "round";
     private const string PinsKey = "pins";
+    private const string CertificateKey = "certificate";
 
     private static string CodeOf(Exception e) => e switch
     {

@@ -31,14 +31,16 @@ public sealed record AppPaths(string DataDirectory, string UserProfile, string I
 
     /// <summary>
     /// The account's sync folder: <c>%USERPROFILE%\Synclet – &lt;slug&gt;@&lt;host&gt;</c> (a non-default port is added as
-    /// <c>-&lt;port&gt;</c>, since a colon is not allowed in a Windows name).
+    /// <c>-&lt;port&gt;</c>, since a colon is not allowed in a Windows name). It keeps its name when the account is signed
+    /// in again at another address of the server (<see cref="Account.FolderOrigin"/>).
     /// </summary>
     public string SyncRootPath(Account account) => Path.Combine(UserProfile, SyncRootName(account));
 
     /// <summary>Folder name and Explorer name of the account's sync root.</summary>
     public static string SyncRootName(Account account)
     {
-        var host = account.Origin.IsDefaultPort ? account.Origin.Host : $"{account.Origin.Host}-{account.Origin.Port}";
+        var origin = account.FolderOrigin ?? account.Origin;
+        var host = origin.IsDefaultPort ? origin.Host : $"{origin.Host}-{origin.Port}";
         return WindowsNames.ToLocal($"Synclet – {account.Slug}@{host}");
     }
 }

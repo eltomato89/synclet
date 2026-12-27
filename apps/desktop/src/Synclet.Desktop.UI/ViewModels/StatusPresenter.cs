@@ -22,7 +22,7 @@ public static class StatusPresenter
         SyncState.Idle => TrayIconKind.Synced,
         SyncState.Starting or SyncState.Syncing => TrayIconKind.Syncing,
         SyncState.Offline => TrayIconKind.Offline,
-        SyncState.Error => TrayIconKind.Error,
+        SyncState.Error or SyncState.CertificateRefused => TrayIconKind.Error,
         SyncState.AuthRequired or SyncState.SignedOut => TrayIconKind.SignInRequired,
         _ => TrayIconKind.Error,
     };
@@ -53,6 +53,7 @@ public static class StatusPresenter
         SyncState.Offline => Strings.Get("Status_Offline"),
         SyncState.AuthRequired => Strings.Get("Status_AuthRequired"),
         SyncState.SignedOut => Strings.Get("Status_SignedOut"),
+        SyncState.CertificateRefused => Strings.Get("Status_CertificateRefused"),
         _ => Strings.Get("Status_Error"),
     };
 

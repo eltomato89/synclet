@@ -629,6 +629,43 @@ public sealed class WindowsAppTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Accepted_certificate_is_stored_and_starts_the_account_again_with_it()
+    {
+        RequireWindows();
+        var account = StoredAccount("anna");
+        await _vault.SetAsync(account.Key, "t1");
+        var started = new System.Collections.Concurrent.ConcurrentQueue<Account>();
+        var platform = NewPlatform((a, _) =>
+        {
+            started.Enqueue(a);
+            throw new IOException("no host in this test");
+        });
+        platform.StartStoredAccounts();
+        var session = Assert.Single(platform.Sessions);
+        await Eventually(() => session.Runtime.Status.State == SyncState.Error);
+        var sha = new string('A', 64);
+
+        var replaced = await platform.AcceptCertificateAsync(session, sha);
+
+        Assert.Same(replaced, Assert.Single(platform.Sessions));
+        await Eventually(() => started.Count == 2);
+        Assert.Equal([null, sha], started.Select(a => a.CertificateSha256));
+        Assert.Equal(account with { CertificateSha256 = sha }, Assert.Single(new AccountStore(_paths.DataDirectory).Load()));
+        Assert.Equal("t1", await _vault.GetAsync(account.Key));
+        // The replaced session can accept nothing any more.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => platform.AcceptCertificateAsync(session, sha));
+    }
+
+    [Fact]
+    public void Sync_folder_keeps_its_name_when_the_server_address_changes()
+    {
+        var http = _account with { Origin = new Uri("http://192.168.1.5:8080/") };
+        var https = http with { Origin = new Uri("https://nas.local/"), FolderOrigin = http.Origin };
+        Assert.Equal(_paths.SyncRootPath(http), _paths.SyncRootPath(https));
+        Assert.NotEqual(_paths.SyncRootPath(http), _paths.SyncRootPath(https with { FolderOrigin = null }));
+    }
+
+    [Fact]
     public async Task Quit_cancels_a_host_that_is_still_starting()
     {
         RequireWindows();
@@ -713,7 +750,7 @@ public sealed class WindowsAppTests : IAsyncLifetime
     private WindowsPlatformServices NewPlatform(HostStarter starter)
     {
         _platform = new WindowsPlatformServices(_paths, _vault, _log, new RunKeyAutostart("Synclet-Test-unused"), starter,
-            (_, _, _) => throw new NotSupportedException("no browser in tests"),
+            (_, _, _, _) => throw new NotSupportedException("no browser in tests"),
             _ => Task.CompletedTask,
             (_, _) => Backup);
         _platform.Notice += (title, message) =>

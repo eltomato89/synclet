@@ -129,9 +129,30 @@ internal sealed class FakePlatform : IPlatformServices
 
     public IReadOnlyList<AccountSession> Sessions => SessionList;
 
-    public Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, CancellationToken ct)
+    /// <summary>What the server shows; null: a certificate the system trusts.</summary>
+    public ServerCertificate? Certificate { get; set; }
+    public Exception? CheckError { get; set; }
+    public List<Uri> Checked { get; } = [];
+    /// <summary>The certificate passed with each sign-in.</summary>
+    public List<string?> SignInCertificates { get; } = [];
+    public List<(AccountSession Session, string Sha256)> Accepted { get; } = [];
+
+    public Task<ServerCertificate?> CheckCertificateAsync(Uri origin, CancellationToken ct)
+    {
+        Checked.Add(origin);
+        return CheckError is { } e ? Task.FromException<ServerCertificate?>(e) : Task.FromResult(Certificate);
+    }
+
+    public Task<AccountSession> AcceptCertificateAsync(AccountSession session, string certificateSha256)
+    {
+        Accepted.Add((session, certificateSha256));
+        return Task.FromResult(Session(session.Account.Origin, session.Account.Key, certificate: certificateSha256));
+    }
+
+    public Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct)
     {
         AddCalls.Add((origin, loginHint));
+        SignInCertificates.Add(certificateSha256);
         return OnAdd?.Invoke(origin, ct) ?? Task.FromResult(Session(origin));
     }
 
@@ -145,7 +166,7 @@ internal sealed class FakePlatform : IPlatformServices
     public void SyncNow() => SyncNowCalls++;
 
     public static AccountSession Session(Uri origin, string key = "srv:u1", FakeRuntime? runtime = null,
-        IReadOnlyList<string>? unsynced = null, Func<IReadOnlyList<string>>? unsyncedProvider = null) =>
-        new(new Account(key, "0123456789abcdef", origin, "u1", "anna", "Anna", "PC", DateTimeOffset.UnixEpoch),
+        IReadOnlyList<string>? unsynced = null, Func<IReadOnlyList<string>>? unsyncedProvider = null, string? certificate = null) =>
+        new(new Account(key, "0123456789abcdef", origin, "u1", "anna", "Anna", "PC", DateTimeOffset.UnixEpoch, certificate),
             runtime ?? new FakeRuntime(), "/home/anna/Synclet", unsyncedProvider ?? (() => unsynced ?? []));
 }

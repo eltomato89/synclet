@@ -28,11 +28,18 @@ See [ADR 0003](../../docs/adr/0003-desktop-clients.md).
 ## Using the core
 
 Platforms build one `SyncAccountRuntime` per account with `SyncAccountRuntime.Create(account, deviceToken, db, host,
-ui, "Linux" | "Windows")`. It uses `SyncHttp.Shared` (no overall `HttpClient.Timeout`, 30 s connect timeout, 120 s
+ui, "Linux" | "Windows")`. It uses `SyncHttp.For(origin, certificate)` (no overall `HttpClient.Timeout`, 30 s connect timeout, 120 s
 inactivity limit per request) and keeps the tus resume state in the account's `SyncStateDb`. Building
 `SyncApiClient`/`EventStream` by hand needs `SyncHttp.CreateClient()` and `SyncApiClient.Create(..., db, ...)` for the
 same reasons. In `ISyncHost.OnRemoteChanged`, changes with `ItemChange.Local` are the client's own writes: update
 metadata only, never dehydrate or overwrite the local file.
+
+**Certificates.** Every connection of an account goes through `SyncHttp.For(account.Origin, account.CertificateSha256)`: it
+accepts what the system trusts or, for exactly that origin, the leaf certificate with the fingerprint the user accepted
+(`accounts.json`). There is no switch that turns validation off, in no build. `SyncHttp.CheckCertificateAsync` is the first
+contact without credentials; `LoginFlow.SignInAsync` takes the accepted fingerprint. A refused certificate during syncing sets
+`SyncState.CertificateRefused` with a `certificate_refused` problem; polling goes on and resumes by itself once the
+certificate is acceptable. Never create an `HttpClient` for a server by hand.
 
 ## Build and test
 
@@ -115,7 +122,7 @@ Where things live on a Windows machine:
 | Autostart | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Synclet` |
 | Sign-out backup | `%USERPROFILE%\Synclet – Gesichert <date time>` |
 
-Explorer behaviour (icons, context menu, progress bar, Word and Excel) cannot be tested automatically: follow [docs/windows-checklist.md](docs/windows-checklist.md) at a Windows machine. The live server tests also run on the build server: start the throwaway stack on your machine bound to its LAN address, set `SYNCLET_LIVE_URL=http://<LAN IP>:<port>` (`ServerUrl` allows plain `http` only for private IPv4 addresses) and `SYNCLET_LIVE_TOKEN`, and pass them to `windows-remote.sh test` as above, which forwards both variables.
+Explorer behaviour (icons, context menu, progress bar, Word and Excel) cannot be tested automatically: follow [docs/windows-checklist.md](docs/windows-checklist.md) at a Windows machine. The live server tests also run on the build server: start the throwaway stack on your machine bound to its LAN address, set `SYNCLET_LIVE_URL=http://<LAN IP>:<port>` (the tests do not go through `ServerUrl`, which allows plain `http` only for the machine itself) and `SYNCLET_LIVE_TOKEN`, and pass them to `windows-remote.sh test` as above, which forwards both variables.
 
 Tests use Microsoft.Testing.Platform (`global.json`), so filters look like `dotnet test --filter-class '*MountTests'`.
 

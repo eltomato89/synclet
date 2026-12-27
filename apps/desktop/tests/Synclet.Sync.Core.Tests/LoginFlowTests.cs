@@ -36,7 +36,7 @@ public sealed class LoginFlowTests : IDisposable
     public LoginFlowTests()
     {
         _store = new AccountStore(_dir);
-        _flow = new LoginFlow(new HttpClient(_server), _store, _vault, new FixedClock(Now));
+        _flow = new LoginFlow((_, _) => new HttpClient(_server), _store, _vault, new FixedClock(Now));
     }
 
     public void Dispose()
@@ -212,7 +212,26 @@ public sealed class LoginFlowTests : IDisposable
         Assert.Equal("syd_new", await _vault.GetAsync("srv:u1"));
         Assert.Equal(Origin, account.Origin);
         Assert.Equal(earlier.AddedAt, account.AddedAt);
+        Assert.Null(account.FolderOrigin); // not "sign in again": no claim to the earlier folder
         Assert.Equal(account, Assert.Single(_store.Load()));
+    }
+
+    [Fact]
+    public async Task Signing_in_again_at_another_address_keeps_the_sync_folder()
+    {
+        var http = new Uri("http://192.168.1.5:8080/");
+        _store.Save(new Account("srv:u1", AccountStore.Key16("srv:u1"), http, "u1", "jens", "Jens", "Old", Now));
+
+        RespondHappyPath();
+        var account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct);
+        Assert.Equal((Origin, http), (account.Origin, account.FolderOrigin));
+
+        // It stays so at the next sign-in, however it was started.
+        await _vault.DeleteAsync("srv:u1");
+        RespondHappyPath();
+        account = await _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), Ct);
+        Assert.Equal(http, account.FolderOrigin);
+        Assert.Equal(account, Assert.Single(new AccountStore(_dir).Load()));
     }
 
     [Fact]

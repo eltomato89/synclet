@@ -14,7 +14,7 @@ namespace Synclet.Windows.App;
 internal delegate Task<WindowsAccountHost> HostStarter(Account account, CancellationToken ct);
 
 /// <summary>Browser sign-in (production: <see cref="LoginFlow.SignInAsync"/>); stores token and account.</summary>
-internal delegate Task<Account> SignIn(Uri origin, string? loginHint, CancellationToken ct);
+internal delegate Task<Account> SignIn(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct);
 
 /// <summary>
 /// The Windows side of the shared UI. Every stored account gets a session at once (<see cref="StartStoredAccounts"/>);
@@ -77,11 +77,11 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
     public static WindowsPlatformServices Create(AppPaths paths, ISyncLog log, string version)
     {
         var vault = new DpapiVault(paths.TokensDirectory);
-        var login = new LoginFlow(SyncHttp.Shared, new AccountStore(paths.DataDirectory), vault, TimeProvider.System);
+        var login = new LoginFlow(new AccountStore(paths.DataDirectory), vault, TimeProvider.System);
         var options = new LoginOptions("windows", "windows", version, MachineIdentity.DeviceName(), MachineIdentity.InstallationRawId());
         return new WindowsPlatformServices(paths, vault, log, new RunKeyAutostart(),
             (account, ct) => WindowsAccountHost.StartAsync(account, vault, paths, log, ct),
-            (origin, hint, ct) => login.SignInAsync(origin, hint, options, OpenUriAsync, ct),
+            (origin, hint, certificate, ct) => login.SignInAsync(origin, hint, options, OpenUriAsync, ct, certificate),
             account => login.SignOutAsync(account, CancellationToken.None),
             (account, taken) => SignOutViewModel.DefaultBackupFolder(DateTime.Now, Label(account), taken));
     }
@@ -172,10 +172,23 @@ internal sealed class WindowsPlatformServices : IPlatformServices, IAsyncDisposa
 
     internal const string AccountsFile = "accounts.json";
 
-    public async Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, CancellationToken ct)
+    public Task<ServerCertificate?> CheckCertificateAsync(Uri origin, CancellationToken ct) => SyncHttp.CheckCertificateAsync(origin, ct);
+
+    public Task<AccountSession> AcceptCertificateAsync(AccountSession session, string certificateSha256)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var account = await _signIn(origin, loginHint, ct).ConfigureAwait(false);
+        var entry = Find(session);
+        if (entry is null || _store.AcceptCertificate(entry.Account.Key, entry.Account.Origin, certificateSha256) is not { } account)
+            throw new InvalidOperationException("The account is not signed in.");
+        _log.Info($"Certificate accepted for {account.Slug}@{account.Origin.Authority}: {certificateSha256}");
+        // The host starts again with it; state, files and queued uploads stay.
+        return Task.FromResult(Add(account, entry).Session);
+    }
+
+    public async Task<AccountSession> AddAccountAsync(Uri origin, string? loginHint, string? certificateSha256, CancellationToken ct)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var account = await _signIn(origin, loginHint, certificateSha256, ct).ConfigureAwait(false);
         _log.Info($"Signed in: {account.Slug}@{account.Origin.Host}");
         AccountEntry? previous;
         lock (_lock) previous = _entries.FirstOrDefault(e => e.Account.Key == account.Key);
