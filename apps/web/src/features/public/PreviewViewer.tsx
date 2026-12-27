@@ -3,10 +3,14 @@ import { type ComponentType, useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Button } from '@/components/ui/button';
 import { FileIcon, fileKind, kindStyle } from '@/features/files/FileIcon';
+import type { PreviewKind } from '@/features/preview/source';
+import { CodeViewer } from '@/features/preview/viewers/CodeViewer';
+import { MarkdownViewer } from '@/features/preview/viewers/MarkdownViewer';
+import { TextViewer } from '@/features/preview/viewers/TextViewer';
 import { formatBytes } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { useProbedDownload } from './download';
-import type { PreviewKind, PreviewSource } from './preview';
+import type { PreviewSource } from './preview';
 
 /** Props of every viewer. A viewer calls `onUnavailable` when it cannot show the file after all. */
 export interface ViewerProps {
@@ -81,15 +85,15 @@ function PdfViewer({ source }: ViewerProps) {
   );
 }
 
-/**
- * Viewer per preview kind. Kinds missing here (text, markdown, code, none) show the fallback
- * panel. Task 9's QuickLook viewers plug in by adding entries, e.g. `viewers.markdown = …`.
- */
+/** Viewer per preview kind; `none` has none and shows the fallback panel. */
 export const viewers: Partial<Record<PreviewKind, Viewer>> = {
   image: ImageViewer,
   video: VideoViewer,
   audio: AudioViewer,
   pdf: PdfViewer,
+  text: TextViewer,
+  markdown: MarkdownViewer,
+  code: CodeViewer,
 };
 
 /** Shown when there is no viewer for a file, or the viewer gave up. */
