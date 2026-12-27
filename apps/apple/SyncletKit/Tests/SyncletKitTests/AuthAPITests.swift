@@ -105,4 +105,19 @@ final class AuthAPITests: XCTestCase {
         XCTAssertEqual(request.path, "/api/auth/logout")
         XCTAssertEqual(request.header("Cookie"), "synclet_refresh=syr_r")
     }
+
+    /// A 307 would repeat the request – one-time code or refresh cookie included – at the host it names.
+    func testRedirectsAreNotFollowed() async {
+        MockURLProtocol.reset { request in
+            request.request.url?.host == "evil.example.test"
+                ? .json(200, "{}") : .empty(307, headers: ["Location": "https://evil.example.test/x"])
+        }
+        let auth = AuthAPI(session: MockURLProtocol.session())
+        do {
+            _ = try await auth.exchangeCode(server: Fixtures.server, code: "c", verifier: "v")
+            XCTFail("the redirect must be an error")
+        } catch {}
+        await auth.endSession(server: Fixtures.server, refreshToken: "syr_r")
+        XCTAssertEqual(MockURLProtocol.requests.map { $0.request.url?.host }, ["synclet.example.test", "synclet.example.test"])
+    }
 }

@@ -80,6 +80,11 @@ final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             let mock = try handler(recordedRequest)
             let response = HTTPURLResponse(url: request.url!, statusCode: mock.status,
                                            httpVersion: "HTTP/1.1", headerFields: mock.headers)!
+            if (300..<400).contains(mock.status), let location = mock.headers["Location"], let target = URL(string: location) {
+                var next = request // like the HTTP loader for a 307: same method, headers and body
+                next.url = target
+                client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+            }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             if !mock.body.isEmpty { client?.urlProtocol(self, didLoad: mock.body) }
             client?.urlProtocolDidFinishLoading(self)
