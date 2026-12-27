@@ -147,6 +147,8 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
    folder → "Upload".
    → The three photos arrive in the chosen folder (web and app); "Uploads" shows them as
    "Uploaded".
+   → When an attachment cannot be read (for example a photo that is only in iCloud, in airplane mode), the
+   sheet stays open and names it ("2 of 3 added. Couldn’t add: …"); the app lists it under "Sync Problems".
 10. **Share extension from Safari:** Open a PDF in Safari → Share → "Synclet" → choose a folder.
     → The PDF is in the chosen folder.
 11. **Upload with the device locked:** In the app, "+" → "Photos" → choose a video of about 200 MB, lock

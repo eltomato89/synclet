@@ -30,6 +30,7 @@
 "problem.permission" = "Not allowed here – the change was not synced.";
 "problem.conflictCopy" = "Changed elsewhere – your version was saved as “%@”.";
 "problem.downloadFailed" = "Couldn’t be downloaded for offline use – will retry later.";
+"problem.attachmentFailed" = "Couldn’t be added when it was shared – not uploaded.";
 
 /* Changes kept at a sign-out (PreservedFolder). */
 "preserved.folder" = "Synclet – Saved";
