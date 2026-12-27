@@ -5,4 +5,6 @@
   <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
   <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
   <data name="Problem_RefetchAbandoned" xml:space="preserve"><value>“{0}” could not be updated from the server ({1}). Its next change on the server brings it up to date.</value></data>
+  <data name="Problem_CertificateChanged" xml:space="preserve"><value>The server’s certificate has changed. Syncing is paused until you have checked it.</value></data>
+  <data name="Problem_CertificateUntrusted" xml:space="preserve"><value>The server’s certificate is not trusted. Syncing is paused until you have checked it.</value></data>
 </root>

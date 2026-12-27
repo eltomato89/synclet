@@ -66,10 +66,14 @@ public class ViewModelTests
         Assert.Null(vm.ErrorText);
         Assert.False(vm.IsBusy);
 
-        // Invalid address: no sign-in.
-        vm.ServerUrl = "http://files.example.com";
+        // Invalid address: no sign-in, not even a connection.
+        vm.ServerUrl = "ftp://files.example.com";
         await vm.SignInAsync();
         Assert.Equal(Strings.Get("AddAccount_InvalidUrl"), vm.ErrorText);
+        vm.ServerUrl = "http://192.168.1.5:8080";
+        await vm.SignInAsync();
+        Assert.Equal(Strings.Get("AddAccount_HttpsOnly"), vm.ErrorText);
+        Assert.Single(platform.Checked);
         Assert.Single(platform.AddCalls);
 
         // Cancelled while waiting for the browser.
@@ -135,6 +139,7 @@ public class ViewModelTests
         { SyncState.AuthRequired, TrayIconKind.SignInRequired, "Status_AuthRequired" },
         { SyncState.SignedOut, TrayIconKind.SignInRequired, "Status_SignedOut" },
         { SyncState.Error, TrayIconKind.Error, "Status_Error" },
+        { SyncState.CertificateRefused, TrayIconKind.Error, "Status_CertificateRefused" },
     };
 
     [Theory]

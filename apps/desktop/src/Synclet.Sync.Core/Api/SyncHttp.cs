@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Security;
 
 namespace Synclet.Sync.Core.Api;
 
@@ -27,10 +28,66 @@ public static class SyncHttp
     /// A client for <see cref="SyncApiClient"/>, <see cref="TusUploader"/> and <see cref="EventStream"/> (no
     /// <c>BaseAddress</c>, no redirects, infinite <see cref="HttpClient.Timeout"/>, the limits above). The caller owns it.
     /// </summary>
-    public static HttpClient CreateClient(TimeProvider? time = null)
+    public static HttpClient CreateClient(TimeProvider? time = null) => Wrap(Sockets(CertificateValidation.Callback()), time);
+
+    /// <summary>
+    /// Like <see cref="CreateClient(TimeProvider?)"/>, but <paramref name="origin"/> (and only it) may also present the
+    /// certificate with this SHA-256 fingerprint. Redirects and other hosts get the system's validation.
+    /// </summary>
+    internal static HttpClient CreateClient(Uri origin, string certificateSha256, TimeProvider? time = null) =>
+        Wrap(new PinnedOriginHandler(origin, Sockets(CertificateValidation.Callback(origin, certificateSha256)),
+            Sockets(CertificateValidation.Callback())), time);
+
+    private static readonly Dictionary<(string Origin, string Sha256), HttpClient> PinnedClients = [];
+
+    /// <summary>
+    /// The process-wide client (never disposed) for a server: <see cref="Shared"/>, or, with the fingerprint of a
+    /// certificate the user accepted for <paramref name="origin"/>, one that accepts it there. Every connection of an
+    /// account goes through it.
+    /// </summary>
+    public static HttpClient For(Uri origin, string? certificateSha256)
     {
-        var sockets = new SocketsHttpHandler
+        if (certificateSha256 is null || origin.Scheme != Uri.UriSchemeHttps) return Shared;
+        var key = (origin.AbsoluteUri, certificateSha256.ToUpperInvariant());
+        lock (PinnedClients)
         {
+            if (!PinnedClients.TryGetValue(key, out var client))
+                PinnedClients[key] = client = CreateClient(origin, certificateSha256);
+            return client;
+        }
+    }
+
+    /// <summary>
+    /// Asks the server for its certificate, with a new connection and a request without any credentials. Null: the system
+    /// trusts it (or the address is plain http on this device). Otherwise the certificate the user has to judge.
+    /// </summary>
+    /// <exception cref="SyncApiException">The server cannot be reached.</exception>
+    public static async Task<ServerCertificate?> CheckCertificateAsync(Uri origin, CancellationToken ct = default)
+    {
+        if (origin.Scheme != Uri.UriSchemeHttps) return null;
+        using var client = CreateClient();
+        try
+        {
+            using var _ = await client.GetAsync(new Uri(origin, "/api/health"), HttpCompletionOption.ResponseHeadersRead, ct)
+                .ConfigureAwait(false);
+            return null; // any answer: the handshake succeeded
+        }
+        catch (HttpRequestException e)
+        {
+            // Not the certificate of an https proxy on the way.
+            if (ServerCertificateException.Find(e)?.Certificate is { } certificate && CertificateValidation.IsHostOf(certificate.Host, origin))
+                return certificate;
+            throw SyncApiException.Transport(e);
+        }
+    }
+
+    private static HttpClient Wrap(HttpMessageHandler inner, TimeProvider? time) =>
+        new(new InactivityTimeoutHandler(InactivityTimeout, time) { InnerHandler = inner }) { Timeout = Timeout.InfiniteTimeSpan };
+
+    private static SocketsHttpHandler Sockets(RemoteCertificateValidationCallback validation) =>
+        new()
+        {
+            SslOptions = new SslClientAuthenticationOptions { RemoteCertificateValidationCallback = validation },
             ConnectTimeout = ConnectTimeout,
             PooledConnectionLifetime = PooledConnectionLifetime,
             AutomaticDecompression = DecompressionMethods.None,
@@ -38,11 +95,6 @@ public static class SyncHttp
             // the request, with its cookie or one-time code, at another host.
             AllowAutoRedirect = false,
         };
-        return new HttpClient(new InactivityTimeoutHandler(InactivityTimeout, time) { InnerHandler = sockets })
-        {
-            Timeout = Timeout.InfiniteTimeSpan,
-        };
-    }
 }
 
 /// <summary>

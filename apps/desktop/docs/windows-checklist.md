@@ -118,6 +118,21 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
 - [ ] **7.9 Gerät im Web abgemeldet.** Eine Datei lokal ändern, solange das Netz getrennt ist. Dann im Web unter „Sitzungen und Geräte" dieses Gerät abmelden und das Netz wieder verbinden.
   - Erwartet: Synclet meldet das Konto lokal ab: die nicht hochgeladene Datei liegt in einem Sicherungsordner `%USERPROFILE%\Synclet – Gesichert <Datum Uhrzeit>` (Englisch: `Synclet – Saved …`), der Synclet-Ordner und der Explorer-Eintrag sind weg, ein Hinweisfenster nennt den Sicherungsordner. Das Konto bleibt in der Liste und bietet „Erneut anmelden" an.
 
+## Zertifikate und http
+
+Dafür braucht es einen Testserver mit selbstsigniertem Zertifikat, das du austauschen kannst.
+
+- [ ] **10.1 Anmelden mit selbstsigniertem Zertifikat.** Adresse eingeben, „Anmelden".
+  - Erwartet: Vor dem Browser erscheint die Frage mit Adresse, Grund, Fingerabdruck und Gültigkeit; „Abbrechen" ist vorausgewählt (Eingabetaste bricht ab). Der Fingerabdruck stimmt mit `openssl x509 -noout -fingerprint -sha256 -in cert.pem` überein. Nach „Zertifikat akzeptieren" zeigt der Browser (Edge, Chrome, Firefox) seine eigene Warnung; nach dem Fortfahren klappt die Anmeldung, und Dateien laden in beide Richtungen.
+- [ ] **10.2 Vertrauenswürdiges Zertifikat.** Mit einem Zertifikat von Let's Encrypt oder einer in Windows installierten eigenen CA anmelden.
+  - Erwartet: Keine Frage.
+- [ ] **10.3 Zertifikat wechselt.** Bei laufendem Synclet das Zertifikat des Servers austauschen, danach eine Datei lokal ändern.
+  - Erwartet: Das Konto zeigt nach spätestens etwa fünf Minuten „Zertifikat des Servers prüfen" und ein Problem, die Änderung wartet, nichts geht verloren. „Zertifikat prüfen …" zeigt den alten und den neuen Fingerabdruck. Abbrechen ändert nichts; nach dem Akzeptieren wird die Änderung hochgeladen, ohne neue Anmeldung.
+- [ ] **10.4 http.** `http://<IP des Servers>` eingeben.
+  - Erwartet: „Nur https://-Adressen sind erlaubt …", es öffnet sich kein Browser.
+- [ ] **10.5 Bestehendes Konto mit http.** Mit einer älteren Beta über `http://<private IP>` angemeldet sein, dann aktualisieren.
+  - Erwartet: Das Konto synchronisiert weiter und zeigt dauerhaft „Verbindung nicht verschlüsselt …". Nach „Erneut anmelden" mit der https-Adresse bleibt der Ordner im Explorer derselbe (auch sein Name), nichts wird neu geladen, und der Hinweis ist weg.
+
 ## Deinstallieren und Aktualisieren
 
 - [ ] **9.1 Aktualisieren, während Synclet läuft.** Synclet läuft, das Setup einer neueren (oder derselben) Version ausführen.
