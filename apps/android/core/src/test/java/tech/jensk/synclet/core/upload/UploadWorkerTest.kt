@@ -4,7 +4,10 @@ import android.app.Application
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.ListenableWorker
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
 import androidx.work.testing.TestListenableWorkerBuilder
+import androidx.work.testing.WorkManagerTestInitHelper
 import androidx.work.workDataOf
 import java.io.File
 import java.time.ZoneOffset
@@ -62,6 +65,7 @@ class UploadWorkerTest {
         server.start()
         val app = ApplicationProvider.getApplicationContext<TestUploadApp>()
         context = app
+        WorkManagerTestInitHelper.initializeTestWorkManager(app)
         env = FakeUploadEnvironment(UploadQueue(File(app.filesDir, "uploads-test-${System.nanoTime()}")))
         val api = server.api()
         env.uploaders = { key ->
@@ -91,13 +95,33 @@ class UploadWorkerTest {
         assertEquals(2, server.requestCount)
     }
 
-    @Test fun transientErrorRetriesAndCountsAttempts() = runBlocking {
-        val e = enqueue("a.txt")
-        server.error(500, null)
-        assertEquals(ListenableWorker.Result.retry(), worker().doWork())
-        val r = queue.entry(e.id)!!
+    @Test fun aServerErrorForOneFileDoesNotHoldUpTheOthers() = runBlocking {
+        val a = enqueue("a.txt"); val b = enqueue("b.txt")
+        server.error(500, null); server.json(itemJson(F2, "b.txt"), 201)
+        // Not retry(): work enqueued meanwhile would wait for this worker's backoff.
+        assertEquals(ListenableWorker.Result.success(), worker().doWork())
+        assertEquals(UploadStatus.DONE, queue.entry(b.id)!!.status)
+        val r = queue.entry(a.id)!!
         assertEquals(1, r.attempts)
         assertEquals(UploadStatus.WAITING, r.status)
+        // It is tried again later, by a delayed run.
+        assertEquals(ListenableWorker.Result.success(), worker().doWork())
+        assertEquals(2, server.requestCount)
+        val delayed = WorkManager.getInstance(context).getWorkInfosForUniqueWork(UploadScheduler.retryName("k")).get().single()
+        assertEquals(WorkInfo.State.ENQUEUED, delayed.state)
+        assertTrue(delayed.initialDelayMillis in 1..30_000)
+    }
+
+    @Test fun anUnavailableServerRetriesTheWholeAccountAndCountsAttempts() = runBlocking {
+        for ((n, code) in listOf(429, 502, 503, 504).withIndex()) {
+            val e = if (n == 0) enqueue("a.txt").also { enqueue("b.txt") } else queue.entries.value.first()
+            server.error(code, null)
+            assertEquals(ListenableWorker.Result.retry(), worker().doWork())
+            val r = queue.entry(e.id)!!
+            assertEquals(n + 1, r.attempts)
+            assertEquals(UploadStatus.WAITING, r.status)
+            assertEquals(n + 1, server.requestCount)             // b.txt was not even tried
+        }
     }
 
     @Test fun tenthNetworkFailureMarksFailed() = runBlocking {

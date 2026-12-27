@@ -83,7 +83,7 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         if (waiting != null) {
             // Newest content wins; the base (ifMatch / chainAfter) of the waiting upload stays.
             val merged = waiting.copy(name = name, size = size, tusUrl = null, tusOffset = 0, sent = 0,
-                attempts = 0, message = null)
+                attempts = 0, nextAttemptAt = null, message = null)
             recordThenMove(state.value.map { if (it.id == waiting.id) merged else it }, workingCopy, copyFile(waiting.id))
             return@withLock merged
         }
@@ -149,16 +149,36 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         }
     }
 
-    /** Oldest waiting or interrupted (still UPLOADING) entry of the account, now UPLOADING. FIFO keeps chains in order. */
+    /**
+     * Oldest waiting or interrupted (still UPLOADING) entry of the account that is not backing off, now UPLOADING.
+     * An edit never overtakes an earlier one of the same file: it is based on that one's result.
+     */
     suspend fun claimNext(accountKey: String): UploadEntry? = mutex.withLock {
         ensureLoaded()
-        val next = state.value
-            .filter { it.accountKey == accountKey && (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING) }
+        val pending = pendingOf(accountKey)
+        val next = pending
+            .filterIndexed { i, entry -> backOffLeft(entry) == null && pending.take(i).none { sameFile(it, entry) } }
             .minByOrNull { it.createdAt } ?: return@withLock null
-        val claimed = next.copy(status = UploadStatus.UPLOADING)
+        val claimed = next.copy(status = UploadStatus.UPLOADING, nextAttemptAt = null)
         write(state.value.map { if (it.id == next.id) claimed else it })
         claimed
     }
+
+    /** Milliseconds until the next backed-off entry of the account may be tried again, null when none is waiting for that. */
+    suspend fun nextAttemptIn(accountKey: String): Long? = mutex.withLock {
+        ensureLoaded()
+        pendingOf(accountKey).mapNotNull { backOffLeft(it) }.minOrNull()
+    }
+
+    private fun pendingOf(accountKey: String) =
+        state.value.filter { it.accountKey == accountKey && (it.status == UploadStatus.WAITING || it.status == UploadStatus.UPLOADING) }
+
+    private fun sameFile(a: UploadEntry, b: UploadEntry) =
+        a.kind == UploadKind.REPLACE && b.kind == UploadKind.REPLACE && a.itemId == b.itemId && !a.asCopy && !b.asCopy
+
+    /** Null when the entry may be tried now, also when the clock was set back. */
+    private fun backOffLeft(entry: UploadEntry): Long? =
+        entry.nextAttemptAt?.minus(clock())?.takeIf { it in 1..MAX_BACK_OFF_MS }
 
     suspend fun update(id: String, transform: (UploadEntry) -> UploadEntry): UploadEntry? = mutex.withLock {
         ensureLoaded()
@@ -181,15 +201,18 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         update(id) { it.copy(status = UploadStatus.FAILED, failure = failure, message = message, finishedAt = clock()) }
     }
 
-    /** Transient failure: back to WAITING; returns the attempts so far. */
-    suspend fun markRetry(id: String, message: String?): Int =
-        update(id) { it.copy(status = UploadStatus.WAITING, attempts = it.attempts + 1, message = message) }?.attempts ?: 0
+    /** Transient failure: back to WAITING, with [backOff] not before a growing delay; returns the attempts so far. */
+    suspend fun markRetry(id: String, message: String?, backOff: Boolean = false): Int = update(id) {
+        val delay = (BACK_OFF_MS shl it.attempts.coerceAtMost(10)).coerceAtMost(MAX_BACK_OFF_MS)
+        it.copy(status = UploadStatus.WAITING, attempts = it.attempts + 1, message = message,
+            nextAttemptAt = if (backOff) clock() + delay else null)
+    }?.attempts ?: 0
 
     suspend fun retry(id: String) {
         update(id) {
             // An app that detached the descriptor may have gone on writing to a kept, possibly incomplete copy.
             val size = if (it.asCopy) copyFile(id).length() else it.size
-            it.copy(status = UploadStatus.WAITING, size = size, attempts = 0, failure = null, message = null, finishedAt = null)
+            it.copy(status = UploadStatus.WAITING, size = size, attempts = 0, nextAttemptAt = null, failure = null, message = null, finishedAt = null)
         }
     }
 
@@ -319,6 +342,8 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
     private companion object {
         const val VERSION = 1
         const val DONE_RETENTION_MS = 24 * 3_600_000L
+        const val BACK_OFF_MS = 30_000L
+        const val MAX_BACK_OFF_MS = 3_600_000L
         const val SET_ASIDE = "queue.json.corrupt-"
         const val SET_ASIDE_RETENTION_MS = 30 * 24 * 3_600_000L
     }

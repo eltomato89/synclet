@@ -131,6 +131,38 @@ class UploadQueueTest {
         assertEquals("b", q.claimNext("k")!!.name)
     }
 
+    @Test fun aBackedOffEntryIsSkippedUntilItsTime() = runBlocking {
+        val q = queue()
+        val a = q.enqueueCreate("k", "root", "", "a", source("a")); now++
+        val b = q.enqueueCreate("k", "root", "", "b", source("b"))
+        q.claimNext("k"); q.markRetry(a.id, "500", backOff = true)
+        assertEquals(b.id, q.claimNext("k")!!.id)
+        q.markDone(b.id, item(F1), null)
+        assertNull(q.claimNext("k"))
+        assertEquals(30_000L, q.nextAttemptIn("k"))
+        now += 30_000L
+        assertNull(q.nextAttemptIn("k"))
+        assertEquals(a.id, q.claimNext("k")!!.id)
+        q.markRetry(a.id, "500", backOff = true)
+        assertEquals(60_000L, q.nextAttemptIn("k"))
+        q.retry(a.id)                                         // the user does not want to wait
+        assertEquals(a.id, q.claimNext("k")!!.id)
+        q.markRetry(a.id, "500", backOff = true)
+        now -= 365 * 24 * 3_600_000L                          // clock set back: not stuck for a year
+        assertEquals(a.id, q.claimNext("k")!!.id)
+    }
+
+    @Test fun anEditWaitsForABackedOffEarlierOneOfTheSameFile() = runBlocking {
+        val q = queue()
+        val first = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)
+        q.claimNext("k"); now++
+        q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("two") }, first.id)
+        q.markRetry(first.id, "500", backOff = true)
+        assertNull(q.claimNext("k"))
+        now += 30_000L
+        assertEquals(first.id, q.claimNext("k")!!.id)
+    }
+
     @Test fun waitingReplaceIsCoalesced() = runBlocking {
         val q = queue()
         val first = q.enqueueReplace("k", F1, "root", "", "a.txt", "v3", tmp.newFile().apply { writeText("one") }, null)

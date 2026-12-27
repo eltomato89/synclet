@@ -14,6 +14,7 @@ import tech.jensk.synclet.core.api.shortKey
 /** One unique work chain per account = at most one transfer per account at a time. */
 object UploadScheduler {
     fun workName(accountKey: String): String = "upload-${shortKey(accountKey)}"
+    fun retryName(accountKey: String): String = "upload-retry-${shortKey(accountKey)}"
 
     /** [restart] (user pressed "Try Again"): replaces a worker that is waiting in backoff; tus resumes. */
     fun schedule(context: Context, accountKey: String, restart: Boolean = false) {
@@ -27,7 +28,18 @@ object UploadScheduler {
         WorkManager.getInstance(context).enqueueUniqueWork(workName(accountKey), policy, request)
     }
 
+    /** Another [schedule] after [delayMs], outside the account's chain so that new uploads do not wait for it. */
+    fun scheduleRetry(context: Context, accountKey: String, delayMs: Long) {
+        val request = OneTimeWorkRequestBuilder<UploadRetryWorker>()
+            .setInputData(workDataOf(UploadWorker.KEY_ACCOUNT to accountKey))
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
+            .addTag("synclet-upload")
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(retryName(accountKey), ExistingWorkPolicy.REPLACE, request)
+    }
+
     fun cancel(context: Context, accountKey: String) {
+        WorkManager.getInstance(context).cancelUniqueWork(retryName(accountKey))
         WorkManager.getInstance(context).cancelUniqueWork(workName(accountKey))
     }
 }
