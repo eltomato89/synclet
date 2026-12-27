@@ -9,7 +9,7 @@ public struct ErrorLogEntry: Codable, Equatable, Hashable, Identifiable, Sendabl
     /// User-facing text, localized (de/en) by the extension when it was written.
     public var message: String
     /// `SyncProblem.Code` raw value: `too_large`, `insufficient_storage`, `invalid_name`,
-    /// `permission`, `conflict_copy`.
+    /// `permission`, `conflict_copy`, `attachment_failed`.
     public var code: String
     /// File Provider item to reveal in Finder (optional).
     public var itemIdentifier: String?
