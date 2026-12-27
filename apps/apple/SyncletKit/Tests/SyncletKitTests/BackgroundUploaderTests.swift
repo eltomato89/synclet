@@ -129,7 +129,159 @@ final class BackgroundUploaderTests: XCTestCase {
         }
     }
 
+    /// A server that stores uploads like the real one (`onConflict=rename`) and lists them in
+    /// pages of two; the response of a publishing request can get lost.
+    private final class RenamingServer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [(id: String, name: String, data: Data)] = []
+        private var uploads: [String: Data] = [:]
+        private var lost = 0
+
+        init(losing responses: Int = 0) { lost = responses }
+
+        var names: [String] { lock.withLock { items.map(\.name) } }
+        func add(_ name: String, _ data: Data) { lock.withLock { _ = store(name, data) } }
+
+        private func store(_ name: String, _ data: Data) -> String {
+            let (base, ext) = ConflictNaming.split(name)
+            var free = name, n = 2
+            while items.contains(where: { $0.name == free }) {
+                free = "\(base) (\(n))" + (ext.map { ".\($0)" } ?? "")
+                n += 1
+            }
+            items.append((id: "f_\(items.count + 1)", name: free, data: data))
+            return json(items.count - 1)
+        }
+
+        private func json(_ i: Int) -> String {
+            FakeTusServer.itemJSON(id: items[i].id, parentId: "d_1", name: items[i].name, data: items[i].data, modifiedAt: nil, version: 1)
+        }
+
+        private func published(_ status: Int, _ json: String) throws -> MockResponse {
+            if lost > 0 { lost -= 1; throw URLError(.networkConnectionLost) }
+            return .json(status, json)
+        }
+
+        func handle(_ request: RecordedRequest) throws -> MockResponse {
+            try lock.withLock {
+                switch (request.method, request.path) {
+                case ("GET", "/api/sync/v1/items/d_1/children"):
+                    let start = Int(request.query["pageToken"] ?? "0") ?? 0
+                    let end = min(start + 2, items.count)
+                    let next = end < items.count ? "\"\(end)\"" : "null"
+                    let page = (start..<end).map(json).joined(separator: ",")
+                    return .json(200, #"{"items":[\#(page)],"nextPageToken":\#(next),"cursor":"1"}"#)
+                case ("POST", "/api/sync/v1/items/upload"):
+                    return try published(201, store(request.query["name"] ?? "", request.body))
+                case ("POST", "/api/sync/v1/uploads"):
+                    let id = "u\(uploads.count)\(items.count)"
+                    uploads[id] = Data()
+                    return .empty(201, headers: ["Location": "/api/sync/v1/uploads/\(id)"])
+                case ("HEAD", _), ("PATCH", _):
+                    let id = request.path.components(separatedBy: "/").last ?? ""
+                    guard var data = uploads[id] else { return .data(404, Data("gone".utf8)) }
+                    data.append(request.body)
+                    uploads[id] = data
+                    guard request.method == "PATCH", data.count == 40 << 20 else {
+                        return .empty(request.method == "HEAD" ? 200 : 204, headers: ["Upload-Offset": String(data.count)])
+                    }
+                    uploads[id] = nil
+                    return try published(200, store("Film.mov", data))
+                default:
+                    return .error(400, "invalid_request")
+                }
+            }
+        }
+    }
+
     // MARK: Tests
+
+    /// The server stored the file, but the connection dropped before the `201`.
+    func testLostResponseOfASingleUploadIsNotUploadedAgain() async throws {
+        let server = RenamingServer(losing: 1)
+        // An unrelated file has the name, so ours was published as "a (2).txt" (on the second page).
+        server.add("x.txt", Data("x".utf8))
+        server.add("a.txt", Data("other".utf8))
+        MockURLProtocol.reset(server.handle)
+        let entry = try enqueueSmall()
+        await uploader.pump()
+        await waitUntil("first attempt lost") { status(entry.id) == .waiting }
+        clock.advance(2)
+        await uploader.pump()
+        await waitUntil("done") { status(entry.id) == .done }
+        XCTAssertEqual(server.names, ["x.txt", "a.txt", "a (2).txt"])
+        XCTAssertEqual(queue.entry(id: entry.id)?.itemId, "f_3")
+        XCTAssertEqual(queue.entry(id: entry.id)?.name, "a (2).txt")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: queue.fileURL(for: entry.id).path))
+    }
+
+    /// The final PATCH published the file and its response got lost: `HEAD` then answers `404`.
+    func testLostResponseOfTheFinalPatchIsNotUploadedAgain() async throws {
+        let server = RenamingServer(losing: 1)
+        MockURLProtocol.reset(server.handle)
+        let entry = try enqueueSparse(size: 40 << 20)
+        await uploader.pump()
+        await waitUntil("final PATCH lost", timeout: 30) { status(entry.id) == .waiting }
+        clock.advance(2)
+        await uploader.pump()
+        await waitUntil("done", timeout: 30) { status(entry.id) == .done }
+        XCTAssertEqual(server.names, ["Film.mov"])
+        XCTAssertEqual(queue.entry(id: entry.id)?.itemId, "f_1")
+    }
+
+    /// Nothing was stored: the lookup finds nothing (a file of the same name and size differs)
+    /// and the upload starts again.
+    func testFailedUploadStartsAgainWhenTheServerDoesNotHaveIt() async throws {
+        let server = RenamingServer()
+        server.add("a.txt", Data("HELLO".utf8))
+        MockURLProtocol.reset { request in
+            if request.method == "POST" { throw URLError(.networkConnectionLost) }
+            return try server.handle(request)
+        }
+        let entry = try enqueueSmall()
+        await uploader.pump()
+        await waitUntil("first attempt failed") { status(entry.id) == .waiting }
+        MockURLProtocol.reset(server.handle)
+        clock.advance(2)
+        await uploader.pump()
+        await waitUntil("done") { status(entry.id) == .done }
+        XCTAssertEqual(server.names, ["a.txt", "a (2).txt"])
+    }
+
+    /// The same content queued twice: the item of the first upload is not taken for the second.
+    func testLookupIgnoresItemsOfOtherEntries() async throws {
+        let server = RenamingServer()
+        MockURLProtocol.reset(server.handle)
+        let first = try enqueueSmall()
+        await uploader.pump()
+        await waitUntil("first done") { status(first.id) == .done }
+        let second = try enqueueSmall()
+        queue.update(id: second.id) { $0.maybePublished = true }
+        await uploader.pump()
+        await waitUntil("second done") { status(second.id) == .done }
+        XCTAssertEqual(server.names, ["a.txt", "a (2).txt"])
+    }
+
+    /// The `201` of an earlier task arrives after the entry was started again: it counts.
+    func testStaleFinishedCompletionIsRecorded() async throws {
+        useHoldingProtocol()
+        let entry = try enqueueSmall()
+        await uploader.pump()
+        await waitUntil("upload sent") { HoldingURLProtocol.count == 1 }
+        let body = Fixtures.itemJSON(id: "f_early", parentId: "d_1", name: "a.txt")
+        MockURLProtocol.reset { _ in .json(201, body) }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration, delegate: uploader, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let early = session.dataTask(with: Fixtures.server)
+        early.taskDescription = BackgroundUploader.TaskTag(entryId: entry.id, step: .single).encoded
+        early.resume()
+        await waitUntil("done") { status(entry.id) == .done }
+        XCTAssertEqual(queue.entry(id: entry.id)?.itemId, "f_early")
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(status(entry.id), .done)
+    }
 
     func testSmallFileSingleUploadMarksDoneAndDeletesCopy() async throws {
         MockURLProtocol.reset { _ in .json(201, Fixtures.itemJSON(id: "f_1", parentId: "d_1", name: "a (2).txt")) }
@@ -349,7 +501,7 @@ final class BackgroundUploaderTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertEqual(status(entry.id), .waiting, "paused after yielding")
 
-        MockURLProtocol.reset { _ in .json(201, Fixtures.itemJSON(id: "f_1")) }
+        MockURLProtocol.reset(RenamingServer().handle)
         let other = makeUploader(MockURLProtocol.self, identifier: "tech.jensk.synclet.upload.app")
         defer { other.invalidate() }
         await other.pump()
@@ -503,7 +655,7 @@ final class BackgroundUploaderTests: XCTestCase {
         let share = makeUploader(HoldingURLProtocol.self, identifier: Self.shareIdentifier)
         let entry = try enqueueSmall()
         uploader = makeUploader(MockURLProtocol.self, identifier: "tech.jensk.synclet.upload.app")
-        MockURLProtocol.reset { _ in .json(201, Fixtures.itemJSON(id: "f_1")) }
+        MockURLProtocol.reset(RenamingServer().handle)
         await share.pump()
         await waitUntil("share request sent") { HoldingURLProtocol.count == 1 }
         XCTAssertEqual(queue.entry(id: entry.id)?.owner, Self.shareIdentifier)

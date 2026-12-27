@@ -19,6 +19,8 @@ Sources/SyncletKit/
                  replace with itemId + ifMatch),
                  TusUploader (tus 1.0, 16 MiB chunks), UploadStateStore (resume state),
                  RangeDownloader (streamed, resumable downloads)
+  Upload/        UploadQueue (app + share extension), BackgroundUploader (background URLSession; after a
+                 lost answer it looks for the published file before uploading again)
   Pinning/       PinStore (offline pins per account/space), PinPolicy (content policy decision),
                  ParentMap (folder → parent, first-level ancestor), PinResolver (policy per item,
                  PinWorkQueue: persistent, bounded re-reports), PinningState (flock,

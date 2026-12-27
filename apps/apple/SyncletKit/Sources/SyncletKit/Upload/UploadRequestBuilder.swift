@@ -14,6 +14,8 @@ public enum UploadStep: Codable, Sendable, Hashable {
     case tusHead
     /// tus `PATCH <upload>` with bytes `[offset, offset + length)` from a chunk file.
     case tusPatch(offset: Int64, length: Int64)
+    /// `GET /items/<parent>/children`: was the file published by an attempt whose answer got lost?
+    case lookup(pageToken: String?)
 }
 
 /// What to do after a finished request (see ``UploadRequestBuilder/interpret(status:headers:body:for:requestURL:)``).
@@ -27,6 +29,8 @@ public enum UploadStepResult: Equatable, Sendable {
     case tusOffset(Int64)
     /// `HEAD`/`PATCH` `404`/`410`: the tus upload is gone; create a new one.
     case restartTus
+    /// A page of the target folder (``UploadStep/lookup(pageToken:)``).
+    case listed(SyncChildrenPage)
     /// Transient (5xx, `423`, `429`, `409` offset mismatch, transport errors): back off and retry.
     case retry
     /// Permanent until the user retries.
@@ -65,6 +69,29 @@ public enum UploadRequestBuilder {
         request.setValue(TusUploadMetadata(name: entry.name, parentId: entry.parentId, onConflict: .rename).headerValue,
                          forHTTPHeaderField: "Upload-Metadata")
         return request
+    }
+
+    /// `GET <origin>/api/sync/v1/items/<parentId>/children`, one page.
+    public static func lookup(api: SyncAPIClient, entry: UploadEntry, pageToken: String?, token: String) throws -> URLRequest {
+        base("GET", try api.makeURL(["sync", "v1", "items", entry.parentId, "children"], query: [
+            ("pageToken", pageToken),
+            ("limit", "1000"),
+        ]), token: token)
+    }
+
+    /// The file of `entry` among `items`: same size and content under its name or a
+    /// server-picked `"<base> (n).<ext>"`. `hash` is only asked when a candidate needs it.
+    static func published(_ entry: UploadEntry, in items: [SyncItem], excluding taken: Set<String>,
+                          hash: () -> String?) -> SyncItem? {
+        let wanted = TransferEngine.nameKey(entry.name)
+        let (base, ext) = TransferEngine.splitName(entry.name)
+        let candidates = items.filter { item in
+            guard !item.isFolder, item.size == entry.size, item.sha256 != nil, !taken.contains(item.id) else { return false }
+            let key = TransferEngine.nameKey(item.name)
+            return key == wanted || TransferEngine.isSuffixed(key, base: base, ext: ext)
+        }
+        guard !candidates.isEmpty, let hash = hash() else { return nil }
+        return candidates.first { $0.sha256 == hash }
     }
 
     /// tus `HEAD <upload>`. The caller checks ``isSameOrigin(_:_:)`` first.
@@ -129,6 +156,9 @@ public enum UploadRequestBuilder {
             }
             if let id = header("X-Synclet-Item"), !id.isEmpty { return .finished(itemId: id, name: "") }
             return .fail(.other, message: "tus: completed upload without item")
+
+        case (.lookup, 200):
+            return (try? JSONDecoder().decode(SyncChildrenPage.self, from: body)).map(UploadStepResult.listed) ?? .retry
 
         case (.tusHead, 404), (.tusHead, 410), (.tusPatch, 404), (.tusPatch, 410):
             return .restartTus
