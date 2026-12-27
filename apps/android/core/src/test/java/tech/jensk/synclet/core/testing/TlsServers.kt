@@ -1,6 +1,9 @@
 package tech.jensk.synclet.core.testing
 
+import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
@@ -27,9 +30,31 @@ object TestCertificates {
 
 val HeldCertificate.sha256: String get() = ServerCertificate.fingerprint(certificate)
 
-fun tlsServer(certificate: HeldCertificate, port: Int = 0): MockWebServer = MockWebServer().apply {
-    useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
-    start(port)
+fun tlsServer(certificate: HeldCertificate): MockWebServer = MockWebServer().apply {
+    useHttps(serverSockets(certificate), false)
+    start()
+}
+
+private fun serverSockets(certificate: HeldCertificate): SSLSocketFactory =
+    HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory()
+
+/**
+ * TLS sockets of a server whose certificate can be replaced while it keeps listening. Restarting a server on the same
+ * port instead fails now and then on Linux, while its old connections are still closing.
+ */
+class ReplaceableCertificate(certificate: HeldCertificate) : SSLSocketFactory() {
+    @Volatile private var current = serverSockets(certificate)
+    fun replace(certificate: HeldCertificate) { current = serverSockets(certificate) }
+
+    override fun createSocket(socket: Socket, host: String?, port: Int, autoClose: Boolean): Socket =
+        current.createSocket(socket, host, port, autoClose)
+    override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        throw UnsupportedOperationException()
+    override fun getDefaultCipherSuites(): Array<String> = current.defaultCipherSuites
+    override fun getSupportedCipherSuites(): Array<String> = current.supportedCipherSuites
 }
 
 fun MockWebServer.origin(host: String = "localhost"): HttpUrl = url("/").newBuilder().host(host).build()

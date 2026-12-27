@@ -158,9 +158,9 @@ class LoginViewModelTest {
         for (other in listOf("tech.jensk.synclet.login.LoginRedirect", "", null)) assertTrue(!LoginActivity.takesExtras(other))
     }
 
-    private fun tls(certificate: HeldCertificate, port: Int = 0) = MockWebServer().apply {
+    private fun tls(certificate: HeldCertificate) = MockWebServer().apply {
         useHttps(HandshakeCertificates.Builder().heldCertificate(certificate).build().sslSocketFactory(), false)
-        start(port)
+        start()
     }
     private fun selfSigned() = HeldCertificate.Builder().commonName("localhost").addSubjectAlternativeName("localhost").build()
 

@@ -31,7 +31,7 @@ open class ServerClientsTest {
     private val clients = testClients()
     @After fun tearDown() = servers.forEach { it.shutdown() }
 
-    private fun server(certificate: HeldCertificate, port: Int = 0) = tlsServer(certificate, port).also { servers += it }
+    private fun server(certificate: HeldCertificate) = tlsServer(certificate).also { servers += it }
 
     private fun get(client: OkHttpClient, url: HttpUrl): Int = client.newCall(Request.Builder().url(url).build()).execute().use { it.code }
 

@@ -3,6 +3,7 @@ package tech.jensk.synclet.core.account
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,6 +13,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -30,13 +32,13 @@ import tech.jensk.synclet.core.api.AppTokens
 import tech.jensk.synclet.core.api.PublicUser
 import tech.jensk.synclet.core.auth.BrowserLogin
 import tech.jensk.synclet.core.auth.DeviceRegistrar
+import tech.jensk.synclet.core.testing.ReplaceableCertificate
 import tech.jensk.synclet.core.testing.TestCertificates
 import tech.jensk.synclet.core.testing.itemJson
 import tech.jensk.synclet.core.testing.json
 import tech.jensk.synclet.core.testing.origin
 import tech.jensk.synclet.core.testing.sha256
 import tech.jensk.synclet.core.testing.testClients
-import tech.jensk.synclet.core.testing.tlsServer
 import tech.jensk.synclet.core.tls.refusedCertificate
 
 /** An account whose server uses a certificate the user had to accept. */
@@ -45,15 +47,20 @@ class AccountCertificateTest {
     private val scope = CoroutineScope(Dispatchers.IO + Job())
     private val events = CopyOnWriteArrayList<String>()
     private val certificate = TestCertificates.selfSigned()
-    private val clients = testClients()
-    private lateinit var server: MockWebServer
+    private val http = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).build()
+    private val clients = testClients(http)
+    private val shown = ReplaceableCertificate(certificate)
+    private val server = MockWebServer()
+    private var requestsBefore = 0
+    private val requestsSince get() = server.requestCount - requestsBefore
     private lateinit var store: AccountStore
     private lateinit var vault: TokenVault
     private lateinit var repo: AccountRepository
     private val key = "srv:u1"
 
     @Before fun setUp() {
-        server = tlsServer(certificate)
+        server.useHttps(shown, false)
+        server.start()
         store = AccountStore(File(tmp.root, "accounts.json"))
         vault = TokenVault(PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(tmp.root, "t.preferences_pb") }),
             SoftwareTokenCrypto(KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()))
@@ -77,11 +84,12 @@ class AccountCertificateTest {
         repeat(3) { server.takeRequest() }
     }
 
-    /** The same address with another certificate. */
-    private fun replaceServer(with: HeldCertificate) {
-        val port = server.port
-        server.shutdown()
-        server = tlsServer(with, port)
+    /** The same address with another certificate. The old connections end, as when a server restarts. */
+    private fun replaceCertificate(with: HeldCertificate) {
+        shown.replace(with)
+        http.connectionPool.evictAll()
+        assertEquals(0, http.connectionPool.connectionCount())
+        requestsBefore = server.requestCount
     }
 
     private suspend fun account(condition: (Account) -> Boolean) = withTimeout(5_000) { store.accounts.first { condition(it.single()) }.single() }
@@ -109,10 +117,10 @@ class AccountCertificateTest {
     @Test fun aChangedCertificatePausesTheAccountUntilItIsAccepted() = runBlocking<Unit> {
         repo.load(); signIn()
         val changed = TestCertificates.selfSigned()
-        replaceServer(changed)
+        replaceCertificate(changed)
         val api = repo.session(key)!!.api
         repeat(2) { assertEquals(changed.sha256, runCatching { api.item("root") }.exceptionOrNull()!!.refusedCertificate()!!.sha256) }
-        assertEquals("no request, no token", 0, server.requestCount)
+        assertEquals("no request, no token", 0, requestsSince)
         val paused = account { it.certificateProblem != null }
         assertEquals(changed.sha256, paused.certificateProblem!!.sha256)
         assertEquals(certificate.sha256, paused.pinnedCertificate)
@@ -138,10 +146,10 @@ class AccountCertificateTest {
     @Test fun aTrustedCertificateLaterJustWorks() = runBlocking<Unit> {
         repo.load(); signIn()
         val api = repo.session(key)!!.api
-        replaceServer(TestCertificates.selfSigned())
+        replaceCertificate(TestCertificates.selfSigned())
         runCatching { api.item("root") }
         account { it.certificateProblem != null }
-        replaceServer(TestCertificates.issued())
+        replaceCertificate(TestCertificates.issued())
         server.json(itemJson("root", "x"))
         api.item("root")
         account { it.certificateProblem == null }
@@ -150,19 +158,19 @@ class AccountCertificateTest {
     }
 
     @Test fun aTrustedCertificateReplacedByAnUntrustedOneIsRefusedToo() = runBlocking<Unit> {
-        replaceServer(TestCertificates.issued())
+        replaceCertificate(TestCertificates.issued())
         repo.load(); signIn(pin = null)
         assertNull(store.get(key)!!.pinnedCertificate)
-        replaceServer(certificate)
+        replaceCertificate(certificate)
         runCatching { repo.session(key)!!.api.item("root") }
         assertEquals(certificate.sha256, account { it.certificateProblem != null }.certificateProblem!!.sha256)
-        assertEquals(0, server.requestCount)
+        assertEquals(0, requestsSince)
     }
 
     @Test fun signingInAgainReplacesTheCertificate() = runBlocking<Unit> {
         repo.load(); signIn()
         val changed = TestCertificates.selfSigned()
-        replaceServer(changed)
+        replaceCertificate(changed)
         runCatching { repo.session(key)!!.api.item("root") }
         account { it.certificateProblem != null }
         signIn(changed.sha256, "syd_b")
@@ -175,13 +183,11 @@ class AccountCertificateTest {
 
     @Test fun aLateRevokeUsesTheAcceptedCertificateAndNoOther() = runBlocking {
         repo.load(); signIn()
-        val port = server.port
-        server.shutdown()
-        repo.signOut(key)                                              // offline
-        server = tlsServer(TestCertificates.selfSigned(), port)
+        replaceCertificate(TestCertificates.selfSigned())
+        repo.signOut(key)
         assertFalse(repo.revokePending())
-        assertEquals(0, server.requestCount)
-        replaceServer(certificate)
+        assertEquals(0, requestsSince)
+        replaceCertificate(certificate)
         server.enqueue(MockResponse().setResponseCode(204))
         assertTrue(repo.revokePending())
         assertEquals("Bearer syd_a", server.takeRequest().getHeader("Authorization"))
