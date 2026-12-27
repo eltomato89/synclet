@@ -77,7 +77,7 @@ The live tests are opt-in through env: `SYNCLET_LIVE_URL`, `SYNCLET_LIVE_USER`, 
 
 | Class | Covers |
 | --- | --- |
-| `LiveAPITests` | Sign-in via `/api/auth/app/authorize` with PKCE plus code exchange and device registration. `/account` has the personal space. Small upload, and a 40 MiB tus upload with sha256 and re-download check. Stale-etag replace → 412, then the extension's conflict path uploads "… (Konflikt <device> <date>).ext". SSE `hello` and `changes` within 3 s. A PNG thumbnail. Sign-out revokes the device (next call 401). |
+| `LiveAPITests` | Sign-in via `/api/auth/app/authorize` with PKCE plus code exchange and device registration. `/account` has the personal space. Small upload, and a 40 MiB tus upload with sha256 and re-download check. Stale-etag replace → 412, then the extension's conflict path uploads "… (Conflict <device> <date>).ext". SSE `hello` and `changes` within 3 s. A PNG thumbnail. Sign-out revokes the device (next call 401). |
 | `LiveTransferTests` | Interrupted tus upload and tus replace. The script kills the server during the transfer and starts it again (`SYNCLET_LIVE_INTERRUPT`); the transfer resumes at the server offset. Skipped without that variable. The size comes from `SYNCLET_LIVE_SIZE_MB` (the script uses 48). |
 | `LiveThumbnailTests` | The extension's `fetchThumbnails` for PNG and PDF, cache, 304 revalidation, size buckets. With `SYNCLET_LIVE_MAX_UPLOAD_BYTES` matching a small server limit, it also tests the 413 problem entry. |
 | `EventStreamLiveTests` | `hello`, then `changes` ≤ 3 s. Reconnect after a server restart, triggered by `SYNCLET_LIVE_INTERRUPT` (the script sets it) or, with only `SYNCLET_LIVE_RESTART_WAIT=<s>`, by you. |
@@ -224,7 +224,7 @@ Some steps decide rulings that are still open. They are marked **(ruling)**.
    3. Save in TextEdit.
    - **Expected:**
      - The original keeps the web version.
-     - Next to it appears "`<name> (Konflikt <Mac name> <yyyy-MM-dd HH-mm>).txt`" with your text, on the server too.
+     - Next to it appears "`<name> (Conflict <Mac name> <yyyy-MM-dd HH-mm>).txt`" ("Konflikt" on a German Mac) with your text, on the server too.
      - The menu shows the info entry "Changed elsewhere – your version was saved as “… (Conflict …)”." with no "Error" and no badge. Clicking the entry selects the copy in Finder.
    - **Report:** the names of both files, and their content.
 13. **Local edit + server delete.**
@@ -412,7 +412,7 @@ Open Settings → Offline, or start the app with `-SyncletShowOffline`.
 - **Proxies.** SSE needs a reverse proxy without buffering and with an idle timeout above 25 s. Shorter timeouts break the stream, and polling then takes over. See SYNC_API.md §5a.
 - **The virtual top level is read-only.** Files go into "My Files". Nothing can be created, renamed or deleted at the account root or on the space folder.
 - **Files above 32 MiB** go through tus, which is resumable. Replacing a large file needs a server with tus replace (Synclet ≥ Phase 2).
-- **Conflicts** are not merged. The local version becomes a "(Konflikt …)" copy next to the server version.
+- **Conflicts** are not merged. The local version becomes a "(Conflict …)" copy next to the server version.
 - **Pinning** downloads only into macOS's File Provider storage. Free space is managed by macOS, and unpinned files can be evicted.
 - **Distribution.** Only a notarized Developer ID DMG, with no App Store and no auto-update. macOS 26 or later.
 - **No recorded check in Finder yet** (see the checklist):

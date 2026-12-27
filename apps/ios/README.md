@@ -134,7 +134,7 @@ LAN address) with two user accounts, and the web app open in a browser on a comp
    → After a few seconds the web shows the new version (modification date, version + 1).
 6. **Conflict copy:** Put the device in airplane mode, change the same file on the device (Files app);
    change the same file in the web; turn airplane mode off.
-   → Both versions are kept: one is named "<name> (Konflikt <device> <date>)", visible in the web and in
+   → Both versions are kept: one is named "<name> (Conflict <device> <date>)" ("Konflikt" on a German device), visible in the web and in
    the app. "Sync Problems" ("More" tab, iPad sidebar) names the copy and has a badge until it is opened;
    a quiet notification with the same text is in Notification Center.
 7. **Foreground refresh:** With the app in the foreground on a folder, create, rename and delete a

@@ -82,7 +82,7 @@ final class ExtensionTests: XCTestCase {
         XCTAssertEqual(upload.query["parentId"], "d_5")
         XCTAssertEqual(upload.query["onConflict"], "rename")
         let expectedTime = ConflictNaming.timestamp(Date(timeIntervalSince1970: 1_791_031_815))
-        XCTAssertEqual(upload.query["name"], "Angebot (Konflikt Jens' MacBook \(expectedTime)).pdf")
+        XCTAssertEqual(upload.query["name"], "Angebot (\(ConflictNaming.localizedWord) Jens' MacBook \(expectedTime)).pdf")
         XCTAssertEqual(upload.body, Data("lokal geändert".utf8))
     }
 
