@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import type { FastifyReply } from 'fastify';
 import { SyncError } from '../common/sync-error';
+import { hashToken } from './crypto';
 
 export interface RateLimiterOptions {
   capacity: number;
@@ -8,6 +9,10 @@ export interface RateLimiterOptions {
   /** LRU bound on tracked keys (default 10 000). */
   maxKeys?: number;
 }
+
+/** Longer keys are stored as their SHA-256, so `maxKeys` also bounds the memory. */
+const MAX_KEY_LENGTH = 128;
+const bucketKey = (key: string) => (key.length > MAX_KEY_LENGTH ? `sha256:${hashToken(key)}` : key);
 
 /** In-memory token bucket per key. Least recently used keys are evicted beyond `maxKeys`. */
 export class RateLimiter {
@@ -19,7 +24,8 @@ export class RateLimiter {
   }
 
   /** Consumes one token; false when the bucket is empty. */
-  take(key: string): boolean {
+  take(rawKey: string): boolean {
+    const key = bucketKey(rawKey);
     const now = this.now();
     const b = this.buckets.get(key) ?? { tokens: this.opts.capacity, at: now };
     b.tokens = Math.min(this.opts.capacity, b.tokens + ((now - b.at) / 1000) * this.opts.refillPerSec);
@@ -32,11 +38,11 @@ export class RateLimiter {
     return true;
   }
 
-  reset(key: string): void { this.buckets.delete(key); }
+  reset(key: string): void { this.buckets.delete(bucketKey(key)); }
 
   /** Seconds until the next token is available for `key` (0 when one is available now). */
   retryAfterSec(key: string): number {
-    const b = this.buckets.get(key);
+    const b = this.buckets.get(bucketKey(key));
     if (!b) return 0;
     const tokens = Math.min(this.opts.capacity, b.tokens + ((this.now() - b.at) / 1000) * this.opts.refillPerSec);
     return tokens >= 1 ? 0 : Math.ceil((1 - tokens) / this.opts.refillPerSec);
