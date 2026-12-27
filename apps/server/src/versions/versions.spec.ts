@@ -1,4 +1,4 @@
-import fsp, { chmod, link, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import fsp, { chmod, link, mkdir, readdir, readFile, rename, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
@@ -43,6 +43,19 @@ describe('Versions', () => {
 
   describe('service', () => {
     beforeEach(() => setup());
+
+    it('does not capture through a folder that was swapped for a symlink', async () => {
+      const docs = await files.createFolder(space, null, 'Docs');
+      const f = await files.upload(space, docs.id, 'notes.txt', body('first'), {});
+      const outside = path.join(ctx.config.metaRoot, 'outside');
+      await rename(path.join(root, 'Docs'), outside);
+      await symlink(outside, path.join(root, 'Docs'));
+      expect(await versions.prepare(space, f.id)).toBeNull();
+      await expect(files.replaceContent(space, f.id, body('second'), { ifMatchVersion: 1 })).rejects.toMatchObject({ code: 'not_found' });
+      expect(await rows()).toEqual([]);
+      expect(await walk(versionsDir())).toEqual([]);
+      expect(await readFile(path.join(outside, 'notes.txt'), 'utf8')).toBe('first');
+    });
 
     it('PUT content captures exactly one version with the previous bytes and adds nothing to /data', async () => {
       const f = await files.upload(space, null, 'notes.txt', body('first'), {});

@@ -1,5 +1,6 @@
 import { writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
 import { SyncError } from '../common/sync-error';
@@ -53,6 +54,27 @@ describe('FilesService.copy', () => {
     const before = await live(home.id);
     await ctx.app.get(IndexerService).fullScan(home);
     expect((await live(home.id)).map((r) => [r.id, r.path])).toEqual(before.map((r) => [r.id, r.path]));
+  });
+
+  it('refuses a source below a folder that was swapped for a symlink, and copies nothing', async () => {
+    const { docs, sub, a } = await tree();
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'synclet-outside-'));
+    try {
+      await writeFile(path.join(outside, 'a.txt'), 'outside');
+      await mkdir(path.join(outside, 'Sub'));
+      await writeFile(path.join(outside, 'Sub', 'b.txt'), 'outside');
+      await rename(path.join(home.rootPath, 'Docs'), path.join(home.rootPath, '.synclet-tmp-aside'));
+      await symlink(outside, path.join(home.rootPath, 'Docs'));
+      const onProgress = jest.fn();
+      for (const id of [a.id, sub.id, docs.id]) {
+        await expect(files.copy(home, team, id, null, { onConflict: 'fail', onProgress })).rejects.toMatchObject({ code: 'not_found' });
+      }
+      expect(onProgress).not.toHaveBeenCalled(); // refused before any byte was read
+      expect(await readdir(team.rootPath)).toEqual([]);
+      expect(await live(team.id)).toEqual([]);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it('copies into another space (rows in the target space, stats refreshed)', async () => {

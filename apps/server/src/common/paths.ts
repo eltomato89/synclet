@@ -42,3 +42,16 @@ export async function realpathInside(abs: string, root: string): Promise<string>
 export function isRealDir(abs: string): Promise<boolean> {
   return lstat(abs).then((s) => s.isDirectory(), () => false);
 }
+
+/**
+ * True if folder `rel` is a chain of real directories below `root`: no symlinked ancestor (e.g.
+ * `Docs -> ../bob` swapped in after indexing) and nothing resolving outside the root.
+ */
+export async function isRealDirChain(root: string, rel: string): Promise<boolean> {
+  let cur = root;
+  for (const seg of rel === '' ? [] : rel.split('/')) {
+    cur = path.join(cur, seg);
+    if (!(await isRealDir(cur))) return false;
+  }
+  return realpathInside(cur, root).then(() => true, () => false);
+}
