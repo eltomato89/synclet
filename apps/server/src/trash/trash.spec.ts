@@ -441,19 +441,14 @@ describe('TrashService', () => {
       expect(await readFile(path.join(root, 'victim.txt'), 'utf8')).toBe('user data');
     });
 
-    it('expire() backfills a missing expiresAt from deletedAt + retention', async () => {
-      const f1 = await files.upload(space, null, 'old.txt', body('1'), {});
-      const f2 = await files.upload(space, null, 'new.txt', body('2'), {});
-      await files.remove(space, f1.id);
-      await files.remove(space, f2.id);
-      const old = await trashOf(f1.id);
-      const fresh = await trashOf(f2.id);
-      await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: null, deletedAt: new Date(Date.now() - 40 * DAY) } });
-      await ctx.prisma.trashEntry.update({ where: { id: fresh.id }, data: { expiresAt: null } });
-      expect(await trash.expire()).toBe(1);
-      expect(existsSync(path.join(ctx.config.metaRoot, 'trash', old.id))).toBe(false);
-      const kept = await ctx.prisma.trashEntry.findUniqueOrThrow({ where: { id: fresh.id } });
-      expect(kept.expiresAt!.getTime() - kept.deletedAt.getTime()).toBe(30 * DAY);
+    it('expire() keeps entries without an expiry (deleted while the retention was 0), however old', async () => {
+      const f = await files.upload(space, null, 'old.txt', body('1'), {});
+      await files.remove(space, f.id);
+      const old = await trashOf(f.id);
+      await ctx.prisma.trashEntry.update({ where: { id: old.id }, data: { expiresAt: null, deletedAt: new Date(Date.now() - 60 * DAY) } });
+      expect(await trash.expire()).toBe(0);
+      expect((await ctx.prisma.trashEntry.findUniqueOrThrow({ where: { id: old.id } })).expiresAt).toBeNull();
+      expect(await readFile(old.storePath, 'utf8')).toBe('1');
     });
 
     it('expire() sweeps orphaned UUID directories in /meta/trash and nothing else', async () => {

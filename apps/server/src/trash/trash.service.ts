@@ -398,15 +398,10 @@ export class TrashService {
   }
 
   /**
-   * Deletes entries of all users whose `expiresAt` lies before `now`. With retention 0 entries get
-   * no expiry and are kept. Also sweeps orphaned trash directories.
+   * Deletes entries of all users whose `expiresAt` lies before `now`. Entries deleted
+   * while the retention was 0 have no expiry and are kept, whatever it is now. Also sweeps orphaned trash directories.
    */
   async expire(now = new Date()): Promise<number> {
-    // Entries without an expiry (e.g. from before Phase 1b) get one from the current retention.
-    const days = this.config.trashRetentionDays;
-    if (days > 0) {
-      await this.prisma.$executeRaw`UPDATE "TrashEntry" SET "expiresAt" = "deletedAt" + make_interval(days => ${days}::int) WHERE "expiresAt" IS NULL`;
-    }
     const due = await this.prisma.trashEntry.findMany({ where: { expiresAt: { lt: now } }, select: { id: true, spaceId: true } });
     const ids = new Set(this.claim(due.map((e) => e.id)));
     let total = 0;
