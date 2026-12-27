@@ -142,15 +142,18 @@ describe('end of a session', () => {
     qc.setQueryData(['folder', 'root'], { items: [] });
     qc.setQueryData(['auth', 'methods'], {});
     localStorage.setItem('tus::synclet|root|a.txt::1', '{}');
+    localStorage.setItem('synclet.search.recent.u1', '["salary"]');
+    localStorage.setItem('synclet.files.view', '"grid"'); // a preference of the browser: stays
     const left = () => ({
       preview: preview.peekPreviewToken(item) !== null, uploads: queue.groupSnapshot().length,
-      folder: qc.getQueryData(['folder', 'root']) !== undefined, fingerprints: localStorage.length,
+      folder: qc.getQueryData(['folder', 'root']) !== undefined, fingerprints: Object.keys(localStorage).filter((k) => k.startsWith('tus::')).length,
+      searches: localStorage.getItem('synclet.search.recent.u1') !== null, view: localStorage.getItem('synclet.files.view') !== null,
     });
-    expect(left()).toEqual({ preview: true, uploads: 1, folder: true, fingerprints: 1 });
+    expect(left()).toEqual({ preview: true, uploads: 1, folder: true, fingerprints: 1, searches: true, view: true });
     return { f, qc, left };
   }
-  const NOTHING = { preview: false, uploads: 0, folder: false, fingerprints: 0 };
-  const EVERYTHING = { preview: true, uploads: 1, folder: true, fingerprints: 1 };
+  const NOTHING = { preview: false, uploads: 0, folder: false, fingerprints: 0, searches: false, view: true };
+  const EVERYTHING = { preview: true, uploads: 1, folder: true, fingerprints: 1, searches: true, view: true };
   afterEach(() => { localStorage.clear(); });
 
   it('logout forgets everything of the user, and tells the other tabs', async () => {
