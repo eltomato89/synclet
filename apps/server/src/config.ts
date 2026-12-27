@@ -1,3 +1,5 @@
+import { parseCidr } from './sso/net';
+
 export const APP_CONFIG = Symbol('APP_CONFIG');
 
 export interface AppConfig {
@@ -23,8 +25,11 @@ export interface AppConfig {
   secretKey: string | null;
   /** Secure flag of cookies; null = decided per request (see common/secure-cookie.ts). */
   secureCookies: boolean | null;
-  /** Trust X-Forwarded-For (client IP for rate limiting). Only behind a reverse proxy that sets it. */
-  trustProxy: boolean;
+  /**
+   * Trust X-Forwarded-For (client IP for rate limiting): `true` = from every peer, only behind a proxy
+   * that replaces the header (the bundled Caddy); a list = the addresses of proxies that append to it.
+   */
+  trustProxy: boolean | string[];
   /** Days a trashed item is kept before purge (0 = never). */
   trashRetentionDays: number;
   /** Postgres text search configuration for full-text search ('simple' = no stemming). */
@@ -79,6 +84,18 @@ const bool = (v: string | undefined, dflt: boolean) => {
 };
 /** A number as typed: without surrounding spaces or a trailing ` # comment` (systemd and Docker env files keep both). */
 const bare = (v: string | undefined) => v?.replace(/\s#.*$/, '').trim();
+/** On, off, or a comma-separated list of proxy addresses (`a.b.c.d`, `a.b.c.d/n`, IPv6 alike). */
+const trustProxy = (raw: string | undefined): boolean | string[] => {
+  const v = bare(raw)?.toLowerCase();
+  if (v === undefined || v === '') return false;
+  if (['1', 'true', 'on', 'yes'].includes(v)) return true;
+  if (['0', 'false', 'off', 'no'].includes(v)) return false;
+  return v.split(',').map((entry) => {
+    const c = parseCidr(entry);
+    if (!c) throw new Error(`SYNCLET_TRUST_PROXY must be on, off or the addresses of the proxies (e.g. 192.168.1.10/32), got "${raw}"`);
+    return `${c.address}/${c.prefix}`;
+  });
+};
 const UNITS = { days: /^(d|days?)$/i, seconds: /^(s|secs?|seconds?)$/i };
 /**
  * A whole number; anything else stops the start with the name of the variable, instead of a NaN or
@@ -161,7 +178,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     secretKey: longSecret('SYNCLET_SECRET_KEY', env.SYNCLET_SECRET_KEY),
     setupToken: env.SYNCLET_SETUP_TOKEN?.trim() || null,
     secureCookies: env.SYNCLET_SECURE_COOKIES ? bool(env.SYNCLET_SECURE_COOKIES, false) : publicUrl?.startsWith('https://') ? true : null,
-    trustProxy: bool(env.SYNCLET_TRUST_PROXY, false),
+    trustProxy: trustProxy(env.SYNCLET_TRUST_PROXY),
     trashRetentionDays: int('SYNCLET_TRASH_RETENTION_DAYS', env.SYNCLET_TRASH_RETENTION_DAYS, 30, { unit: 'days', raise: true, max: MAX_DAYS }),
     searchLanguage: env.SYNCLET_SEARCH_LANGUAGE || 'simple',
     workerConcurrency: int('SYNCLET_WORKER_CONCURRENCY', env.SYNCLET_WORKER_CONCURRENCY, 2, { min: 1, raise: true }),
