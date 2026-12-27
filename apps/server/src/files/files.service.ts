@@ -34,7 +34,7 @@ const CROSS_DEVICE = Symbol('cross-device');
 class CrossDeviceError extends Error {}
 /** An entry vacated for the trash, until the transaction commits (queueTrash) or rolls back (unstage). */
 interface StagedTrash { trashId: string; staging: string; from: string; storePath: string }
-/** The item a move may replace: it goes to the trash in the transaction of the move, or not at all. */
+/** The item a move or copy may replace: it goes to the trash in the transaction that publishes the new one, or not at all. */
 interface Replace { itemId: string; by: string }
 
 /** Disk errors that mean "the parent/source vanished on the host and is not indexed yet". */
@@ -115,8 +115,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   /** Serialized background moves of committed deletes from their staging entry to /meta/trash. */
   private trashQueue: Promise<void> = Promise.resolve();
   /**
-   * Test seams of moves between spaces: the same-file-system rename (replace it to simulate EXDEV)
-   * and a hook between the unlocked copy and its locked publication.
+   * Test seams of copies and moves between spaces: the same-file-system rename (replace it to simulate
+   * EXDEV) and a hook between the unlocked copy and its locked publication.
    */
   readonly moveOps: { moveNoReplace: (src: string, dst: string) => Promise<void>; afterCopy?: () => Promise<void> } = { moveNoReplace };
 
@@ -766,12 +766,13 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * (else 409 `conflict`), resolves the name (`onConflict`: fail → `name_conflict` with the existing
    * row, rename → "Name (2)"), publishes the copy by rename and creates rows with new ids for the
    * whole subtree (paths of the source, stats of the copy, contentHash if the source is indexed as it is), journaled
-   * as upserts. `beforePublish` runs once the temp tree is complete, before the publish transaction, `inTx` as the last step of it.
+   * as upserts. `replace`: if that item holds the name at the target, it is trashed in the publish transaction, so a
+   * copy that fails leaves it in place. `inTx` runs as the last step of that transaction.
    * Share links and versions are not copied. The temp tree never survives the call.
    */
   async copy(
     src: IndexSpace, dst: IndexSpace, itemId: string, targetParent: string | null,
-    opts: { onConflict: OnConflict; onProgress?(bytes: number): void; signal?: AbortSignal; beforePublish?(): Promise<void>; inTx?(tx: Tx, copy: Item): Promise<void> },
+    opts: { onConflict: OnConflict; onProgress?(bytes: number): void; signal?: AbortSignal; replace?: Replace; inTx?(tx: Tx, copy: Item): Promise<void> },
   ): Promise<Item> {
     const pre = await this.prisma.$transaction(async (tx) => {
       const item = await this.store.getLive(tx, src.id, itemId);
@@ -782,6 +783,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     }, TX_OPTS);
     const tmp = path.join(dst.rootPath, tempName(randomBytes(8).toString('hex')));
     let published: { tmp: string; to: string } | null = null;
+    let replaced: StagedTrash | null = null;
+    let result: Item;
     try {
       try {
         await copyTreeTracked(this.abs(src, pre.item.path), tmp, { onBytes: opts.onProgress, signal: opts.signal });
@@ -790,11 +793,10 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         rethrowStorageError(mapMissing(e, 'item'));
       }
       if (opts.signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
-      // E.g. "replace": the caller trashes the existing item only now that the copy is complete.
-      await opts.beforePublish?.();
+      await this.moveOps.afterCopy?.();
       // Stats of the copy, taken before the locks (the same-file-system rename below keeps them).
       const stats = await statTree(tmp);
-      return await this.prisma.$transaction(async (tx) => {
+      result = await this.prisma.$transaction(async (tx) => {
         const locks = src.id === dst.id ? [src] : [src, dst].sort((a, b) => (a.id < b.id ? -1 : 1));
         for (const sp of locks) await this.journal.lockSpaceForWrite(tx, sp);
         const item = await this.store.getLive(tx, src.id, itemId);
@@ -806,6 +808,19 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         const parentRel = await this.parentPath(tx, dst, targetParent);
         const { sibs, keys } = await this.takenKeys(tx, dst, targetParent);
         await this.assertRealDir(dst, parentRel);
+        // Parents first, so a chunk never refers to a parent of a later one. Read before the item to
+        // replace is trashed: it may lie inside the source and was copied too.
+        const subtree = item.type === 'folder'
+          ? [item, ...(await this.store.liveDescendants(tx, src.id, item.path))].sort((a, b) => a.path.length - b.path.length)
+          : [item];
+        if (opts.replace) {
+          const victim = this.replaceable(sibs, item.nameKey, opts.replace);
+          if (victim) {
+            if (src.id === dst.id && (item.id === victim.id || item.path.startsWith(`${victim.path}/`))) throw new SyncError('name_conflict', 'the item is the one to replace or inside it', victim);
+            await this.trashInTx(tx, dst, victim, opts.replace.by, (s) => { replaced = s; });
+            keys.delete(victim.nameKey);
+          }
+        }
         let name = item.name;
         let to = '';
         for (let attempt = 0; ; attempt++) {
@@ -826,10 +841,6 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
           }
         }
         const rel = joinRel(parentRel, name);
-        // Parents first, so a chunk never refers to a parent of a later one.
-        const subtree = item.type === 'folder'
-          ? [item, ...(await this.store.liveDescendants(tx, src.id, item.path))].sort((a, b) => a.path.length - b.path.length)
-          : [item];
         // New ids up front: the new parent id of a row is the new id of its source parent.
         const newIds = new Map(subtree.map((r) => [r.id, randomUUID()]));
         const rows: Prisma.ItemCreateManyInput[] = [];
@@ -858,10 +869,13 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       // Rolled back after publishing: back to the temp name, removed below.
       const p = published as { tmp: string; to: string } | null;
       if (p) await moveNoReplace(p.to, p.tmp).catch((err) => this.log.error(`cannot withdraw copy ${p.to}: ${String(err)}`));
+      await this.unstage(replaced);
       throw e;
     } finally {
       await rm(tmp, { recursive: true, force: true }).catch((e) => this.log.error(`cannot remove copy temp ${tmp}: ${String(e)}`));
     }
+    this.queueTrash(replaced);
+    return result;
   }
 
   /**

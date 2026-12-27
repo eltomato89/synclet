@@ -84,11 +84,9 @@ export class AdminSpacesController {
     // Checked before the rename, so a bad member list changes nothing.
     if (body.members) await this.checkMembers(this.prisma, body.members);
     const before = await this.access.usersOf(id);
-    if (renaming) await this.discovery.renameTeam(id, body.name!);
     const settings = body.watch !== undefined || body.scanIntervalSec !== undefined;
-    if (settings || body.members) {
-      await this.prisma.$transaction(async (tx) => {
-        await this.journal.lockSpace(tx, id);
+    if (settings || body.members || renaming) {
+      const apply = async (tx: Tx) => {
         // Removed concurrently (removeSpace holds the same lock): no members for an ignored space.
         const now = await tx.space.findUnique({ where: { id }, select: { status: true } });
         if (!now) throw new SyncError('not_found', 'space not found');
@@ -100,7 +98,15 @@ export class AdminSpacesController {
           });
         }
         if (body.members) await this.setMembers(tx, id, body.members);
-      }, TX_OPTS);
+      };
+      // All or nothing: with a new name everything happens in the transaction of the rename.
+      if (renaming) await this.discovery.renameTeam(id, body.name!, apply);
+      else {
+        await this.prisma.$transaction(async (tx) => {
+          await this.journal.lockSpace(tx, id);
+          await apply(tx);
+        }, TX_OPTS);
+      }
     }
     // The watcher picks up watch changes (renames emit this in DiscoveryService already).
     if (settings) this.events.emit('spaces.changed');

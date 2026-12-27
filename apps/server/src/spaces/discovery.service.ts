@@ -130,13 +130,24 @@ export class DiscoveryService {
     });
   }
 
-  /** Renames a team folder on disk and its space (name + rootPath). Items keep their relative paths. */
-  renameTeam(id: string, rawName: string): Promise<SpaceRow> {
+  /**
+   * Renames a team folder on disk and its space (name + rootPath). Items keep their relative paths.
+   * `also` runs in the same transaction under the space lock, before the folder is touched (e.g.
+   * changing members): when it throws, nothing changes. It also runs when the name is already the new one.
+   */
+  renameTeam(id: string, rawName: string, also?: (tx: Tx) => Promise<void>): Promise<SpaceRow> {
     return this.serial(async () => {
       const row = await this.teamRow(id);
       if (row.status === 'ignored') throw new SyncError('invalid_request', 'the team folder was removed; restore it first');
       const name = this.checkName(rawName);
-      if (name === row.name) return row;
+      if (name === row.name) {
+        if (!also) return row;
+        return this.prisma.$transaction(async (tx) => {
+          await this.journal.lockSpace(tx, row.id);
+          await also(tx);
+          return tx.space.findUniqueOrThrow({ where: { id: row.id } });
+        }, TX_OPTS);
+      }
       const parent = path.dirname(row.rootPath);
       const root = path.join(parent, name);
       let renamed = false;
@@ -146,6 +157,7 @@ export class DiscoveryService {
           await this.lockDiscovery(tx);
           await this.journal.lockSpace(tx, row.id);
           await this.assertTeamNameFree(tx, parent, name, row);
+          await also?.(tx);
           try {
             await rename(row.rootPath, root);
           } catch (e) {

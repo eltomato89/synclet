@@ -194,21 +194,41 @@ describe('FilesService.copy', () => {
     await expect(files.copy(home, home, '00000000-0000-4000-8000-000000000000', null, { onConflict: 'fail' })).rejects.toBeInstanceOf(SyncError);
     await expect(files.copy(home, home, docs.id, '00000000-0000-4000-8000-000000000000', { onConflict: 'fail' })).rejects.toMatchObject({ code: 'not_found' });
   });
-  it('beforePublish runs once the temp tree is complete; a throwing hook leaves no temp tree and no rows', async () => {
+  it('publishes only once the temp tree is complete; a failure before that leaves no temp tree and no rows', async () => {
     const { docs } = await tree();
     const target = await files.createFolder(home, null, 'Target');
     let seen: string[] = [];
-    await files.copy(home, home, docs.id, target.id, {
-      onConflict: 'fail',
-      beforePublish: async () => {
-        const tmp = (await readdir(home.rootPath)).find((n) => n.startsWith('.synclet-tmp-'))!;
-        seen = [...(await readdir(path.join(home.rootPath, tmp))), ...(await readdir(path.join(home.rootPath, tmp, 'Sub')))].sort();
-      },
-    });
+    files.moveOps.afterCopy = async () => {
+      const tmp = (await readdir(home.rootPath)).find((n) => n.startsWith('.synclet-tmp-'))!;
+      seen = [...(await readdir(path.join(home.rootPath, tmp))), ...(await readdir(path.join(home.rootPath, tmp, 'Sub')))].sort();
+    };
+    await files.copy(home, home, docs.id, target.id, { onConflict: 'fail' });
     expect(seen).toEqual(['Sub', 'a.txt', 'b.txt']);
     const before = (await live(home.id)).length;
-    await expect(files.copy(home, home, docs.id, null, { onConflict: 'rename', beforePublish: async () => { throw new Error('boom'); } })).rejects.toThrow('boom');
+    files.moveOps.afterCopy = async () => { throw new Error('boom'); };
+    await expect(files.copy(home, home, docs.id, null, { onConflict: 'rename' })).rejects.toThrow('boom');
     expect((await readdir(home.rootPath)).filter((n) => n.startsWith('.synclet-tmp-'))).toEqual([]);
     expect((await live(home.id)).length).toBe(before);
+  });
+
+  it('replaces an item inside the copied folder: its content is part of the copy', async () => {
+    const { docs, sub } = await tree();
+    const old = await files.createFolder(home, sub.id, 'Docs');
+    await files.upload(home, old.id, 'old.txt', body('old'), {});
+    const copy = await files.copy(home, home, docs.id, sub.id, { onConflict: 'fail', replace: { itemId: old.id, by: alice.id } });
+    await files.pendingTrash();
+    expect((await ctx.prisma.trashEntry.findMany()).map((t) => t.itemId)).toEqual([old.id]);
+    const paths = (await live(home.id)).map((r) => r.path);
+    expect(paths).toContain('Docs/Sub/Docs/Sub/Docs/old.txt');
+    expect(paths).not.toContain('Docs/Sub/Docs/old.txt');
+    expect((await live(home.id)).filter((r) => r.parentId === copy.id).map((r) => r.name).sort()).toEqual(['Sub', 'a.txt']);
+  });
+
+  it('never replaces a folder that contains the source', async () => {
+    const { docs, sub } = await tree();
+    const inner = await files.createFolder(home, sub.id, 'Docs');
+    await expect(files.copy(home, home, inner.id, null, { onConflict: 'fail', replace: { itemId: docs.id, by: alice.id } })).rejects.toMatchObject({ code: 'name_conflict' });
+    expect(await ctx.prisma.trashEntry.count()).toBe(0);
+    expect((await readdir(home.rootPath)).sort()).toEqual(['Docs']);
   });
 });
