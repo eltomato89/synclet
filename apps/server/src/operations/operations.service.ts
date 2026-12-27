@@ -3,6 +3,7 @@ import { Prisma, type Item } from '@prisma/client';
 import type { CreateOperationRequest, ResolveOperationRequest, SyncOperation } from '@synclet/shared';
 import { lstat, statfs } from 'node:fs/promises';
 import { z } from 'zod';
+import { boundedArray } from '../common/bounded-array';
 import { UUID } from '../common/ids';
 import { InsufficientStorageError } from '../common/storage-errors';
 import { SyncError } from '../common/sync-error';
@@ -17,7 +18,7 @@ import { OperationsRunner } from './operations.runner';
 export const MAX_OPERATION_ITEMS = 10_000;
 export const CreateOperationBody = z.object({
   kind: z.enum(['copy', 'move', 'delete']),
-  itemIds: z.array(z.string()).min(1).max(MAX_OPERATION_ITEMS),
+  itemIds: boundedArray(z.string(), MAX_OPERATION_ITEMS, 1),
   targetId: z.string().optional(),
 });
 export const ResolveOperationBody = z.object({ action: z.enum(['replace', 'keepBoth', 'skip']), applyToAll: z.boolean() });
