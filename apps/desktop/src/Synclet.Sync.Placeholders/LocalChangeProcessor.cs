@@ -35,6 +35,8 @@ namespace Synclet.Sync.Placeholders;
 /// An upload the queue gave up (<see cref="IAccountActions.UploadFailed"/>) is forgotten, its claim released and
 /// reported (<see cref="LocalProblemCodes.UploadForbidden"/> for 403, else <see cref="LocalProblemCodes.UploadFailed"/>);
 /// the file stays as it is, and its next local change (or the startup scan) tries again.
+/// An item that cannot be read (access denied, a disk error) is not taken for a missing one: it is left alone, reported
+/// (<see cref="LocalProblemCodes.Unreadable"/>) and tried again after <see cref="RetryDelay"/>.
 /// </summary>
 /// <remarks>
 /// <b>Contract with the runtime:</b> <see cref="IAccountActions.UploadCompleted"/> is raised synchronously inside the
@@ -137,6 +139,8 @@ public sealed class LocalChangeProcessor : IDisposable
 
     /// <summary>Failed attempts after which a pending adoption is reported (<see cref="LocalProblemCodes.AdoptFailed"/>).</summary>
     internal const int AdoptReportAfter = 5;
+    /// <summary>Items that could not be read (<see cref="LocalProblemCodes.Unreadable"/>), reported and tried again.</summary>
+    private readonly HashSet<string> _unreadable = new(StringComparer.Ordinal);
     /// <summary>The newest sequence number in <see cref="_uploads"/> so far (written on the chain, read by <see cref="OnUploadFailed"/>).</summary>
     private long _lastSeq = long.MinValue;
 
@@ -243,7 +247,8 @@ public sealed class LocalChangeProcessor : IDisposable
 
     /// <summary>
     /// Compares disk and <see cref="LocalState"/> (at startup, after being offline): every stored entry and every
-    /// local item (not inside folders that were never populated) is evaluated in one round, right away.
+    /// local item (not inside folders that were never populated) is evaluated in one round, right away. Folders that
+    /// cannot be listed are skipped, reported and listed again later (<see cref="LocalProblemCodes.Unreadable"/>).
     /// </summary>
     /// <param name="afterStart">
     /// The app was not running: more than <see cref="MassDeleteLimit"/> missing items of a space are restored, not deleted
@@ -251,13 +256,20 @@ public sealed class LocalChangeProcessor : IDisposable
     /// </param>
     public Task ScanAsync(bool afterStart = true)
     {
+        var unlistable = new List<string>();
         var paths = _engine.Locked(() =>
         {
             var set = new HashSet<string>(StringComparer.Ordinal);
             CollectStored("", set);
-            CollectDisk("", set);
+            CollectDisk("", set, unlistable);
             return set;
         });
+        if (unlistable.Count > 0)
+            Enqueue(() =>
+            {
+                foreach (var folder in unlistable) Unreadable(folder);
+                return Task.CompletedTask;
+            });
         if (afterStart) RestoreMassDeletes(paths);
         lock (_gate) _touched.UnionWith(paths);
         return Kick();
@@ -266,7 +278,7 @@ public sealed class LocalChangeProcessor : IDisposable
     /// <summary>Takes the missing items of spaces that miss too many of them out of <paramref name="scan"/> and restores them.</summary>
     private void RestoreMassDeletes(HashSet<string> scan)
     {
-        var moved = _engine.Locked(() => scan.Select(p => MovedFrom(p) ?? ReplacedBy(p)).OfType<string>().ToHashSet(StringComparer.Ordinal));
+        var moved = _engine.Locked(() => scan.Select(p => Read(() => MovedFrom(p) ?? ReplacedBy(p), null)).OfType<string>().ToHashSet(StringComparer.Ordinal));
         var lost = _engine.Locked(() => _state.Children("")
             .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(IsLost).ToList()))
             .Where(space => space.Missing.Count > MassDeleteLimit).ToList());
@@ -285,7 +297,7 @@ public sealed class LocalChangeProcessor : IDisposable
 
         bool IsLost(StateEntry e)
         {
-            if (e.ItemId is null || moved.Contains(e.Path) || _fs.GetEntry(e.Path) is not null || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
+            if (e.ItemId is null || moved.Contains(e.Path) || !IsGone(e.Path) || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
             for (var p = e.Path; p.Length > 0; p = RelPath.Parent(p))
                 if (Witnessed(p) is not null) return false; // deleted since the start, by the user
             return true;
@@ -378,6 +390,7 @@ public sealed class LocalChangeProcessor : IDisposable
             touched.Add(to);
         }
         var round = new Round(touched, _time.GetUtcNow());
+        SkipUnreadable(round);
 
         // Before the renames: a replaced file no longer holds the name its replacement moves to.
         foreach (var path in round.Touched.ToList())
@@ -409,6 +422,68 @@ public sealed class LocalChangeProcessor : IDisposable
         if (round.WakeAt is { } wake) _wake.Change(Max(wake - _time.GetUtcNow(), TimeSpan.Zero), Timeout.InfiniteTimeSpan);
         else _wake.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
+
+    // ----- items that cannot be read -----
+
+    /// <summary>
+    /// "Cannot be read" is not "missing": such items (and what is below them) are left out of the round, neither deleted
+    /// nor uploaded, reported once and tried again.
+    /// </summary>
+    private void SkipUnreadable(Round round)
+    {
+        foreach (var path in round.Touched.ToList())
+        {
+            try
+            {
+                _engine.Locked(() => _fs.GetEntry(path) is { IsFolder: true } && _unreadable.Contains(path) ? _fs.GetChildren(path) : []);
+            }
+            catch (Exception e) when (IsUnreadable(e))
+            {
+                Unreadable(path, round);
+                continue;
+            }
+            if (!_unreadable.Remove(path)) continue;
+            Resolve(new LocalProblem(path, LocalProblemCodes.Unreadable));
+            // What is below was not evaluated while it could not be read.
+            var unlistable = new List<string>();
+            _engine.Locked(() =>
+            {
+                CollectStored(path, round.Touched);
+                if (_state.Get(path) is not { ItemId: not null, Populated: false }) CollectDisk(path, round.Touched, unlistable);
+                return 0;
+            });
+            foreach (var folder in unlistable) Unreadable(folder, round);
+        }
+        round.Touched.RemoveWhere(p => round.Held.Any(held => RelPath.IsSameOrDescendant(p, held)));
+    }
+
+    private void Unreadable(string path, Round? round = null)
+    {
+        // Below a folder that was reported already: the folder's retry covers it.
+        var covered = _unreadable.Any(u => u != path && RelPath.IsSameOrDescendant(path, u));
+        if (!covered && _unreadable.Add(path)) Report(path, LocalProblemCodes.Unreadable);
+        if (!covered) _recheck.Add(path);
+        round?.Held.Add(path);
+        if (round is not null) round.Wake(round.Now + RetryDelay);
+        else _wake.Change(RetryDelay, Timeout.InfiniteTimeSpan);
+    }
+
+    private static bool IsUnreadable(Exception e) => e is IOException or UnauthorizedAccessException;
+
+    private static T Read<T>(Func<T> read, T unreadable)
+    {
+        try
+        {
+            return read();
+        }
+        catch (Exception e) when (IsUnreadable(e))
+        {
+            return unreadable;
+        }
+    }
+
+    /// <summary>Is nothing at <paramref name="path"/>? False when it cannot be told.</summary>
+    private bool IsGone(string path) => Read(() => _fs.GetEntry(path) is null, false);
 
     // ----- 1. renames -----
 
@@ -491,6 +566,11 @@ public sealed class LocalChangeProcessor : IDisposable
     {
         var from = renames[index].From;
         var to = FinalTarget(renames, index);
+        if (_unreadable.Any(u => RelPath.IsSameOrDescendant(from, u) || RelPath.IsSameOrDescendant(to, u)))
+        {
+            Hold(renames[index], from, to, round); // no delete of the source either
+            return;
+        }
         var caseOnly = from != to && string.Equals(from, to, StringComparison.OrdinalIgnoreCase);
         var pendingReplace = false;
         var localOnlyMoved = false;
@@ -724,7 +804,7 @@ public sealed class LocalChangeProcessor : IDisposable
         // Queued uploads whose file went away (deleted, or a folder above it): forgotten, claims released.
         foreach (var u in _uploads.Where(u => !IsHeld(u.CurrentPath, round)
                      && round.Touched.Any(t => RelPath.IsSameOrDescendant(u.CurrentPath, t))
-                     && _fs.GetEntry(u.CurrentPath) is null).ToList())
+                     && IsGone(u.CurrentPath)).ToList())
         {
             Forget(u);
             if (u.Request.ItemId is null && _uploads.All(o => o.CurrentPath != u.CurrentPath)) ReleaseClaim(u.CurrentPath);
@@ -732,7 +812,7 @@ public sealed class LocalChangeProcessor : IDisposable
         // Failed adoptions whose file went away: the claim is released, the server item gets its placeholder.
         foreach (var a in _adoptions.Values.Where(a => !IsHeld(a.Path, round)
                      && round.Touched.Any(t => RelPath.IsSameOrDescendant(a.Path, t))
-                     && _engine.Locked(() => _fs.GetEntry(a.Path)) is null).ToList())
+                     && _engine.Locked(() => IsGone(a.Path))).ToList())
         {
             EndAdoption(a, release: true);
         }
@@ -1154,7 +1234,12 @@ public sealed class LocalChangeProcessor : IDisposable
         foreach (var a in _adoptions.Values.ToList())
         {
             if (IsHeld(a.Path, round)) continue;
-            var local = _engine.Locked(() => _fs.GetEntry(a.Path));
+            var (gone, local) = _engine.Locked(() => (IsGone(a.Path), Read(() => _fs.GetEntry(a.Path), null)));
+            if (local is null && !gone)
+            {
+                round.Wake(round.Now + RetryDelay); // cannot be read
+                continue;
+            }
             if (local is null)
             {
                 EndAdoption(a, release: !a.DeletedOnServer);
@@ -1206,7 +1291,8 @@ public sealed class LocalChangeProcessor : IDisposable
     {
         foreach (var a in _adoptions.Values.Where(a => a.ItemId == itemId && !a.DeletedOnServer).ToList())
         {
-            var local = _engine.Locked(() => _fs.GetEntry(a.Path));
+            var local = _engine.Locked(() => IsGone(a.Path) ? null
+                : Read(() => _fs.GetEntry(a.Path), new FileEntry(a.Path, false, a.Size, a.Mtime)));
             _adoptDue.Remove(itemId, out var due);
             if (due.Reported is { } reported) Resolve(new LocalProblem(reported, LocalProblemCodes.AdoptFailed));
             if (local is null)
@@ -1353,7 +1439,7 @@ public sealed class LocalChangeProcessor : IDisposable
             if (_state.GetByItem(result.Item.Id) is not null) return;
         }
         var path = match?.CurrentPath ?? mine.LastOrDefault()?.CurrentPath ?? key;
-        var local = _fs.GetEntry(path);
+        var local = Read(() => _fs.GetEntry(path), null);
         var known = match is not null && local is not null
             && local.ModifiedTicksUtc == match.Mtime && local.Size == match.Size;
         var (mtime, size) = known ? (match!.Mtime, match.Size) : (-1L, -1L);
@@ -1483,14 +1569,25 @@ public sealed class LocalChangeProcessor : IDisposable
         }
     }
 
-    private void CollectDisk(string folder, HashSet<string> into)
+    /// <param name="unlistable">Receives the folders that cannot be listed (skipped).</param>
+    private void CollectDisk(string folder, HashSet<string> into, List<string> unlistable)
     {
-        foreach (var d in _fs.GetChildren(folder))
+        IReadOnlyList<FileEntry> children;
+        try
+        {
+            children = _fs.GetChildren(folder);
+        }
+        catch (Exception e) when (IsUnreadable(e))
+        {
+            unlistable.Add(folder);
+            return;
+        }
+        foreach (var d in children)
         {
             if (IgnoreRules.IsIgnored(RelPath.Name(d.Path))) continue;
             into.Add(d.Path);
             // A folder that was never populated holds nothing local; enumerating it would ask for its placeholders.
-            if (d.IsFolder && _state.Get(d.Path) is not { ItemId: not null, Populated: false }) CollectDisk(d.Path, into);
+            if (d.IsFolder && _state.Get(d.Path) is not { ItemId: not null, Populated: false }) CollectDisk(d.Path, into, unlistable);
         }
     }
 

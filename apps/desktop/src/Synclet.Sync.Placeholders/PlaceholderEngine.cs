@@ -158,30 +158,32 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var id in _state.Retries())
         {
             if (_state.GetByItem(id) is not { } entry || IsAsideName(entry.LocalName)) continue;
-            var parent = RelPath.Parent(entry.Path);
-            var prefix = AsidePrefix + Tag(id);
-            var aside = _fs.GetChildren(parent).FirstOrDefault(c =>
-            {
-                var name = RelPath.Name(c.Path);
-                return c.IsFolder == entry.IsFolder && (name == prefix
-                    || (name.StartsWith(prefix + "-", StringComparison.Ordinal) && name[(prefix.Length + 1)..].All(char.IsAsciiDigit)));
-            });
-            if (aside is null || _state.Get(aside.Path) is not null) continue;
-            Guard(id, batch, () =>
-            {
-                // Taken meanwhile (e.g. a new file of the user's) or by another entry: it stays aside.
-                var key = NameKey.Of(entry.LocalName);
-                var free = !_fs.GetChildren(parent).Any(c => NameKey.Of(RelPath.Name(c.Path)) == key)
-                    && !_state.Children(parent).Any(o => o.Path != entry.Path && NameKey.Of(o.LocalName) == key);
-                if (free)
-                {
-                    _ph.Move(aside.Path, entry.Path);
-                    return;
-                }
-                _state.Rebase(entry.Path, aside.Path);
-                _state.Upsert(_state.Get(aside.Path)! with { LocalName = RelPath.Name(aside.Path) });
-            });
+            Guard(id, batch, () => RecoverAside(id, entry));
         }
+    }
+
+    private void RecoverAside(string id, StateEntry entry)
+    {
+        var parent = RelPath.Parent(entry.Path);
+        var prefix = AsidePrefix + Tag(id);
+        var aside = _fs.GetChildren(parent).FirstOrDefault(c =>
+        {
+            var name = RelPath.Name(c.Path);
+            return c.IsFolder == entry.IsFolder && (name == prefix
+                || (name.StartsWith(prefix + "-", StringComparison.Ordinal) && name[(prefix.Length + 1)..].All(char.IsAsciiDigit)));
+        });
+        if (aside is null || _state.Get(aside.Path) is not null) return;
+        // Taken meanwhile (e.g. a new file of the user's) or by another entry: it stays aside.
+        var key = NameKey.Of(entry.LocalName);
+        var free = !_fs.GetChildren(parent).Any(c => NameKey.Of(RelPath.Name(c.Path)) == key)
+            && !_state.Children(parent).Any(o => o.Path != entry.Path && NameKey.Of(o.LocalName) == key);
+        if (free)
+        {
+            _ph.Move(aside.Path, entry.Path);
+            return;
+        }
+        _state.Rebase(entry.Path, aside.Path);
+        _state.Upsert(_state.Get(aside.Path)! with { LocalName = RelPath.Name(aside.Path) });
     }
 
     /// <summary>
@@ -302,7 +304,14 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var id in itemIds)
         {
             if (!_state.IsUnconfirmed(id)) continue;
-            if (_state.GetByItem(id) is { } entry && _fs.GetEntry(entry.Path) is null) _state.Remove(entry.Path);
+            try
+            {
+                if (_state.GetByItem(id) is { } entry && _fs.GetEntry(entry.Path) is null) _state.Remove(entry.Path);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                // Cannot be read: it counts as there.
+            }
             _state.Confirm(id);
         }
         if (_state.GetByItem(folderId) is { IsFolder: true } folder) _state.SetPopulated(folder.Path, false);

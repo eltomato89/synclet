@@ -40,4 +40,31 @@ public sealed class WindowsFileSystemTests : IDisposable
         Assert.False(fs.HasLinks(""));
         Assert.NotNull(fs.GetEntry("Docs/a.txt"));
     }
+
+    [Fact]
+    public void Item_that_cannot_be_read_is_not_missing()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "needs Windows access rights");
+        var docs = Path.Combine(Root, "Docs");
+        Directory.CreateDirectory(docs);
+        File.WriteAllText(Path.Combine(docs, "a.txt"), "ours");
+        var fs = new WindowsFileSystem(Root);
+        var user = Environment.UserName;
+        // Neither the attributes of the file nor the listing of its folder can be read.
+        Reader.Run($"icacls '{Path.Combine(docs, "a.txt")}' /deny '{user}:(RA)'; icacls '{docs}' /deny '{user}:(RD)'");
+        try
+        {
+            Assert.ThrowsAny<Exception>(() => fs.GetEntry("Docs/a.txt"));
+            Assert.ThrowsAny<Exception>(() => fs.GetChildren("Docs"));
+            Assert.NotNull(fs.GetEntry("Docs"));
+        }
+        finally
+        {
+            Reader.Run($"icacls '{docs}' /remove:d '{user}'; icacls '{Path.Combine(docs, "a.txt")}' /remove:d '{user}'");
+        }
+        Assert.NotNull(fs.GetEntry("Docs/a.txt"));
+        Assert.Null(fs.GetEntry("Docs/missing.txt"));
+        Assert.Null(fs.GetEntry("Docs/missing/a.txt"));
+        Assert.Empty(fs.GetChildren("Docs/missing"));
+    }
 }
