@@ -1,6 +1,8 @@
-import { act, cleanup, render, screen, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { Toaster } from '@/components/ui/sonner';
+import { ThemeProvider } from '@/lib/theme';
 import { markSpaceUnavailable } from '@/features/spaces/useSpaces';
 import * as apiMod from '@/lib/api';
 import i18n from '@/lib/i18n';
@@ -8,8 +10,9 @@ import { testQueryClient } from '@/test/query';
 import { EXT, SPACES, TEAM } from '@/test/spaces';
 import { Sidebar } from './Sidebar';
 
+const logout = vi.hoisted(() => vi.fn(async () => {}));
 vi.mock('@/lib/auth', () => ({
-  useAuth: () => ({ user: { id: 'u1', username: 'kim', displayName: 'Kim', email: null, role: 'user' }, logout: async () => {} }),
+  useAuth: () => ({ user: { id: 'u1', username: 'kim', displayName: 'Kim', email: null, role: 'user' }, logout }),
 }));
 
 beforeAll(async () => { await i18n.changeLanguage('en'); });
@@ -74,4 +77,19 @@ it('has no spaces section when the account has only the personal space', async (
   renderAt('/files');
   await screen.findByText(/used/);
   expect(screen.queryByRole('navigation', { name: 'Spaces' })).toBeNull();
+});
+
+it('stays signed in and offers a retry when signing out fails', async () => {
+  const Where = () => <p>at {useLocation().pathname}</p>;
+  const q = testQueryClient();
+  render(<ThemeProvider><q.wrapper><MemoryRouter initialEntries={['/recent']}><Sidebar /><Where /></MemoryRouter><Toaster /></q.wrapper></ThemeProvider>);
+  logout.mockRejectedValueOnce(new apiMod.ApiError(503, 'server_error', 'x'));
+  fireEvent.keyDown(screen.getByRole('button', { name: /Kim/ }), { key: 'Enter' });
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Sign out' }));
+  expect(await screen.findByText('Sign-out failed. You are still signed in.')).toBeInTheDocument();
+  expect(screen.getByText('at /recent')).toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByText('at /login')).toBeInTheDocument();
+  expect(logout).toHaveBeenCalledTimes(2);
 });

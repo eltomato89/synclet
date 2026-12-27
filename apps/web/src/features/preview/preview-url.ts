@@ -66,5 +66,5 @@ export function thumbnailUrlFor(item: Pick<SyncItem, 'id' | 'etag'> & Partial<Pi
   return `/api/sync/v1/items/${encodeURIComponent(item.id)}/thumbnail?size=${size}${folder ? '&composite=1' : ''}&v=${encodeURIComponent(v)}&dt=${encodeURIComponent(token)}`;
 }
 
-/** For tests. */
+/** Forgets all tokens (the session ended). */
 export function clearPreviewTokens() { cache.clear(); }

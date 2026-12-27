@@ -16,7 +16,7 @@ import { NotFoundPage } from '@/pages/NotFoundPage';
 import { SetupPage } from '@/pages/SetupPage';
 
 export function RequireAuth() {
-  const { status } = useAuth();
+  const { status, user } = useAuth();
   const location = useLocation();
   if (status === 'loading') return <FullPageSpinner />;
   if (status === 'error') return <ConnectionError />;
@@ -25,7 +25,8 @@ export function RequireAuth() {
     const next = location.pathname + location.search;
     return <Navigate to={`/login?next=${encodeURIComponent(next)}`} replace />;
   }
-  return <Outlet />;
+  // Another user may sign in from a second tab: start over instead of showing the previous one's state.
+  return <Outlet key={user?.id} />;
 }
 
 /**

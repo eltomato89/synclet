@@ -99,8 +99,8 @@ export function tokenExpiry(token: string | null): number | null {
 }
 
 /**
- * Forgets every stored tus upload (fingerprint → upload URL, file name). Called on logout: on a
- * shared machine the next user must not see the previous user's file names in localStorage.
+ * Forgets every stored tus upload (fingerprint → upload URL, file name). Called when a session ends:
+ * on a shared machine the next user must not see the previous user's file names in localStorage.
  */
 export function clearUploadFingerprints(): void {
   try {
@@ -116,7 +116,7 @@ export function clearUploadFingerprints(): void {
 /**
  * Thrown from `onBeforeRequest` when there is no usable session, so the request is never sent.
  * Sending it would end in a 401, and a HEAD answered 401 makes tus-js-client forget the stored
- * upload: the task fails instead, and Retry (after a re-login) resumes from the server offset.
+ * upload: the task fails instead, and Retry resumes from the server offset.
  */
 export class SessionUnavailableError extends Error {
   constructor(readonly code: 'unauthorized' | 'network') { super(`session unavailable (${code})`); }
@@ -185,6 +185,16 @@ export class UploadQueue {
     this.tasks = this.tasks.filter((t) => t.groupId !== id);
     this.groups = this.groups.filter((g) => g.id !== id);
     this.pump();
+  }
+
+  /** Removes everything; uploads in flight are aborted and folder uploads stop. */
+  reset() {
+    for (const abort of this.aborts.values()) abort();
+    this.aborts.clear();
+    this.tasks = [];
+    this.groups = [];
+    this.maxBytes = 0;
+    this.emit();
   }
 
   retry(id: number) {
@@ -486,6 +496,9 @@ export function getUploadQueue(onDone: (parentId: string) => void): UploadQueue 
   queue ??= new UploadQueue(getAccessToken, onDone, refreshSession);
   return queue;
 }
+
+/** Cancels and forgets all uploads of this tab (the session ended). */
+export function resetUploads(): void { queue?.reset(); }
 
 export function useUploads(q: UploadQueue) {
   return useSyncExternalStore(q.subscribe, () => q.snapshot());

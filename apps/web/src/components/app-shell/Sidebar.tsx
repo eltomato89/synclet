@@ -1,8 +1,9 @@
 import type { SyncAccount } from '@synclet/shared';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { ChevronsUpDown, Clock, Folder, Lock, LogOut, Share2, ShieldCheck, Trash2, type LucideIcon } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Link, NavLink, useNavigate } from 'react-router';
+import { toast } from 'sonner';
 import { Wordmark } from '@/components/brand/Logo';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
@@ -165,12 +166,20 @@ function StorageMeter() {
 function UserMenu() {
   const { t } = useTranslation();
   const { user, logout } = useAuth();
-  const queryClient = useQueryClient();
   const navigate = useNavigate();
   if (!user) return null;
   const onLogout = async () => {
-    await logout();
-    queryClient.clear();
+    try {
+      await logout();
+    } catch {
+      // The refresh cookie is still valid: showing the login page would only pretend to be signed out.
+      toast.error(t('shell.logoutFailed'), {
+        id: 'logout-failed', duration: Infinity, closeButton: true,
+        action: { label: t('common.retry'), onClick: () => void onLogout() },
+      });
+      return;
+    }
+    toast.dismiss('logout-failed');
     navigate('/login', { replace: true });
   };
   return (

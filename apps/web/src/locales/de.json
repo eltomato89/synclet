@@ -51,6 +51,7 @@
     "storageOf": "{{used}} von {{quota}} belegt",
     "storage": "Speicher",
     "logout": "Abmelden",
+    "logoutFailed": "Abmelden fehlgeschlagen. Du bist noch angemeldet.",
     "theme": "Design",
     "themeSystem": "System",
     "themeLight": "Hell",

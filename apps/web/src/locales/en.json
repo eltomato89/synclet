@@ -51,6 +51,7 @@
     "storageOf": "{{used}} of {{quota}} used",
     "storage": "Storage",
     "logout": "Sign out",
+    "logoutFailed": "Sign-out failed. You are still signed in.",
     "theme": "Theme",
     "themeSystem": "System",
     "themeLight": "Light",

@@ -85,6 +85,19 @@ async function refresh(): Promise<boolean> {
   return refreshing;
 }
 
+/** An unanswered sign-out counts as failed after this time. */
+const LOGOUT_TIMEOUT_MS = 15_000;
+
+/**
+ * Ends the session on the server; only the server can revoke and clear the httpOnly refresh cookie.
+ * Runs after a refresh in progress (here or in another tab), which would replace that cookie.
+ * Rejects when the server did not confirm: the session is then still valid.
+ */
+export async function endSession(): Promise<void> {
+  await refreshing?.catch(() => { /* transient: the sign-out request finds out itself */ });
+  await withRefreshLock(() => api('/auth/logout', { method: 'POST', signal: AbortSignal.timeout(LOGOUT_TIMEOUT_MS) }));
+}
+
 /** The refresh request itself; the caller holds the refresh lock. */
 async function requestRefresh(): Promise<boolean> {
   let res: Response;
