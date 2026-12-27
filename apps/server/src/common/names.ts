@@ -24,6 +24,7 @@ export function isIgnored(name: string): boolean {
   return IGNORED_EXACT.has(name) || IGNORED_PATTERNS.some((p) => p.test(name));
 }
 
+/** `id`: 16 lower-case hex digits (randomBytes(8)); the startup cleanup recognises only these. */
 export function tempName(id: string): string {
   return `${TEMP_PREFIX}${id}`;
 }
@@ -32,8 +33,9 @@ export function trashStagingName(trashId: string): string {
   return `${TRASH_STAGING_PREFIX}${trashId.replace(/-/g, '')}`;
 }
 
+/** A name the server itself gave a temp entry, unlike the wider reserved pattern in IGNORED_PATTERNS. */
 export function isTempName(name: string): boolean {
-  return /^\.synclet-tmp-[A-Za-z0-9]+$/.test(name);
+  return /^\.synclet-tmp-[0-9a-f]{16}$/.test(name);
 }
 
 export function validateName(name: string): NameError | null {

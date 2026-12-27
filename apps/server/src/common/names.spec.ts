@@ -35,7 +35,8 @@ describe('names', () => {
       expect(isIgnored(n)).toBe(true);
     }
     expect(isIgnored('notes.txt')).toBe(false);
-    expect(isTempName(tempName('k3j4'))).toBe(true);
+    expect(isTempName(tempName('0a1b2c3d4e5f6a7b'))).toBe(true);
+    for (const n of ['.synclet-tmp-1a2b', '.synclet-tmp-0A1B2C3D4E5F6A7B', '.synclet-tmp-0a1b2c3d4e5f6a7b8']) expect(isTempName(n)).toBe(false);
   });
 
   it('ignores trash staging names (and never treats them as temp files)', () => {

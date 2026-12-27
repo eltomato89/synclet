@@ -124,7 +124,8 @@ export class SchedulerService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /**
-   * Removes `.synclet-tmp-*` files and directories left by crashes; at boot nothing is in flight,
+   * Removes `.synclet-tmp-<16 hex digits>` files and directories left by crashes (other names with
+   * that prefix are not from the server and stay); at boot nothing is in flight,
    * so no age gate applies. Personal spaces are swept at any depth. Team folders and external
    * storages (possibly huge network mounts) only at their top level, where uploads and moves
    * between spaces keep their temp entries; the deep sweep of those runs after the server listens

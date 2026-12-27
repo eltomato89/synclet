@@ -20,12 +20,12 @@ The `worker` service runs the same image in the worker role (`SYNCLET_ROLE=worke
 
 ### What Synclet may write into your folder
 
-Besides the files you upload, rename, move or delete through Synclet, only two kinds of short-lived entries ever appear in a user folder:
+Besides the files you upload, rename, move or delete through Synclet, only two kinds of short-lived entries ever appear in a user folder, a team folder or an external storage:
 
-- `.synclet-tmp-<id>`: an upload or replacement in progress. It is renamed onto the final name when complete. Leftovers from a crash are removed at the next start.
+- `.synclet-tmp-<id>`: an upload, replacement, copy, move or trash restore in progress, usually directly in the top folder, for some of them in the target folder. It is renamed onto the final name when complete. Leftovers from a crash are removed after the next start, at any depth.
 - `.synclet-trash-<id>`: an item you just deleted, while it is being moved into the trash in `SYNCLET_META`. It disappears when the move finishes. If the move fails (for example because `SYNCLET_META` is full), the server repeats it with growing pauses (10 minutes up to a day); until then the item can still be restored or deleted for good. After a crash, the next start completes the move (or puts the item back if the delete never committed).
 
-Both are ignored by the indexer and never synced. These names are reserved: you cannot create files or folders with these prefixes through the app or the sync API. A file you create yourself on the host named `.synclet-tmp-<letters/digits>` directly in a user folder is treated as a crash leftover and removed at startup.
+Both are ignored by the indexer and never synced. These names are reserved: you cannot create files or folders with these prefixes through the app or the sync API. If you create an entry with such a name yourself on the host, it is not synced. The cleanup removes only names the server generates (`.synclet-tmp-` followed by exactly 16 digits `0-9a-f`), so never use that form for your own files.
 
 Other names are never indexed or synced either: `.DS_Store`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, `.localized`, `Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`, `@eaDir`, `#recycle`, `lost+found`, AppleDouble files (`._*`), Office lock and temp files (`~$*`, `~WRL*.tmp`, `.~lock.*#`). Symlinks are never followed, including a user folder that is itself a symlink.
 
