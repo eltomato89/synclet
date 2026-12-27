@@ -1,7 +1,7 @@
 import SwiftUI
 import SyncletKit
 
-/// "Sync Problems": what went wrong with changes made in the Files app, newest first.
+/// "Sync Problems": what went wrong with changes made in the Files app and with shared files, newest first.
 struct ProblemsView: View {
     let problems: ProblemsModel
     let accountKey: String
@@ -33,7 +33,7 @@ struct ProblemsView: View {
         .overlay {
             if entries.isEmpty {
                 ContentUnavailableView("No Problems", systemImage: "checkmark.circle",
-                                       description: Text("If a change made in the Files app can’t be synced, it appears here."))
+                                       description: Text("If a change made in the Files app or a shared file can’t be synced, it appears here."))
             }
         }
         .navigationTitle("Sync Problems")

@@ -21,6 +21,16 @@
         }
       }
     },
+    "%lld of %lld added." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$lld von %2$lld hinzugefügt."
+          }
+        }
+      }
+    },
     "%lld selected" : {
       "localizations" : {
         "de" : {
@@ -461,12 +471,12 @@
         }
       }
     },
-    "If a change made in the Files app can’t be synced, it appears here." : {
+    "If a change made in the Files app or a shared file can’t be synced, it appears here." : {
       "localizations" : {
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Wenn eine Änderung aus der Dateien-App nicht übertragen werden kann, erscheint sie hier."
+            "value" : "Wenn eine Änderung aus der Dateien-App oder eine geteilte Datei nicht übertragen werden kann, erscheint sie hier."
           }
         }
       }
