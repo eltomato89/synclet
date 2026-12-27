@@ -286,11 +286,12 @@ public final class TransferEngine: Sendable {
         return storedParent == parent && storedPolicy == policy
     }
 
-    /// PATCH loop from `offset` to the end. Returns the published item.
+    /// PATCH loop from `offset` to the end. Returns the published item. Each chunk is sent
+    /// from a temporary file, so that several running uploads fit into the memory of an extension.
     private func sendChunks(file: URL, info: FileInfo, url: URL, offset start: Int64, key: String,
                             target: TusUploadMetadata, hash: LazyHash, progress: Progress?) async throws -> Completion {
-        let handle = try FileHandle(forReadingFrom: file)
-        defer { try? handle.close() }
+        let chunk = try stateStore.newChunkFile()
+        defer { try? FileManager.default.removeItem(at: chunk) }
         var offset = start
         var busy = 0
         var mismatches = 0
@@ -304,13 +305,10 @@ public final class TransferEngine: Sendable {
                 stateStore.remove(key: key)
                 throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The file changed during the upload."])
             }
-            let count = Int(min(Int64(tus.chunkSize), info.size - offset))
-            try handle.seek(toOffset: UInt64(offset))
-            let chunk = count > 0 ? (try handle.read(upToCount: count) ?? Data()) : Data()
-            guard chunk.count == count else { throw CocoaError(.fileReadUnknown) }
+            try FileBlocks.copy(file, offset: offset, length: max(0, min(Int64(tus.chunkSize), info.size - offset)), to: chunk)
 
             do {
-                switch try await tusCall({ try await tus.patch(url, offset: offset, chunk: chunk) }) {
+                switch try await tusCall({ try await tus.patch(url, offset: offset, chunkFile: chunk) }) {
                 case .completed(let item, let fromResponse):
                     return Completion(item: item, fromResponse: fromResponse, matched: false)
                 case .offset(let next):
@@ -506,8 +504,7 @@ public final class TransferEngine: Sendable {
         defer { try? handle.close() }
         var hasher = SHA256()
         var blocks = 0
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
+        while try FileBlocks.next(handle, { hasher.update(data: $0) }) {
             blocks += 1
             if blocks % 16 == 0 {
                 try Task.checkCancellation()
@@ -522,9 +519,7 @@ public final class TransferEngine: Sendable {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
+        while try FileBlocks.next(handle, { hasher.update(data: $0) }) {}
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

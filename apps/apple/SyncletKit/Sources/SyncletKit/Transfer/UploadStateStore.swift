@@ -84,11 +84,23 @@ public final class UploadStateStore: Sendable {
         try? FileManager.default.removeItem(at: file(key))
     }
 
-    /// Drops all expired or unreadable entries.
+    /// Path for the chunk being sent; the caller removes the file.
+    func newChunkFile() throws -> URL {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appending(path: "\(UUID().uuidString).chunk")
+    }
+
+    /// Drops all expired or unreadable entries, and chunk files of a killed process.
     public func purgeExpired() {
-        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
         for url in files where url.pathExtension == "json" {
             _ = load(key: url.deletingPathExtension().lastPathComponent)
+        }
+        // Another engine may be sending a recent one.
+        for url in files where url.pathExtension == "chunk" {
+            guard let written = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                  now().timeIntervalSince(written) >= Self.maxAge else { continue }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 }

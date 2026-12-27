@@ -489,9 +489,7 @@ public final class SyncAPIClient: Sendable {
         try handle.seekToEnd()
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
-        while let chunk = try input.read(upToCount: 1 << 20), !chunk.isEmpty {
-            try handle.write(contentsOf: chunk)
-        }
+        while try FileBlocks.next(input, { try handle.write(contentsOf: $0) }) {}
     }
 
     /// `"v3"` for `v3`; `*` and already quoted values stay as they are.

@@ -66,7 +66,7 @@ final class TusUploaderTests: XCTestCase {
         guard case .created(let url) = try await tus.create(length: 6, metadata: TusUploadMetadata(name: "a.txt", parentId: "root")) else {
             return XCTFail("created expected")
         }
-        let first = try await tus.patch(url, offset: 0, chunk: Data("abc".utf8))
+        let first = try await tus.patch(url, offset: 0, chunkFile: chunk(Data("abc".utf8)))
         XCTAssertEqual(first, .offset(3))
         let patch = try XCTUnwrap(server.tusRequests.last)
         XCTAssertEqual(patch.header("Content-Type"), "application/offset+octet-stream")
@@ -76,7 +76,7 @@ final class TusUploaderTests: XCTestCase {
         XCTAssertEqual(head.length, 6)
         // Wrong offset → 409 (plain text) as .http(409).
         await assertThrows(.http(status: 409, code: nil, message: nil)) {
-            _ = try await tus.patch(url, offset: 1, chunk: Data("x".utf8))
+            _ = try await tus.patch(url, offset: 1, chunkFile: chunk(Data("x".utf8)))
         }
         try await tus.terminate(url)
         await assertThrows(.notFound) { _ = try await tus.head(url) }
@@ -89,7 +89,7 @@ final class TusUploaderTests: XCTestCase {
         guard case .created(let url) = try await tus.create(length: 3, metadata: TusUploadMetadata(name: "a.txt", parentId: "d_9")) else {
             return XCTFail("created expected")
         }
-        guard case .completed(let item, let fromResponse) = try await tus.patch(url, offset: 0, chunk: Data("abc".utf8)) else {
+        guard case .completed(let item, let fromResponse) = try await tus.patch(url, offset: 0, chunkFile: chunk(Data("abc".utf8))) else {
             return XCTFail("completed expected")
         }
         XCTAssertTrue(fromResponse)
@@ -109,7 +109,7 @@ final class TusUploaderTests: XCTestCase {
         }
         let tus = TusUploader(api: FakeServerProtocol.client())
         let result = try await tus.patch(URL(string: "https://synclet.example.test/api/sync/v1/uploads/u1")!,
-                                         offset: 0, chunk: Data("x".utf8))
+                                         offset: 0, chunkFile: chunk(Data("x".utf8)))
         guard case .completed(let item, let fromResponse) = result else { return XCTFail("completed expected") }
         XCTAssertFalse(fromResponse, "fetched via X-Synclet-Item, not the completion body")
         XCTAssertEqual(item.id, "f_7")
@@ -131,7 +131,14 @@ final class TusUploaderTests: XCTestCase {
         let tus = TusUploader(api: FakeServerProtocol.client())
         await assertThrows(.insufficientStorage(message: "insufficient_storage")) {
             _ = try await tus.patch(URL(string: "https://synclet.example.test/api/sync/v1/uploads/u1")!,
-                                    offset: 0, chunk: Data("x".utf8))
+                                    offset: 0, chunkFile: chunk(Data("x".utf8)))
         }
+    }
+
+    private func chunk(_ data: Data) throws -> URL {
+        let url = Fixtures.tempDirectory().appendingPathExtension("chunk")
+        try data.write(to: url)
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return url
     }
 }
