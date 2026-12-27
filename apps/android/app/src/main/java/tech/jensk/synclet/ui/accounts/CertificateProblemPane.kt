@@ -17,6 +17,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -61,7 +62,10 @@ fun CertificateProblemPane(graph: AppGraph, content: @Composable () -> Unit) {
 /** The question about the refused certificate of [account]; nothing when there is none (any more). */
 @Composable
 fun CertificateReview(graph: AppGraph, account: Account?, onClose: () -> Unit) {
-    val certificate = account?.certificateProblem ?: return
+    val reported = account?.certificateProblem ?: return
+    // Stays what the user compares, even when the server shows yet another one meanwhile; accepting is then ignored
+    // (AccountRepository.acceptCertificate) and the banner leads to the current one.
+    val certificate = remember(account.key) { reported }
     CertificateDialog(certificate, account.pinnedCertificate, changed = true, onDecline = onClose, onAccept = {
         onClose()
         graph.scope.launch {

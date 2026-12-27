@@ -188,8 +188,14 @@ class LoginViewModelTest {
             tls.enqueue(MockResponse().setBody("""{"accessToken":"jwt","refreshToken":"syr_x","user":{"id":"u1","username":"jens","displayName":"Jens","role":"admin"}}"""))
             tls.enqueue(MockResponse().setResponseCode(201).setBody("""{"device":$deviceJson,"token":"syd_new","account":$accountJson}"""))
             tls.enqueue(MockResponse().setBody(accountJson)); tls.enqueue(MockResponse().setResponseCode(204))
-            viewModel().complete("synclet://oauth?code=c1&state=${pending.state}")
-            assertEquals(sha256, withTimeout(5_000) { accounts.accounts.first { it.isNotEmpty() } }.single().pinnedCertificate)
+            val completing = viewModel()
+            completing.complete("synclet://oauth?code=c1&state=${pending.state}")
+            // Until done, not just until the account is stored: the login session is ended after that.
+            val state = withTimeout(5_000) { completing.state.first { it.done != null || it.error != null } }
+            assertEquals(sha256, state.done?.pinnedCertificate)
+            assertEquals(sha256, accounts.accounts.value.single().pinnedCertificate)
+            assertEquals(listOf("/api/auth/app/token", "/api/sync/v1/devices", "/api/sync/v1/account", "/api/auth/logout"),
+                List(4) { tls.takeRequest().path })
 
             // Signing in again to this account does not ask again; to another account of the server it does.
             tls.enqueue(MockResponse().setBody("{}")); tls.enqueue(MockResponse().setResponseCode(404))
