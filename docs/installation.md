@@ -2,6 +2,22 @@
 
 The short version is in the [README](../README.md#get-started). The details:
 
+## Requirements
+
+A 64-bit Linux machine or NAS (amd64 or arm64) with Docker and Docker Compose. The values are for Synclet alone; add what else runs on the machine.
+
+| | Minimum | Recommended | Recommended with Office |
+|---|---|---|---|
+| **Processor** | 2 cores | 4 cores | 4 cores |
+| **Memory** | 2 GB | 4 GB | 8 GB |
+| **Disk space**, besides your files | 10 GB | 20 GB | 30 GB |
+
+These are guide values, not hard limits. What they depend on:
+
+- **Memory:** idle, Synclet without Office takes about 250 MB. Creating previews takes the most: with 4K videos and 48-megapixel photos we measured about 1 GB for the whole stack. [`SYNCLET_WORKER_CONCURRENCY=1`](configuration.md) lowers that on small machines.
+- **Office** needs about 4 GB of free memory on top; see [Office](office.md#office-euro-office-editing). Without Office you do not need to plan for it.
+- **Disk space:** the images take about 2.5 GB, with Office about 5 GB more, and during an update the old and new ones exist side by side. The database takes 1 to 2 GB for 500,000 files. Previews, the trash and file versions are in `SYNCLET_META` and grow with your files; if you delete or change many large files, plan more.
+
 ## Updating
 
 Image tags: `X.Y.Z` (a release), `X.Y` (the newest patch release of that line), `latest` (the newest release) and `edge` (the latest image build from `main`, untested). Set `SYNCLET_VERSION` in `.env` to the version you want (recommended: a pinned release instead of `latest`), then:
@@ -17,7 +33,14 @@ The server migrates the database on start. Downgrading after a migration is not 
 
 ## Backup
 
-Back up three things together: your files (`SYNCLET_DATA`, team folders), `SYNCLET_META`, and the database (`docker compose exec postgres pg_dump -U synclet synclet`).
+Back up these together, in this order:
+
+1. The database: `docker compose exec -T postgres pg_dump -U synclet synclet > synclet.sql`
+2. `SYNCLET_META`, including the file `secret.key`
+3. Your files: `SYNCLET_DATA`, the team folders and any external storage
+4. `compose.yml` and `.env`. The `.env` file contains passwords, so keep it safe.
+
+**A database backup without `secret.key` is not enough:** the server does not start with it (see below).
 
 The secret that signs logins and encrypts share links and the single sign-on client secret is stored in the database only in encrypted form. Its key is the file `secret.key` in `SYNCLET_META` (or `SYNCLET_SECRET_KEY`, if you set it). A database backup alone therefore reveals none of these, but it also cannot be used without the key. If you store backups in different places, keep the key apart from the database dump. Database backups from versions before this change still contain the secret in plain text; keep them safe or delete them.
 
@@ -28,6 +51,36 @@ docker compose exec postgres psql -U synclet synclet -c 'UPDATE "ServerConfig" S
 ```
 
 Files, accounts, signed-in browsers and devices, and existing share links keep working. The OIDC client secret has to be entered again, and the address of an existing share link can only be shown after it has been renewed. This signs nobody out; to do that, revoke the sessions and devices of each user in the [admin area](admin.md).
+
+## Restore
+
+On a new machine, or on the same one after a loss:
+
+1. Put `compose.yml` and `.env` back into one folder. `SYNCLET_VERSION` must be the version the backup was made with, or a newer one. Check that the folder paths, `PUID` and `PGID` in `.env` are right for this machine.
+2. If Synclet is still running there, stop it: `docker compose stop server worker`.
+3. Copy your files, the team folders and `SYNCLET_META` back to the paths in `.env`. They must belong to `PUID:PGID`. **Do this before you start the server:** it takes files that are missing at the start for deleted.
+4. Start only the database:
+
+   ```bash
+   docker compose up -d --wait postgres
+   ```
+
+   If it already contains Synclet data, empty it. **This deletes the current database**, so be sure that your backup is good:
+
+   ```bash
+   docker compose exec -T postgres dropdb -U synclet synclet
+   docker compose exec -T postgres createdb -U synclet synclet
+   ```
+5. Load the backup, then start everything:
+
+   ```bash
+   docker compose exec -T postgres psql -U synclet -d synclet -v ON_ERROR_STOP=1 -1 < synclet.sql
+   docker compose up -d
+   ```
+
+Accounts, share links and connected devices then work as before. If the server does not start, `docker compose logs server` says why; for a missing key see [Backup](#backup).
+
+**Connected apps follow the restored server.** Files that were added or changed after the backup are missing there, and the apps may remove or replace their local copies when they connect. If a device still has such files, disconnect it from the network before you start the restored server, and copy the files to a folder outside Synclet first.
 
 ## Building from source
 
