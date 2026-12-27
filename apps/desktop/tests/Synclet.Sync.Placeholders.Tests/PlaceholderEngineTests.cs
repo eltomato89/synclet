@@ -732,6 +732,19 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Suffixed_name_with_a_long_extension_stays_within_the_limit()
+    {
+        var name = "a." + new string('x', 250);
+        Add(File("first", Root, name));
+        Add(File("zz-abcdef", Root, name.ToUpperInvariant()));
+        Start();
+
+        var local = _state.GetByItem("zz-abcdef")!.LocalName;
+        Assert.InRange(local.Length, 1, 255);
+        Assert.StartsWith(" (abcdef).XXX", local);
+    }
+
+    [Fact]
     public void Failing_change_is_reported_and_the_batch_continues()
     {
         var failures = new List<string>();

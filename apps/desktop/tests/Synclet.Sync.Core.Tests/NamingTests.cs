@@ -178,6 +178,30 @@ public class NamingTests
         Assert.False(WindowsNames.IsValidLocal(""));
     }
 
+    public static TheoryData<string> LongNames => new()
+    {
+        "a" + new string(' ', 254) + "b",
+        "a" + new string('.', 254) + "b",
+        "CON" + new string(' ', 300) + "x.txt", // reserved only after the cut
+        "CON" + new string(' ', 248) + ".txt", // 255 characters: the added underscore must stay
+        "CON." + new string('x', 249) + "..x",
+        "a." + new string('x', 252) + "😀", // extension longer than the limit
+        new string('x', 250) + "😀.txt",
+    };
+
+    [Theory]
+    [MemberData(nameof(LongNames))]
+    public void WindowsNames_ToLocal_of_a_long_name_is_valid(string server)
+    {
+        var mapped = WindowsNames.ToLocal(server);
+
+        Assert.InRange(mapped.Length, 1, 255);
+        Assert.False(mapped[^1] is ' ' or '.', "trailing dot or space");
+        Assert.False(char.IsHighSurrogate(mapped[^1]), "split surrogate pair");
+        Assert.True(WindowsNames.IsValidLocal(mapped));
+        Assert.NotEqual("CON", mapped.Split('.')[0].TrimEnd(' '));
+    }
+
     [Fact]
     public void WindowsNames_ToLocal_truncates_long_names_keeping_the_extension()
     {
