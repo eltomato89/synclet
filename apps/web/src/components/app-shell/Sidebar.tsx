@@ -10,7 +10,6 @@ import { Badge } from '@/components/ui/badge';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Progress } from '@/components/ui/progress';
 import { Skeleton } from '@/components/ui/skeleton';
 import { useUpdateAvailable } from '@/features/admin/queries';
 import { SpaceIcon } from '@/features/spaces/SpaceIcon';
@@ -141,23 +140,15 @@ function StorageMeter() {
     queryFn: () => api<SyncAccount>('/sync/v1/account'),
   });
   if (isError) return null;
-  const locale = i18n.language;
-  const hasQuota = !!data && data.quotaBytes > 0;
-  const percent = hasQuota ? Math.min(100, (data.usedBytes / data.quotaBytes) * 100) : 0;
   return (
     <div className="px-2.5">
       <div className="mb-1.5 text-xs font-medium text-foreground">{t('shell.storage')}</div>
       {isPending ? (
         <Skeleton className="h-4 w-24" />
       ) : (
-        <>
-          {hasQuota && <Progress value={percent} className="mb-1.5 h-1 bg-border" aria-label={t('shell.storage')} />}
-          <p className="text-xs text-muted-foreground tabular-nums">
-            {hasQuota
-              ? t('shell.storageOf', { used: formatBytes(data.usedBytes, locale), quota: formatBytes(data.quotaBytes, locale) })
-              : t('shell.storageUsed', { used: formatBytes(data?.usedBytes ?? 0, locale) })}
-          </p>
-        </>
+        <p className="text-xs text-muted-foreground tabular-nums">
+          {t('shell.storageUsed', { used: formatBytes(data.usedBytes, i18n.language) })}
+        </p>
       )}
     </div>
   );

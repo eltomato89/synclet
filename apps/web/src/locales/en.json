@@ -51,7 +51,6 @@
     "trash": "Trash",
     "devices": "My devices",
     "storageUsed": "{{used}} used",
-    "storageOf": "{{used}} of {{quota}} used",
     "storage": "Storage",
     "logout": "Sign out",
     "logoutFailed": "Sign-out failed. You are still signed in.",

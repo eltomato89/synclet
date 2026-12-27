@@ -51,7 +51,6 @@
     "trash": "Papierkorb",
     "devices": "Meine Geräte",
     "storageUsed": "{{used}} belegt",
-    "storageOf": "{{used}} von {{quota}} belegt",
     "storage": "Speicher",
     "logout": "Abmelden",
     "logoutFailed": "Abmelden fehlgeschlagen. Du bist noch angemeldet.",
