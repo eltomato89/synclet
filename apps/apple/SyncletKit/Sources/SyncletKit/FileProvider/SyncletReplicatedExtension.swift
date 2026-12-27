@@ -565,9 +565,10 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                          completionHandler: @escaping (Error?) -> Void) -> Progress {
         let done = UncheckedBox(completionHandler)
         let recursive = options.contains(.recursive)
+        let versionBox = UncheckedBox(version)
         return run(Progress(totalUnitCount: 1)) { [self] in
             do {
-                try await delete(identifier, recursive: recursive, context: context())
+                try await delete(identifier, baseVersion: versionBox.value, recursive: recursive, context: context())
                 done.value(nil)
             } catch {
                 done.value(ErrorMapping.fileProviderError(error))
@@ -579,11 +580,13 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     /// folder is refused (`directoryNotEmpty`). The root container and space folders
     /// cannot be deleted (`CocoaError(.featureUnsupported)`).
     ///
-    /// Unconditional: `DELETE /items/:id` takes no `If-Match` (SYNC_API.md §8.3), so a local
-    /// delete also removes a newer remote version this Mac has not seen yet, and a recursive
-    /// folder delete removes children added remotely meanwhile. Both stay recoverable from
-    /// the server trash (§8.4).
-    func delete(_ identifier: NSFileProviderItemIdentifier, recursive: Bool, context: Context) async throws {
+    /// Conditional on the version the system knows (`If-Match`, SYNC_API.md §8.3): when the
+    /// server has a newer one, nothing is deleted and the system gets that item back
+    /// (`deletionRejected`). A folder's etag covers its name and place, not its contents
+    /// (§4.4): a recursive delete still takes children added remotely meanwhile; they stay
+    /// recoverable from the server trash (§8.4).
+    func delete(_ identifier: NSFileProviderItemIdentifier, baseVersion: NSFileProviderItemVersion, recursive: Bool,
+                context: Context) async throws {
         if context.layout.isTopLevel(identifier) { throw CocoaError(.featureUnsupported) }
         let id = try serverID(identifier, layout: context.layout)
         let client = context.client
@@ -594,7 +597,15 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
                     throw NSFileProviderError(.directoryNotEmpty)
                 }
             }
-            try await client.deleteItem(id: id)
+            do {
+                // `etag` and `contentEtag` of a file are the same (§4.4); a folder's content version is its etag.
+                try await client.deleteItem(id: id, ifMatch: ItemMapping.contentEtag(from: baseVersion))
+            } catch SyncAPIError.conflict(let current) {
+                let server: SyncItem
+                if let current { server = current } else { server = try await client.item(id: id) }
+                Log.fileProvider.info("delete of \(id, privacy: .public) rejected: changed on the server")
+                throw NSError.fileProviderErrorForRejectedDeletion(of: FileProviderItem(server, layout: context.layout))
+            }
         } catch SyncAPIError.notFound {
             return
         }

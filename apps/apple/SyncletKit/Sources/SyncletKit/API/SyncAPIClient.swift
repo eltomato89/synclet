@@ -277,9 +277,12 @@ public final class SyncAPIClient: Sendable {
         try await updateItem(id: id, name: name, parentID: parentID, ifMatch: ifMatch)
     }
 
-    /// `DELETE /items/:id` – moves the item (and its subtree) to the user's trash.
-    public func deleteItem(id: String) async throws {
-        try await sendNoContent(.delete, sync(["items", id]))
+    /// `DELETE /items/:id` – moves the item (and its subtree) to the trash of its space.
+    ///
+    /// - Parameter ifMatch: `etag` the deletion is based on; `nil` deletes any version.
+    /// - Throws: ``SyncAPIError/conflict(current:)`` on a mismatch (412); nothing is deleted then.
+    public func deleteItem(id: String, ifMatch: String? = nil) async throws {
+        try await sendNoContent(.delete, sync(["items", id]), headers: ifMatch.map { ["If-Match": Self.quoted($0)] } ?? [:])
     }
 
     // MARK: - Previews (§9)
@@ -401,8 +404,9 @@ public final class SyncAPIClient: Sendable {
         }
     }
 
-    func sendNoContent(_ method: Method, _ segments: [String], body: (any Encodable)? = nil) async throws {
-        _ = try await sendRaw(method, segments, query: [], body: body, headers: [:])
+    func sendNoContent(_ method: Method, _ segments: [String], body: (any Encodable)? = nil,
+                       headers: [String: String] = [:]) async throws {
+        _ = try await sendRaw(method, segments, query: [], body: body, headers: headers)
     }
 
     func sendRaw(_ method: Method, _ segments: [String], query: [(String, String?)],

@@ -256,11 +256,12 @@ final class SyncAPIClientTests: XCTestCase {
     func testDeleteAndDeviceEndpoints() async throws {
         MockURLProtocol.reset { _ in .empty(204) }
         let client = Fixtures.client()
-        try await client.deleteItem(id: "f_1")
+        try await client.deleteItem(id: "f_1", ifMatch: "v3")
         try await client.revokeCurrentDevice()
         try await client.revokeDevice(id: "dev-2")
         let requests = MockURLProtocol.requests
         XCTAssertEqual(requests.map(\.method), ["DELETE", "DELETE", "DELETE"])
+        XCTAssertEqual(requests.map { $0.header("If-Match") }, ["\"v3\"", nil, nil])
         XCTAssertEqual(requests.map(\.path), ["/api/sync/v1/items/f_1", "/api/sync/v1/devices/current",
                                               "/api/sync/v1/devices/dev-2"])
     }
