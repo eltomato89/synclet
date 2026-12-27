@@ -61,6 +61,10 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Der Bereichsordner selbst bleibt bestehen. **Bekannt:** Explorer löscht zuerst die Inhalte von unten nach oben. In einem beschreibbaren Bereich sind die Dateien danach auch auf dem Server im Papierkorb (nach ca. 5 Sekunden), erst das Löschen des Bereichsordners wird verweigert. Notiere, was passiert, und stelle die Dateien über den Papierkorb im Web wieder her.
 - [ ] **3.6 Bereichsordner umbenennen oder verschieben.**
   - Erwartet: Wird verweigert.
+- [ ] **3.7 Zwei Dateien, die unter Windows gleich heißen.** Im Web `aux.txt` und `aux_.txt` in denselben Ordner legen (Windows kennt `aux` nicht als Namen, beide werden zu `aux_.txt`), danach die Datei ohne Zusatz im Web löschen.
+  - Erwartet: Im Explorer trägt eine der beiden zuerst einen Zusatz in Klammern. Nach dem Löschen der anderen verschwindet der Zusatz von selbst.
+- [ ] **3.8 Offline gelöscht, im Web geändert.** Netz trennen, eine Datei im Explorer löschen, sie im Web ersetzen, Netz wieder verbinden. Danach dasselbe mit einem ganzen Ordner, in dem du im Web eine Datei ersetzt.
+  - Erwartet: Datei und Ordner werden im Web nicht gelöscht und erscheinen im Explorer wieder in der neuen Fassung. Das Fenster zeigt dazu ein Problem („Das Element wurde auf dem Server geändert …").
 
 ## Word, Excel und Temp-Dateien
 
@@ -70,15 +74,17 @@ Voraussetzung: Windows 10 2004 oder neuer (x64), installierte Vorschau-Version (
   - Erwartet: Genau eine Datei je Name, keine hexadezimal benannten Zwischendateien (z. B. `A1B2C3D4`) im Web. Die Datei behält ihre Identität (Verlauf bleibt).
 - [ ] **4.3 Texteditor mit Speichermuster.** Datei in Notepad++ oder VS Code speichern (schreibt über Temp-Datei und Umbenennen).
   - Erwartet: Eine Version je Speichern, keine Zwischendatei auf dem Server.
+- [ ] **4.4 Datei mit acht Hex-Zeichen (Regel).** Im Bereich eine Datei `20261130` (ohne Endung) anlegen und liegen lassen, danach dasselbe mit `notiz.txt~`.
+  - Erwartet: Beide werden erst hochgeladen, wenn sie eine Minute lang unverändert sind (Programme nutzen solche Namen beim Speichern).
 
 ## Konfliktkopie
 
 - [ ] **5.1 Zwei Seiten ändern dieselbe Datei.** Datei geladen lassen, Netz am Rechner trennen, lokal ändern und speichern. Im Web dieselbe Datei ändern. Netz wieder verbinden.
   - Erwartet: Die Webversion bleibt unter dem Originalnamen, deine lokale Fassung wird als „… (Konflikt …)" hochgeladen. Es geht nichts verloren.
 - [ ] **5.2 Offene Datei bei Änderung vom Server.** Datei in Word offen halten, im Web ersetzen.
-  - Erwartet: Keine Fehlermeldung beim Server-Update, spätestens nach dem Schließen der Datei erscheint die neue Fassung (Wiederholung nach 2, 4, 8 Sekunden). Bleibt es dauerhaft aus, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden".
+  - Erwartet: Keine Fehlermeldung beim Server-Update, spätestens nach dem Schließen der Datei erscheint die neue Fassung (Wiederholung nach 2, 4, 8, 30 und 60 Sekunden, danach jede Minute). Bleibt die Datei länger offen, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden"; es verschwindet, sobald die neue Fassung da ist.
 - [ ] **5.3 Im Web gelöscht, während die Datei in Word offen ist.** Eine geladene Datei in Word offen halten, im Web löschen, Word nach einigen Sekunden schließen.
-  - Erwartet: Solange Word sie offen hat, bleibt die Datei im Explorer. Wird sie innerhalb von etwa 14 Sekunden geschlossen, verschwindet sie danach von selbst (Wiederholung nach 2, 4, 8 Sekunden). Bleibt sie länger offen, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden", die Datei bleibt dann liegen. Hast du sie in Word noch geändert und gespeichert, bleibt sie in jedem Fall erhalten und wird als neue Datei wieder hochgeladen.
+  - Erwartet: Solange Word sie offen hat, bleibt die Datei im Explorer. Danach verschwindet sie von selbst, spätestens nach etwa einer Minute. Bleibt sie länger offen, erscheint im Fenster ein Problem „Änderung konnte nicht übernommen werden"; es verschwindet, sobald die Datei entfernt ist. Hast du sie in Word noch geändert und gespeichert, bleibt sie in jedem Fall erhalten und wird als neue Datei wieder hochgeladen.
 
 ## Mehrere Bereiche
 

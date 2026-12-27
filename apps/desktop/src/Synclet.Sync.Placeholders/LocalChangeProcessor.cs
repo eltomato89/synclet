@@ -1,6 +1,7 @@
 using System.Net;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Hosting;
 using Synclet.Sync.Core.Naming;
 using Synclet.Sync.Core.State;
 
@@ -83,6 +84,8 @@ public sealed class LocalChangeProcessor : IDisposable
     /// counts as the user's and is uploaded.
     /// </summary>
     public static readonly TimeSpan ScratchLimit = TimeSpan.FromSeconds(60);
+    /// <summary>How often a pending move the server refuses as "changed meanwhile" (412) is sent before it waits.</summary>
+    private const int MoveAttempts = 3;
 
     private const int Key = 0; // one debounce key: a round evaluates every pending path together
 
@@ -101,6 +104,8 @@ public sealed class LocalChangeProcessor : IDisposable
     private readonly object _gate = new();
     private HashSet<string> _touched = new(StringComparer.Ordinal);
     private List<(string From, string To)> _renames = [];
+    /// <summary>Items a remote change renamed or moved (<see cref="PlaceholderEngine.Moved"/>).</summary>
+    private List<(string From, string To)> _engineMoves = [];
     /// <summary>Paths a delete (or rename-away) event was seen for → time of the first such event.</summary>
     private readonly Dictionary<string, DateTimeOffset> _witnessed = new(StringComparer.Ordinal);
     private bool _disposed;
@@ -183,13 +188,20 @@ public sealed class LocalChangeProcessor : IDisposable
         {
             _adoptions[a.Path] = a;
             _touched.Add(a.Path);
-            if (a.DeletedOnServer) continue; // kept local, nothing to adopt
+            if (a.DeletedOnServer)
+            {
+                _engine.HoldDeleted(a.ItemId); // kept local, nothing to adopt unless the item comes back
+                continue;
+            }
             _adoptDue[a.ItemId] = (0, _time.GetUtcNow(), null);
             _engine.Claim(a.Path, a.ItemId);
         }
         _engine.SpacesApplied += Policy.SetSpaces;
         _engine.LocalMoveWins += OnLocalMoveWins;
         _engine.RemoteDeleted += OnRemoteDeleted;
+        _engine.HeldRestored += OnHeldRestored;
+        _engine.Moved += OnEngineMoved;
+        _engine.SpacesApplied += OnSpacesApplied;
         _actions.UploadCompleted += OnUploadCompleted;
         _actions.UploadFailed += OnUploadFailed;
         if (_touched.Count > 0) _debouncer.Touch(Key);
@@ -319,6 +331,9 @@ public sealed class LocalChangeProcessor : IDisposable
         _engine.SpacesApplied -= Policy.SetSpaces;
         _engine.LocalMoveWins -= OnLocalMoveWins;
         _engine.RemoteDeleted -= OnRemoteDeleted;
+        _engine.HeldRestored -= OnHeldRestored;
+        _engine.Moved -= OnEngineMoved;
+        _engine.SpacesApplied -= OnSpacesApplied;
         _debouncer.Dispose();
         _wake.Dispose();
     }
@@ -370,9 +385,11 @@ public sealed class LocalChangeProcessor : IDisposable
     private async Task FlushAsync()
     {
         HashSet<string> touched;
-        List<(string From, string To)> renames;
+        List<(string From, string To)> renames, engineMoves;
         lock (_gate)
         {
+            engineMoves = _engineMoves;
+            _engineMoves = [];
             touched = _touched;
             _touched = new HashSet<string>(StringComparer.Ordinal);
             renames = [.. _heldRenames, .. _renames];
@@ -397,6 +414,13 @@ public sealed class LocalChangeProcessor : IDisposable
             var at = i;
             await Guarded(renames[at].To, round, () => RenameAsync(renames, at, round)).ConfigureAwait(false);
         }
+        foreach (var (from, to) in engineMoves)
+            await Guarded(to, round, () =>
+            {
+                FollowEngineMove(from, to, round);
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
+        if (engineMoves.Count > 0) SkipUnreadable(round); // the paths just added
         // Folders first: what is below a moved folder then has its new path already.
         foreach (var path in round.Touched.OrderBy(Depth).ThenBy(p => p, StringComparer.Ordinal).ToList())
         {
@@ -446,7 +470,7 @@ public sealed class LocalChangeProcessor : IDisposable
             Collect(path, round.Touched, unlistable);
             foreach (var folder in unlistable) Unreadable(folder, round);
         }
-        round.Touched.RemoveWhere(p => round.Held.Any(held => RelPath.IsSameOrDescendant(p, held)));
+        round.Touched.RemoveWhere(p => _unreadable.Any(u => RelPath.IsSameOrDescendant(p, u)));
     }
 
     private void Unreadable(string path, Round? round = null)
@@ -515,6 +539,19 @@ public sealed class LocalChangeProcessor : IDisposable
                 return;
             }
         }
+        if (IsNewerOnServer(replaced))
+        {
+            UndoReplace(replaced.ItemId!, LocalProblemCodes.DeleteChangedOnServer);
+            return;
+        }
+
+        void UndoReplace(string replacedId, string reason)
+        {
+            Undo(path, from, reason, round);
+            _engine.RestoreDeleted(path, replacedId);
+            _engine.RestorePlace(replacedId); // a 412 may have placed it next to the moved file, with an id tag
+        }
+
         // Waiting uploads are of the replaced content, which is gone.
         foreach (var u in _uploads.Where(u => u.CurrentPath == path).ToList())
         {
@@ -538,8 +575,7 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         catch (Exception e) when (IsPermanent(e))
         {
-            Undo(path, from, LocalProblemCodes.DeleteFailed, round);
-            _engine.RestoreDeleted(path, replaced.ItemId);
+            UndoReplace(replaced.ItemId, IsChangedOnServer(e) ? LocalProblemCodes.DeleteChangedOnServer : LocalProblemCodes.DeleteFailed);
         }
         catch (Exception)
         {
@@ -653,11 +689,13 @@ public sealed class LocalChangeProcessor : IDisposable
         var parentChanged = parentPath != RelPath.Parent(from);
         var newName = nameChanged ? WindowsNames.ToServer(RelPath.Name(to)) : null;
         var id = entry.ItemId!;
-        // Stored first: the runtime reports the move back to the engine, which must find the entry at its new path.
+        // Stored first: the runtime reports the move back to the engine, which must find the entry at its new path. The
+        // pending move keeps the file there when the server answers 412 and its state is applied.
         _engine.Locked(() =>
         {
             _state.Rebase(from, to);
             _state.Upsert(_state.Get(to)! with { LocalName = RelPath.Name(to), ServerName = newName ?? entry.ServerName });
+            _state.SetPendingMove(id, to);
             MarkMoved(to); // before the server answers: a new version that comes with the answer must find it clean
             return 0;
         });
@@ -667,11 +705,20 @@ public sealed class LocalChangeProcessor : IDisposable
         {
             moved = await _actions.MoveAsync(id, parentChanged ? parentId : null, newName).ConfigureAwait(false);
         }
+        catch (SyncApiException e) when (IsChangedOnServer(e))
+        {
+            // Changed on the server meanwhile (e.g. new content), no reason to give the user's rename up: it is sent
+            // again as a pending move on top of the server's state, in this round.
+            Resolved(from);
+            Requeue(from, to, round);
+            return;
+        }
         catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
         {
             // Gone on the server: the local item is uploaded as a new one.
             _engine.Locked(() =>
             {
+                _state.RemovePendingMove(id);
                 _state.RemoveSubtree(to);
                 return 0;
             });
@@ -681,6 +728,7 @@ public sealed class LocalChangeProcessor : IDisposable
         {
             _engine.Locked(() =>
             {
+                _state.RemovePendingMove(id);
                 if (_state.Get(to) is { } now && now.ItemId == id)
                 {
                     _state.Rebase(to, from);
@@ -695,11 +743,7 @@ public sealed class LocalChangeProcessor : IDisposable
             return;
         }
 
-        _engine.Locked(() =>
-        {
-            if (_state.GetByItem(id) is { } e && e.ServerName != moved.Name) _state.Upsert(e with { ServerName = moved.Name });
-            return 0;
-        });
+        DropPendingMove(id, moved.Name);
         Resolved(from);
         Requeue(from, to, round);
     }
@@ -820,7 +864,7 @@ public sealed class LocalChangeProcessor : IDisposable
                      && round.Touched.Any(t => RelPath.IsSameOrDescendant(a.Path, t))
                      && _engine.Locked(() => IsGone(a.Path))).ToList())
         {
-            EndAdoption(a, release: true);
+            EndAdoption(a);
         }
 
         var candidates = _engine.Locked(() => round.Touched
@@ -891,6 +935,21 @@ public sealed class LocalChangeProcessor : IDisposable
             return;
         }
 
+        // The mirror has a newer version (of the file, or of one in the folder) than the one that was here: the user did
+        // not delete that one.
+        if (_engine.Locked(() => _state.Subtree(path)).Any(IsNewerOnServer))
+        {
+            RestoreChanged();
+            return;
+        }
+
+        void RestoreChanged()
+        {
+            Resolved(path);
+            _engine.RestoreDeleted(path, id);
+            Report(path, LocalProblemCodes.DeleteChangedOnServer);
+        }
+
         var removed = _engine.Locked(() =>
         {
             var subtree = _state.Subtree(path);
@@ -904,6 +963,11 @@ public sealed class LocalChangeProcessor : IDisposable
         catch (SyncApiException e) when (e.Status == HttpStatusCode.NotFound)
         {
             // already gone
+        }
+        catch (Exception e) when (IsChangedOnServer(e))
+        {
+            RestoreChanged();
+            return;
         }
         catch (Exception e) when (IsPermanent(e))
         {
@@ -926,6 +990,10 @@ public sealed class LocalChangeProcessor : IDisposable
         }
         Resolved(path);
     }
+
+    /// <summary>Has the server a version of this file that was never here?</summary>
+    private bool IsNewerOnServer(StateEntry e) =>
+        e is { IsFolder: false, ItemId: { } id, SyncedVersion: { } seen } && _view.GetItem(id)?.Version is { } current && current != seen;
 
     // ----- 3. new items -----
 
@@ -1242,8 +1310,9 @@ public sealed class LocalChangeProcessor : IDisposable
     /// </summary>
     private void AdoptionsAgain(Round round)
     {
-        foreach (var a in _adoptions.Values.ToList())
+        foreach (var pending in _adoptions.Values.ToList())
         {
+            var a = pending;
             if (IsHeld(a.Path, round)) continue;
             var (gone, local) = _engine.Locked(() => (IsGone(a.Path), Read(() => _fs.GetEntry(a.Path), null)));
             if (local is null && !gone)
@@ -1253,13 +1322,23 @@ public sealed class LocalChangeProcessor : IDisposable
             }
             if (local is null)
             {
-                EndAdoption(a, release: !a.DeletedOnServer);
+                EndAdoption(a);
                 continue;
+            }
+            if (a.DeletedOnServer && _view.GetItem(a.ItemId) is not null)
+            {
+                // Restored from the trash: the kept file is the item's file again, adopted right away.
+                a = a with { DeletedOnServer = false };
+                SetAdoption(a);
+                _adoptDue[a.ItemId] = (0, round.Now, null);
+                _engine.ClaimRestored(a.Path, a.ItemId);
+                Resolve(new LocalProblem(a.Path, LocalProblemCodes.DeletedOnServerKeptLocal));
             }
             if (a.DeletedOnServer)
             {
                 if (local.ModifiedTicksUtc == a.Mtime && local.Size == a.Size) continue; // stays local, not uploaded
                 DropAdoption(a.Path);
+                _engine.ReleaseDeleted(a.ItemId);
                 round.Touched.Add(a.Path); // changed by the user: a new item
                 continue;
             }
@@ -1300,6 +1379,7 @@ public sealed class LocalChangeProcessor : IDisposable
     /// </summary>
     private void OnRemoteDeleted(string itemId) => Enqueue(() =>
     {
+        if (_view.GetItem(itemId) is not null) return Task.CompletedTask; // back already: the adoption goes on
         foreach (var a in _adoptions.Values.Where(a => a.ItemId == itemId && !a.DeletedOnServer).ToList())
         {
             var local = _engine.Locked(() => IsGone(a.Path) ? null
@@ -1312,23 +1392,66 @@ public sealed class LocalChangeProcessor : IDisposable
                 _engine.ReleaseClaim(a.Path);
                 continue;
             }
-            SetAdoption(a with { DeletedOnServer = true, Mtime = local.ModifiedTicksUtc, Size = local.Size });
+            // Changed since the upload: should the item come back, the file is not taken for the uploaded content.
+            var known = a.StampsKnown && local.ModifiedTicksUtc == a.Mtime && local.Size == a.Size;
+            SetAdoption(a with { DeletedOnServer = true, Mtime = local.ModifiedTicksUtc, Size = local.Size, StampsKnown = known });
+            _engine.HoldDeleted(itemId);
             _engine.ReleaseClaim(a.Path); // no server item to keep from a second copy any more
             Report(a.Path, LocalProblemCodes.DeletedOnServerKeptLocal);
         }
         return Task.CompletedTask;
     });
 
+    private void OnEngineMoved(string from, string to)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _engineMoves.Add((from, to));
+        }
+        _debouncer.Touch(Key);
+    }
+
     /// <summary>
-    /// Ends a pending adoption whose file is gone: forgets it (memory and state), its retry schedule and a reported
-    /// <see cref="LocalProblemCodes.AdoptFailed"/> (resolved), then releases the claim if <paramref name="release"/>.
+    /// The user's changes at or below an item that a remote change moved may have been seen under its old path only (or
+    /// wait to be uploaded from there): uploads follow, and everything at the new path is evaluated.
     /// </summary>
-    private void EndAdoption(PendingAdoption adoption, bool release)
+    private void FollowEngineMove(string from, string to, Round round)
+    {
+        Requeue(from, to, round);
+        round.Touched.Add(to);
+        if (!_engine.Locked(() => _state.Get(to) is { IsFolder: true, Populated: true })) return;
+        var unlistable = new List<string>();
+        Collect(to, round.Touched, unlistable);
+        foreach (var folder in unlistable) Unreadable(folder, round);
+    }
+
+    /// <summary>An item deleted on the server is back: the next round takes its kept file over.</summary>
+    private void OnHeldRestored(string itemId) => _debouncer.Touch(Key);
+
+    /// <summary>
+    /// Pending adoptions in a space that was removed (or whose access ended) end: the item does not come back into the
+    /// mirror. The file stays local; the engine reported it with the space (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>).
+    /// </summary>
+    private void OnSpacesApplied(IReadOnlyList<SpaceView> spaces) => Enqueue(() =>
+    {
+        var present = spaces.Select(v => v.Space.Id).ToHashSet(StringComparer.Ordinal);
+        foreach (var a in _adoptions.Values.Where(a => !present.Contains(a.SpaceId) && _view.GetItem(a.ItemId) is null).ToList())
+            EndAdoption(a);
+        return Task.CompletedTask;
+    });
+
+    /// <summary>
+    /// Ends a pending adoption whose file or space is gone: forgets it (memory and state), its retry schedule and a
+    /// reported <see cref="LocalProblemCodes.AdoptFailed"/> (resolved), then releases its claim or its held item.
+    /// </summary>
+    private void EndAdoption(PendingAdoption adoption)
     {
         DropAdoption(adoption.Path);
         if (_adoptDue.Remove(adoption.ItemId, out var due) && due.Reported is { } reported)
             Resolve(new LocalProblem(reported, LocalProblemCodes.AdoptFailed));
-        if (release) ReleaseClaim(adoption.Path);
+        if (adoption.DeletedOnServer) _engine.ReleaseDeleted(adoption.ItemId);
+        else ReleaseClaim(adoption.Path);
     }
 
     /// <summary>Releases the claim of <paramref name="path"/>, unless a pending adoption holds it.</summary>
@@ -1530,30 +1653,51 @@ public sealed class LocalChangeProcessor : IDisposable
             Report(target, LocalProblemCodes.MoveFailed);
             return;
         }
-        var name = WindowsNames.ToServer(RelPath.Name(target));
-        if (item.ParentId == parentId && item.Name == name)
+        var localName = RelPath.Name(target);
+        var given = WindowsNames.ToServer(localName);
+        // Moved only: the local name (an id tag, a character Windows does not allow) is not sent as a new name. A name the
+        // user gave is stored as the entry's server name.
+        var movedOnly = entry.ServerName != given && PlaceholderEngine.IsLocalNameOf(localName, entry.ServerName, id);
+        for (var attempt = 1; ; attempt++)
         {
-            DropPendingMove(id, item.Name);
-            return;
+            // The server may have renamed the item since.
+            var name = movedOnly || PlaceholderEngine.IsLocalNameOf(localName, item.Name, id) ? item.Name : given;
+            if (item.ParentId == parentId && item.Name == name)
+            {
+                DropPendingMove(id, item.Name);
+                return;
+            }
+            try
+            {
+                var moved = await _actions.MoveAsync(id, item.ParentId != parentId ? parentId : null,
+                    item.Name != name ? name : null).ConfigureAwait(false);
+                DropPendingMove(id, moved.Name);
+                return;
+            }
+            catch (Exception e) when (IsChangedOnServer(e))
+            {
+                // The runtime applied the server's state: what is left to change is worked out again from it.
+                if (attempt < MoveAttempts && _view.GetItem(id) is { } now)
+                {
+                    item = now;
+                    continue;
+                }
+                round.Wake(round.Now + RetryDelay);
+                return;
+            }
+            catch (Exception e) when (IsPermanent(e))
+            {
+                DropPendingMove(id);
+                _engine.RestorePlace(id);
+                Report(target, e is SyncApiException { Status: HttpStatusCode.Conflict } ? LocalProblemCodes.NameConflict : LocalProblemCodes.MoveFailed);
+                return;
+            }
+            catch (Exception)
+            {
+                round.Wake(round.Now + RetryDelay); // offline: the next round tries again
+                return;
+            }
         }
-        ItemRecord moved;
-        try
-        {
-            moved = await _actions.MoveAsync(id, item.ParentId != parentId ? parentId : null,
-                item.Name != name ? name : null).ConfigureAwait(false);
-        }
-        catch (Exception e) when (IsPermanent(e))
-        {
-            DropPendingMove(id);
-            Report(target, e is SyncApiException { Status: HttpStatusCode.Conflict } ? LocalProblemCodes.NameConflict : LocalProblemCodes.MoveFailed);
-            return;
-        }
-        catch (Exception)
-        {
-            round.Wake(round.Now + RetryDelay); // offline: the next round tries again
-            return;
-        }
-        DropPendingMove(id, moved.Name);
     }
 
     /// <summary>The pending move of <paramref name="id"/> is done or given up; <paramref name="serverName"/>: its name now.</summary>
@@ -1645,6 +1789,9 @@ public sealed class LocalChangeProcessor : IDisposable
         e is SyncApiException { Status: var s } && (int)s >= 400 && (int)s < 500
         && s is not (HttpStatusCode.Unauthorized or HttpStatusCode.RequestTimeout or HttpStatusCode.Locked
             or HttpStatusCode.TooManyRequests);
+
+    /// <summary><c>412</c>: the item changed on the server since the state the request was based on.</summary>
+    private static bool IsChangedOnServer(Exception e) => e is SyncApiException { Status: HttpStatusCode.PreconditionFailed };
 
     private DateTimeOffset? Witnessed(string path)
     {

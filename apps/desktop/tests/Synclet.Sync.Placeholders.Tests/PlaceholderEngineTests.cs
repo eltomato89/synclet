@@ -1043,6 +1043,115 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Suffix_goes_away_once_the_name_is_free()
+    {
+        var upper = Add(File("id-aaaaaa", Root, "Plan.txt"));
+        var lower = Add(File("id-bbbbbb", Root, "plan.txt")); // two files on the server, one name on Windows
+        Start();
+        Assert.Equal($"{Top}/plan (bbbbbb).txt", _state.GetByItem("id-bbbbbb")!.Path);
+
+        _view.Items.Remove(upper.Id);
+        _engine.OnRemoteChanged([new ItemChange(upper, null)]);
+
+        Assert.Equal($"{Top}/plan.txt", _state.GetByItem(lower.Id)!.Path);
+        Assert.Equal(lower.Id, _fs.Find($"{Top}/plan.txt")!.PlaceholderId);
+        Assert.Single(_fs.GetChildren(Top));
+    }
+
+    [Fact]
+    public void Suffix_that_cut_a_long_extension_goes_away_too()
+    {
+        var name = "a." + new string('x', 253);
+        var upper = Add(File("id-aaaaaa", Root, name.ToUpperInvariant()));
+        var lower = Add(File("id-bbbbbb", Root, name));
+        Start();
+        Assert.NotEqual($"{Top}/{name}", _state.GetByItem(lower.Id)!.Path);
+
+        _view.Items.Remove(upper.Id);
+        _engine.OnRemoteChanged([new ItemChange(upper, null)]);
+
+        Assert.Equal($"{Top}/{name}", _state.GetByItem(lower.Id)!.Path);
+    }
+
+    [Fact]
+    public void Suffix_goes_away_when_the_other_item_is_renamed()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "A.txt"));
+        Start();
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem(a.Id)!.Path);
+
+        _engine.OnRemoteChanged([new ItemChange(a, Add(a with { Name = "c.txt" }))]);
+
+        Assert.Equal($"{Top}/A.txt", _state.GetByItem(b.Id)!.Path);
+        Assert.Equal($"{Top}/c.txt", _state.GetByItem(a.Id)!.Path);
+    }
+
+    [Fact]
+    public void Suffix_of_a_changed_file_stays_until_its_change_is_uploaded()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "A.txt"));
+        Start();
+        var tagged = $"{Top}/A (bbbbbb).txt";
+        _fs.UserWrite(tagged, "geändert"); // its upload reads the file at this path
+
+        _view.Items.Remove(a.Id);
+        _engine.OnRemoteChanged([new ItemChange(a, null)]);
+
+        Assert.Equal("geändert", _fs.ReadText(tagged));
+        Assert.Equal(tagged, _state.GetByItem(b.Id)!.Path);
+    }
+
+    [Fact]
+    public void Suffix_the_server_name_itself_has_stays()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "a (bbbbbb).txt"));
+        Start();
+
+        _view.Items.Remove(a.Id);
+        _engine.OnRemoteChanged([new ItemChange(a, null)]);
+
+        Assert.Equal($"{Top}/a (bbbbbb).txt", _state.GetByItem(b.Id)!.Path);
+    }
+
+    [Fact]
+    public void Suffix_stays_while_a_kept_local_file_holds_the_name()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "A.txt"));
+        Start();
+        _fs.UserWrite($"{Top}/a.txt", "nur hier");
+
+        _view.Items.Remove(a.Id);
+        _engine.OnRemoteChanged([new ItemChange(a, null)]);
+
+        Assert.Equal("nur hier", _fs.ReadText($"{Top}/a.txt"));
+        Assert.Equal($"{Top}/A (bbbbbb).txt", _state.GetByItem(b.Id)!.Path);
+    }
+
+    [Fact]
+    public void Swap_that_fell_back_to_a_suffix_ends_with_the_plain_names()
+    {
+        var a = Add(File("id-aaaaaa", Root, "a.txt"));
+        var b = Add(File("id-bbbbbb", Root, "b.txt"));
+        Start();
+        // b.txt cannot be moved aside at first (open in a program): a gets a suffix, b follows by its retry.
+        using var engine = new PlaceholderEngine(_fs, new ThrowingOnce(_ph, $"Move {Top}/b.txt -> {Top}/.synclet-tmp-swap-bbbbbb"),
+            _state, _view, _time);
+        engine.OnRemoteChanged([
+            new ItemChange(a, Add(a with { Name = "b.txt" })),
+            new ItemChange(b, Add(b with { Name = "a.txt" }))]);
+
+        _time.Advance(TimeSpan.FromSeconds(30));
+
+        Assert.Equal($"{Top}/b.txt", _state.GetByItem(a.Id)!.Path);
+        Assert.Equal($"{Top}/a.txt", _state.GetByItem(b.Id)!.Path);
+        Assert.Empty(_state.Retries());
+    }
+
+    [Fact]
     public void Name_taken_by_an_item_that_stays_still_gets_a_suffix()
     {
         var a = Add(File("id-aaaaaa", Root, "a.txt"));

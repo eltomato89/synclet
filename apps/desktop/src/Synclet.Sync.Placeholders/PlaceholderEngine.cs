@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using Synclet.Sync.Core.Hosting;
 using Synclet.Sync.Core.Naming;
@@ -67,6 +68,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// rename to the server's name may have failed, the server may have renamed it since).
     /// </summary>
     private readonly Dictionary<string, string> _claimedItems = new(StringComparer.Ordinal);
+    /// <summary>
+    /// Items deleted on the server whose uploaded file was kept (<see cref="HoldDeleted"/>): when one comes back
+    /// (restored from the trash) it gets no placeholder next to that file, the processor takes the file over.
+    /// </summary>
+    private readonly HashSet<string> _heldDeleted = new(StringComparer.Ordinal);
 
     /// <summary>Delays of the retries of a failed apply (the last one repeats until it succeeds).</summary>
     public static IReadOnlyList<TimeSpan> DefaultRetryDelays { get; } =
@@ -122,6 +128,15 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// after the lock was released.
     /// </summary>
     internal event Action<string>? RemoteDeleted;
+
+    /// <summary>
+    /// A remote change renamed or moved a local item: events and uploads of it, or of what is below it, that were not
+    /// handled yet name the old path. Arguments: from, to. Raised after the lock was released.
+    /// </summary>
+    internal event Action<string, string>? Moved;
+
+    /// <summary>An item held with <see cref="HoldDeleted"/> is on the server again. Raised after the lock was released.</summary>
+    internal event Action<string>? HeldRestored;
 
     /// <summary>The spaces were applied (<see cref="OnSpacesChanged"/>); raised after the lock was released.</summary>
     public event Action<IReadOnlyList<SpaceView>>? SpacesApplied;
@@ -203,7 +218,6 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 {
                     if (_fs.GetEntry(entry.Path) is not { } local)
                     {
-                        _state.RemovePendingMove(id);
                         RestoreMissing(entry.Path, id, batch);
                         return;
                     }
@@ -263,7 +277,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             foreach (var child in children.Where(c => _state.GetByItem(c.Id) is null))
                 Guard(child.Id, batch, () =>
                 {
-                    if (SkipClaimed(folder.Path, child)) return;
+                    if (SkipClaimed(folder.Path, child, batch)) return;
                     var (info, entry) = Plan(folder, child, readOnly, batch);
                     _state.Upsert(entry); // Windows creates it from the result
                     _state.MarkUnconfirmed(child.Id);
@@ -345,6 +359,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         // Items that leave their place in this batch: a name they hold is free for the others (swaps).
         foreach (var c in changes)
             if (c.New is { } now && Vacates(now)) batch.Vacating.Add(now.Id);
+        // Names the server no longer uses, also when the local side is done already (the user's own rename or delete).
+        foreach (var c in changes)
+            if (c.Old is { ParentId: { } folder } before
+                && (c.New is not { } after || after.ParentId != folder || after.Name != before.Name))
+                batch.Freed.Add((folder, NameKey.Of(WindowsNames.ToLocal(before.Name))));
         foreach (var c in changes)
         {
             if (c.New is { } now)
@@ -432,7 +451,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         var parentShown = parent is { IsFolder: true, Populated: true };
         if (entry is null)
         {
-            if (!parentShown || SkipClaimed(parent!.Path, item)) return;
+            if (!parentShown || SkipClaimed(parent!.Path, item, batch)) return;
             var (info, created) = Plan(parent, item, readOnlySpaces, batch);
             _ph.Create(parent.Path, info);
             var stamp = Stamp(created.Path, info);
@@ -448,7 +467,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         {
             // Told once per remote rename/move; the processor's own move (to the target) is no override.
             var toTarget = _state.Get(RelPath.Parent(target))?.ItemId == item.ParentId
-                && WindowsNames.ToServer(RelPath.Name(target)) == item.Name;
+                && (WindowsNames.ToServer(RelPath.Name(target)) == item.Name || IsLocalNameOf(RelPath.Name(target), item.Name, item.Id));
             if (old is not null && (old.ParentId != item.ParentId || old.Name != item.Name) && !toTarget
                 && batch.Retrying != item.Id) // told when the change came, not again by its retry
                 batch.LocalMoveWins.Add(entry.Path);
@@ -460,7 +479,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 RemoveLocal(Unaside(entry, batch).Path, batch);
                 return;
             }
-            if (RelPath.Parent(entry.Path) != parent!.Path || entry.ServerName != item.Name || IsAsideName(entry.LocalName))
+            if (RelPath.Parent(entry.Path) != parent!.Path || entry.ServerName != item.Name || IsAsideName(entry.LocalName)
+                || CanDropTag(entry, batch))
                 entry = Rename(entry, parent.Path, item.Name, item.Id, batch);
         }
 
@@ -499,6 +519,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         {
             if (_fs.GetEntry(entry.Path) is not null) _ph.Move(entry.Path, path);
             _state.Rebase(entry.Path, path);
+            Frees(entry, batch);
+            if (!IsAsideName(entry.LocalName)) batch.Moved.Add((entry.Path, path));
         }
         var renamed = _state.Get(path)! with { LocalName = name, ServerName = serverName };
         _state.Upsert(renamed);
@@ -507,7 +529,9 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
 
     private void RemoveItem(string itemId, Batch batch)
     {
-        if (_state.GetByItem(itemId) is { } entry) RemoveLocal(Unaside(entry, batch).Path, batch);
+        if (_state.GetByItem(itemId) is not { } entry) return;
+        Frees(entry, batch);
+        RemoveLocal(Unaside(entry, batch).Path, batch);
     }
 
     /// <summary>
@@ -596,18 +620,88 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     {
         var local = WindowsNames.ToLocal(serverName);
         if (IsFree(parentPath, local, selfPath, batch)) return local;
-        var (stem, ext) = ConflictNames.Split(local);
-        var tag = WindowsNames.ToLocal(itemId.Length <= TagLength ? itemId : itemId[^TagLength..]);
         for (var n = 1; ; n++)
         {
-            var suffix = n == 1 ? $" ({tag})" : $" ({tag} {n})";
-            var max = WindowsNames.MaxComponentLength - suffix.Length;
-            var end = WindowsNames.Cut(ext, max);
-            // Again through ToLocal: a cut extension can end with a space.
-            var candidate = WindowsNames.ToLocal(WindowsNames.Cut(stem, max - end.Length) + suffix + end);
+            var candidate = Tagged(local, Tag(itemId), n);
             if (IsFree(parentPath, candidate, selfPath, batch)) return candidate;
         }
     }
+
+    /// <summary><paramref name="localName"/> with the id tag (and from the second try on a number) before its extension.</summary>
+    private static string Tagged(string localName, string tag, int n)
+    {
+        var (stem, ext) = ConflictNames.Split(localName);
+        var suffix = n == 1 ? $" ({tag})" : $" ({tag} {n})";
+        var max = WindowsNames.MaxComponentLength - suffix.Length;
+        var end = WindowsNames.Cut(ext, max);
+        // Again through ToLocal: a cut extension can end with a space.
+        return WindowsNames.ToLocal(WindowsNames.Cut(stem, max - end.Length) + suffix + end);
+    }
+
+    /// <summary>The name of <paramref name="entry"/> becomes free: a sibling with an id tag may want it (<see cref="DropTags"/>).</summary>
+    private void Frees(StateEntry entry, Batch batch)
+    {
+        if (!IsAsideName(entry.LocalName) && _state.Get(RelPath.Parent(entry.Path)) is { ItemId: { } folder })
+            batch.Freed.Add((folder, NameKey.Of(entry.LocalName)));
+    }
+
+    /// <summary>After a batch: items that got an id tag because their name was taken take the plain name once it is free.</summary>
+    private void DropTags(Batch batch)
+    {
+        foreach (var (folderId, key) in batch.Freed.ToList())
+        {
+            if (_state.GetByItem(folderId) is not { IsFolder: true } folder) continue;
+            foreach (var e in _state.Children(folder.Path))
+                if (e.ItemId is { } id && NameKey.Of(WindowsNames.ToLocal(e.ServerName)) == key && _state.PendingMove(id) is null)
+                    Guard(id, batch, () =>
+                    {
+                        if (CanDropTag(e, batch)) Rename(e, folder.Path, e.ServerName, id, batch);
+                    });
+        }
+    }
+
+    /// <summary>
+    /// Has <paramref name="entry"/> an id tag it no longer needs? Not while something at or below it is changed or being
+    /// uploaded: that upload reads the file at its current path.
+    /// </summary>
+    private bool CanDropTag(StateEntry entry, Batch batch)
+    {
+        if (entry.ItemId is not { } id || !IsTagged(entry.LocalName, entry.ServerName, id)) return false;
+        var wanted = WindowsNames.ToLocal(entry.ServerName);
+        var parent = RelPath.Parent(entry.Path);
+        if (parent == batch.Populating) return false; // its untracked files are not known now
+        if (_claims.Keys.Any(claimed => RelPath.IsSameOrDescendant(claimed, entry.Path))) return false;
+        try
+        {
+            if (_state.Subtree(entry.Path).Any(e => e.ItemId is null
+                    || _fs.GetEntry(e.Path) is not { } local // deleted or renamed by the user, not handled yet
+                    || IsDirty(e, local))) return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return false; // cannot be read: it may be changed
+        }
+        return IsFree(parent, wanted, entry.Path, batch);
+    }
+
+    /// <summary>Is <paramref name="localName"/> the mapped <paramref name="serverName"/> with the id tag of <paramref name="id"/>?</summary>
+    internal static bool IsTagged(string localName, string serverName, string id)
+    {
+        var start = $" ({Tag(id)}";
+        var at = localName.LastIndexOf(start, StringComparison.Ordinal);
+        if (at < 0) return false;
+        var rest = localName[(at + start.Length)..];
+        var close = rest.IndexOf(')');
+        if (close < 0) return false;
+        var n = 1; // "" or " 2"
+        if (close > 0 && (rest[0] != ' ' || !int.TryParse(rest.AsSpan(1, close - 1), NumberStyles.None, CultureInfo.InvariantCulture, out n)))
+            return false;
+        return localName == Tagged(WindowsNames.ToLocal(serverName), Tag(id), n);
+    }
+
+    /// <summary>Is <paramref name="localName"/> how the item <paramref name="serverName"/> is named here (mapped, maybe with its id tag)?</summary>
+    internal static bool IsLocalNameOf(string localName, string serverName, string id) =>
+        localName == WindowsNames.ToLocal(serverName) || IsTagged(localName, serverName, id);
 
     private bool IsFree(string parentPath, string name, string? selfPath, Batch batch)
     {
@@ -747,6 +841,32 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             if (itemId is not null) _claimedItems[itemId] = path;
         }
     }
+
+    /// <summary>
+    /// The server deleted <paramref name="itemId"/>, whose uploaded file stays here as a local file: if the item comes
+    /// back, it is not given a second file but reported (<see cref="HeldRestored"/>).
+    /// </summary>
+    internal void HoldDeleted(string itemId)
+    {
+        lock (_lock) _heldDeleted.Add(itemId);
+    }
+
+    /// <summary>The held item's file at <paramref name="path"/> is taken over again: claimed for it like a failed adoption.</summary>
+    internal void ClaimRestored(string path, string itemId)
+    {
+        lock (_lock)
+        {
+            Claim(path, itemId);
+            _claims[path].Add(itemId); // gets its placeholder should the claim be released
+            _heldDeleted.Remove(itemId);
+        }
+    }
+
+    /// <summary>The kept file is gone or became an item of its own: the held item, if it is back, gets its placeholder.</summary>
+    internal void ReleaseDeleted(string itemId) => Run(batch =>
+    {
+        if (_heldDeleted.Remove(itemId)) ReapplySkipped([itemId], null, batch);
+    });
 
     /// <summary>The claimed item moved (a folder above it was renamed); remote items skipped for it stay skipped.</summary>
     internal void MoveClaim(string from, string to)
@@ -922,10 +1042,25 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
 
     private void RestoreMissing(string path, string itemId, Batch batch)
     {
+        // Back already: a delete refused with 412 applied the server's state first.
+        if (_state.GetByItem(itemId) is { } back && _fs.GetEntry(back.Path) is not null && _fs.GetItemId(back.Path) == itemId) return;
         _state.RemoveSubtree(path);
+        _state.RemovePendingMove(itemId);
         if (RelPath.Parent(path).Length == 0) ApplySpaces(_runtime.GetSpaceViews(), batch);
         else if (_runtime.GetItem(itemId) is { } item) ApplyUpsert(null, item, ReadOnlySpaces(), batch);
     }
+
+    /// <summary>
+    /// The server refused the pending local move of <paramref name="itemId"/> for good: its local item goes back to the
+    /// server's name and place. (Call after the pending move was removed.)
+    /// </summary>
+    internal void RestorePlace(string itemId) => Run(batch =>
+        Guard(itemId, batch, () =>
+        {
+            if (_state.GetByItem(itemId) is not { } entry || _runtime.GetItem(itemId) is not { ParentId: { } parentId } item) return;
+            if (_state.GetByItem(parentId) is { IsFolder: true, Populated: true } parent) Rename(entry, parent.Path, item.Name, itemId, batch);
+            else ApplyUpsert(null, item, ReadOnlySpaces(), batch);
+        }));
 
     /// <summary>Undoes a local rename/move on disk only: <paramref name="diskPath"/> goes back to <paramref name="originalPath"/>.</summary>
     internal void RevertMove(string diskPath, string originalPath)
@@ -938,8 +1073,13 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     }
 
     /// <summary>Is a remote item that would be placed at a claimed path? Then it is skipped (remembered for the claim).</summary>
-    private bool SkipClaimed(string parentPath, ItemRecord item)
+    private bool SkipClaimed(string parentPath, ItemRecord item, Batch batch)
     {
+        if (_heldDeleted.Contains(item.Id))
+        {
+            batch.HeldRestored.Add(item.Id);
+            return true;
+        }
         if (_claims.Count == 0) return false;
         if (_claimedItems.TryGetValue(item.Id, out var claimedPath) && _claims.TryGetValue(claimedPath, out var byItem))
         {
@@ -976,6 +1116,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                 try
                 {
                     work(batch);
+                    DropTags(batch);
                 }
                 finally
                 {
@@ -1181,6 +1322,8 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         foreach (var path in batch.ContentNeeded.Distinct(StringComparer.Ordinal)) ContentNeeded?.Invoke(path);
         foreach (var path in batch.LocalMoveWins) LocalMoveWins?.Invoke(path);
         foreach (var id in batch.Deleted) RemoteDeleted?.Invoke(id);
+        foreach (var id in batch.HeldRestored) HeldRestored?.Invoke(id);
+        foreach (var (from, to) in batch.Moved) Moved?.Invoke(from, to);
     }
 
     private sealed class Batch
@@ -1204,6 +1347,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         public List<string> Recovered { get; } = [];
         public List<LocalProblem> Problems { get; } = [];
         public List<string> Deleted { get; } = [];
+        public List<(string From, string To)> Moved { get; } = [];
+        /// <summary>Held items (<see cref="HoldDeleted"/>) that are on the server again.</summary>
+        public HashSet<string> HeldRestored { get; } = new(StringComparer.Ordinal);
+        /// <summary>Names that became free: the folder's item id and the name key.</summary>
+        public HashSet<(string FolderId, string Key)> Freed { get; } = [];
     }
 }
 
