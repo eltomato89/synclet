@@ -11,7 +11,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ShareQuotas } from '../shares/share-quotas';
 import { createZip, type ZipEntrySource, zipEntryName } from '../shares/zip';
 import { attachmentDisposition, openNoFollow } from '../sync/http-content';
-import { ItemResolver } from '../sync/item-resolver';
+import { ItemResolver, type ResolvedItem } from '../sync/item-resolver';
 import { withoutNested } from './operation-types';
 import { ZipTickets } from './zip-tickets';
 
@@ -51,11 +51,7 @@ export class ZipController {
   private async send(ticket: string, reply: FastifyReply, release: () => void) {
     const t = this.tickets.take(ticket);
     if (!t) throw new SyncError('not_found');
-    const found: { space: IndexSpace; item: Item }[] = [];
-    for (const id of t.itemIds) {
-      const r = await this.resolver.resolve({ id: t.userId }, id, 'read').catch(() => null);
-      if (r?.item) found.push({ space: r.space, item: r.item });
-    }
+    const found = (await this.resolver.resolveItems({ id: t.userId }, t.itemIds, 'read')).filter((r): r is ResolvedItem => !(r instanceof SyncError));
     // Moved into another selected folder since the ticket was issued: it is in there already.
     const tops = withoutNested(found);
     if (tops.length === 0) throw new SyncError('not_found');

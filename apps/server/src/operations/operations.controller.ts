@@ -1,14 +1,13 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Query, UseGuards } from '@nestjs/common';
-import type { Item } from '@prisma/client';
 import type { SyncOperation, ZipTicketResponse } from '@synclet/shared';
 import { z } from 'zod';
 import { AuthGuard } from '../auth/auth.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
 import { boundedArray } from '../common/bounded-array';
 import { SyncError } from '../common/sync-error';
-import type { AuthUser, IndexSpace } from '../common/types';
+import type { AuthUser } from '../common/types';
 import { ZodPipe } from '../common/zod.pipe';
-import { ItemResolver } from '../sync/item-resolver';
+import { ItemResolver, type ResolvedItem } from '../sync/item-resolver';
 import { CreateOperationBody, MAX_OPERATION_ITEMS, OperationsService, ResolveOperationBody } from './operations.service';
 import { withoutNested } from './operation-types';
 import { ZipTickets } from './zip-tickets';
@@ -58,11 +57,10 @@ export class OperationsController {
   @HttpCode(200)
   async downloadZip(@CurrentUser() user: AuthUser, @Body(new ZodPipe(ZipBody)) body: z.infer<typeof ZipBody>): Promise<ZipTicketResponse> {
     if (new Set(body.itemIds).size !== body.itemIds.length) throw new SyncError('invalid_request', 'duplicate item ids');
-    const tops: { space: IndexSpace; item: Item }[] = [];
-    for (const id of body.itemIds) {
-      const r = await this.resolver.resolve(user, id, 'read');
-      if (!r.item) throw new SyncError('invalid_request', 'a space root cannot be downloaded as ZIP');
-      tops.push({ space: r.space, item: r.item });
+    const tops: ResolvedItem[] = [];
+    for (const r of await this.resolver.resolveItems(user, body.itemIds, 'read')) {
+      if (r instanceof SyncError) throw r;
+      tops.push(r);
     }
     // Its content would be read and compressed once per selected folder above it.
     if (withoutNested(tops).length < tops.length) throw new SyncError('invalid_request', 'an item is inside another selected folder');
