@@ -14,7 +14,6 @@ afterEach(cleanup);
 const src = (kind: PreviewSource['kind'], name: string, opts: Partial<PreviewSource> & { thumb?: boolean } = {}): PreviewSource => ({
   kind, name, size: 1234, mime: null,
   contentUrl: `/content/${name}?dt=t`,
-  downloadUrl: `/content/${name}?dt=t&download=1`,
   thumbnailUrl: (size) => (opts.thumb ? `/thumb/${name}?size=${size}` : null),
   rasterSafe: /\.(jpe?g|png|gif|webp|avif)$/i.test(name),
   loadText: async () => ({ text: 'hello\nworld', truncated: false, encoding: 'utf-8' }),

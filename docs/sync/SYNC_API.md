@@ -540,15 +540,17 @@ list changed. It never carries the changes themselves.
 
 ### 6.2 Download tokens (URLs without `Authorization`)
 
-`POST /sync/v1/items/:id/download-token?purpose=download|preview` (files; folders with `preview` only) →
+`POST /sync/v1/items/:id/download-token?purpose=download|preview[&version=<versionId>]` (files; folders with `preview` only) →
 `201 { url, token, expiresAt }`.
 
 - `download` (default): valid 60 s; `url = /api/sync/v1/items/<id>/content?download=1&dt=<token>`
   (attachment). For handing a download to a system downloader or browser.
 - `preview`: valid 6 h; `url = /api/sync/v1/items/<id>/content?dt=<token>` (inline).
-- Either kind of token is accepted by `GET /items/<id>/content`, `GET /items/<id>/thumbnail` and
-  the version content route (§10) of the **same** item; the purpose only sets the lifetime and the
-  `url` form (the server does not check the purpose on these routes).
+- Either kind of token is accepted by `GET /items/<id>/content` and `GET /items/<id>/thumbnail` of the
+  **same** item; `download=1` needs a `download` token (else `401`).
+- The version content route (§10) accepts a `download` token of the item, or a token minted with
+  `version=<versionId>` for exactly this version (`url` is then the version's content route). A token
+  with `version` is valid for nothing else.
 - The token is bound to the item id; for any other item it answers `401 unauthorized`. It is only
   accepted on those content/thumbnail/version-content routes. `url` is path-only: prefix it with the origin.
 - A folder with `purpose=download` (the default) → `400 invalid_request`; with `purpose=preview` the
@@ -811,7 +813,7 @@ a folder id is `400 invalid_request` whether versions are on or off.
   ```
 - `GET /sync/v1/items/:id/versions/:versionId/content` – always an attachment named
   `"<base> (v<n>).<ext>"`, `ETag: "v<n>"`, same Range/If-None-Match/If-Range rules as §6.1; accepts
-  the item's download token (`?dt=`).
+  a `download` token of the item or a token for this version (`?dt=`, §6.2).
 - `POST /sync/v1/items/:id/versions/:versionId/restore` → `200 SyncItem`: the current content
   becomes a version (`source: "restore"`), the version's bytes become current with `version + 1`
   and the same id; reported as `upsert` in `/changes`. The restored version stays in the list.

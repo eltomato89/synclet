@@ -211,20 +211,23 @@ export class SyncController {
   /**
    * Short-lived URL for a browser download (`purpose` omitted: 60 s, attachment), or with
    * `purpose=preview` a 6 h token for inline `<img>`/`<video>`/`<iframe>` use: the URL has no
-   * `download=1`, and the token is also accepted by the thumbnail route.
+   * `download=1`, and the token is also accepted by the thumbnail route. With `version=<id>` the
+   * token is for that stored version only.
    */
   @Post('items/:id/download-token')
-  async downloadToken(@CurrentUser() user: AuthUser, @Param('id') id: string, @Query('purpose') purpose?: string) {
+  async downloadToken(@CurrentUser() user: AuthUser, @Param('id') id: string, @Query('purpose') purpose?: string, @Query('version') version?: string) {
     if (purpose !== undefined && purpose !== 'download' && purpose !== 'preview') throw new SyncError('invalid_request', 'invalid purpose');
+    if (version !== undefined && !UUID.test(version)) throw new SyncError('invalid_request', 'invalid version');
     const preview = purpose === 'preview';
     // Folders: preview tokens only, for their thumbnail (a mosaic of the children's thumbnails).
     const { space, item: row } = preview ? await this.resolveItem(user, id, 'read') : await this.resolveFile(user, id, 'read');
+    if (version !== undefined && row.type !== 'file') throw new SyncError('invalid_request', 'not a file');
     const syncId = toSyncId(row);
     const ttl = preview ? PREVIEW_TOKEN_TTL_S : DOWNLOAD_TOKEN_TTL_S;
-    const dt = await this.auth.signDownloadToken(user.id, syncId, ttl, space.id);
-    const query = `${preview ? '' : 'download=1&'}dt=${encodeURIComponent(dt)}`;
+    const dt = await this.auth.signDownloadToken(user.id, syncId, ttl, space.id, { purpose: preview ? 'preview' : 'download', version });
+    const query = `${preview || version ? '' : 'download=1&'}dt=${encodeURIComponent(dt)}`;
     return {
-      url: row.type === 'folder' ? `/api/sync/v1/items/${syncId}/thumbnail?composite=1&${query}` : `/api/sync/v1/items/${syncId}/content?${query}`,
+      url: version ? `/api/sync/v1/items/${syncId}/versions/${version}/content?${query}` : row.type === 'folder' ? `/api/sync/v1/items/${syncId}/thumbnail?composite=1&${query}` : `/api/sync/v1/items/${syncId}/content?${query}`,
       token: dt,
       expiresAt: new Date(Date.now() + ttl * 1000).toISOString(),
     };

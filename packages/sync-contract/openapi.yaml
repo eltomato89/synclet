@@ -633,6 +633,7 @@ paths:
       summary: Short-lived, item-bound URL for a browser or system downloader
       parameters:
         - { name: purpose, in: query, required: false, schema: { type: string, enum: [download, preview], default: download } }
+        - { name: version, in: query, required: false, description: Token for this stored version only, schema: { type: string, format: uuid } }
       responses:
         '201':
           description: Token and ready-to-use relative URL.
