@@ -266,6 +266,29 @@ final class LoginModelTests: XCTestCase {
         XCTAssertNil(harness.accounts.entries.first?.account.pinnedCertificate)
     }
 
+    func testOnlySigningInAgainChangesTheAddressOfAnAccount() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["nas.local": server, "files.example.test": server])
+        let stored = try await harness.accounts.add(server: URL(string: "https://nas.local")!, tokens: harness.tokens(server))
+
+        let added = makeModel("files.example.test", browser: FakeBrowser(redirect: FakeBrowser.echo))
+        await added.signIn()
+        XCTAssertEqual(added.errorMessage, AccountAddressConflict(account: "jens@nas.local").errorDescription)
+        XCTAssertEqual(harness.accounts.entries.map(\.title), ["jens@nas.local"])
+        XCTAssertEqual(harness.accounts.entries.first?.status, .ok)
+        XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_1")
+
+        let again = LoginModel(accounts: harness.accounts, prefill: stored, session: MockURLProtocol.session(),
+                               browser: FakeBrowser(redirect: FakeBrowser.echo))
+        again.serverInput = "files.example.test"
+        await again.signIn()
+        XCTAssertNil(again.errorMessage)
+        XCTAssertEqual(harness.accounts.entries.map(\.title), ["jens@files.example.test"])
+        XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_2")
+        XCTAssertEqual(harness.domains.removeCalls, [], "changes that are not uploaded stay")
+        XCTAssertEqual(harness.resolver.resolvedTransient.last, stored.key16)
+    }
+
     func testHTTPToAnotherDeviceIsRefused() async {
         MockURLProtocol.reset { _ in .html(200) }
         let model = makeModel("http://192.168.1.10:3000", browser: FakeBrowser(redirect: FakeBrowser.echo))

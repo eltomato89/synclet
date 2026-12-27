@@ -71,8 +71,12 @@ export class AppLoginController {
 
   @Post('refresh')
   @HttpCode(200)
-  refresh(@Body(new ZodPipe(RefreshBody)) body: z.infer<typeof RefreshBody>, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    this.limits.takeIp(ipKey(req.ip), reply);
-    return this.appLogin.refresh(body.refreshToken, req.headers['user-agent']);
+  async refresh(@Body(new ZodPipe(RefreshBody)) body: z.infer<typeof RefreshBody>, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
+    // As in AuthController.refresh: several apps behind one address must not use up its sign-in limit.
+    const lookup = this.limits.sessionToken(ipKey(req.ip), reply);
+    return this.appLogin.refresh(body.refreshToken, req.headers['user-agent']).catch((e) => {
+      if (e instanceof SyncError && e.code === 'unauthorized') lookup.unknown();
+      throw e;
+    });
   }
 }

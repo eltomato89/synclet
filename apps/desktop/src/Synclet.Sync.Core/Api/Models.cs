@@ -45,6 +45,8 @@ public static class SyncErrorCodes
     public const string RateLimited = "rate_limited";
     /// <summary>Client-side, status 200: a bounded range request was answered with the whole file (content changed).</summary>
     public const string RangeIgnored = "range_ignored";
+    /// <summary>Client-side: a local file keeps being written while it is uploaded.</summary>
+    public const string FileChanging = "file_changing";
 }
 
 /// <summary>Per-item permissions (§4.5).</summary>

@@ -53,6 +53,7 @@ public class StringsTests
         [
             SyncErrorCodes.TooLarge, SyncErrorCodes.InsufficientStorage, SyncErrorCodes.InvalidName,
             SyncErrorCodes.Forbidden, SyncErrorCodes.NameConflict, SyncErrorCodes.SpaceUnavailable,
+            SyncErrorCodes.FileChanging,
         ];
         foreach (var code in mapped)
         {

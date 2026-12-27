@@ -218,6 +218,28 @@ describe('Versions', () => {
       await expect(stat(path.join(versionsDir(), user.id, f.id))).rejects.toMatchObject({ code: 'ENOENT' });
     });
 
+    it.each([['empty', []], ['not an array', {}]])('prune keeps the versions of an item in the trash whose manifest is %s', async (_what, manifest) => {
+      const f = await files.upload(space, null, 'a.txt', body('1'), {});
+      await files.replaceContent(space, f.id, body('2'), { ifMatchVersion: null });
+      await files.remove(space, f.id);
+      await files.pendingTrash();
+      await ctx.prisma.trashEntry.updateMany({ data: { manifest } });
+      await ctx.prisma.item.delete({ where: { id: f.id } }); // tombstone purged
+      expect((await versions.prune()).orphaned).toBe(0);
+      expect((await rows()).map((r) => r.itemId)).toEqual([f.id]);
+    });
+
+    it('prune keeps the versions of a file inside a trashed folder', async () => {
+      const dir = await files.createFolder(space, null, 'Docs');
+      const f = await files.upload(space, dir.id, 'a.txt', body('1'), {});
+      await files.replaceContent(space, f.id, body('2'), { ifMatchVersion: null });
+      await files.remove(space, dir.id);
+      await files.pendingTrash();
+      await ctx.prisma.item.deleteMany(); // tombstones purged
+      expect((await versions.prune()).orphaned).toBe(0);
+      expect((await rows()).map((r) => r.itemId)).toEqual([f.id]);
+    });
+
     it('GC keeps derivatives of a content hash referenced only by a version', async () => {
       const f = await files.upload(space, null, 'p.txt', body('picture'), {});
       const sha = f.contentHash!;

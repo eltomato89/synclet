@@ -149,6 +149,7 @@ public sealed partial class AddAccountViewModel : ObservableObject
         OperationCanceledException => Strings.Format("AddAccount_Network", origin.Authority),
         LoginException { Failure: LoginFailure.Denied } l => Strings.Format("AddAccount_Denied", l.Error ?? "access_denied"),
         LoginException => Strings.Get("AddAccount_NotVerified"),
+        AccountAtOtherAddressException { Existing: var known } => Strings.Format("AddAccount_OtherAddress", known.Slug, known.Origin.Authority),
         Exception when ServerCertificateException.Find(e) is not null => Strings.Format("AddAccount_CertificateChanged", origin.Authority),
         SyncApiException { IsTransport: true } or HttpRequestException =>
             Strings.Format("AddAccount_Network", origin.Authority),

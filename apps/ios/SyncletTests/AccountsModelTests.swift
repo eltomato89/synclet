@@ -124,6 +124,47 @@ final class AccountsModelTests: XCTestCase {
         XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_2")
     }
 
+    /// The registration already ends the previous device: what still runs with its token is refused
+    /// before the new one is stored. That only suspends; nothing is signed out or removed.
+    func testRefusalsOfThePreviousTokenDuringASignInAreHarmless() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["files.example.test": server])
+        let origin = URL(string: "https://files.example.test")!
+        let stored = try await harness.accounts.add(server: origin, tokens: harness.tokens(server))
+        let accounts = harness.accounts, manager = harness.manager
+        let queue = UploadQueue(directory: harness.directory.appending(path: "uploads"))
+        let center = UploadCenter(queue: queue, signal: { _ in }) { _ in FakeUploadDriver() }
+        center.bind(to: accounts)
+        let file = harness.directory.appending(path: "a.txt")
+        try Data("a".utf8).write(to: file)
+        await center.enqueue(urls: [file], accountKey: stored.key, parentId: "root", parentName: "Meine Dateien")
+        let upload = try XCTUnwrap(center.entries.first?.id)
+        nonisolated(unsafe) var refused = 0
+        MockURLProtocol.reset { request in
+            let response = server.respond(request)
+            // The new token is asked for the account; the stored one is still the previous one.
+            guard request.method == "GET", request.path == "/api/sync/v1/account" else { return response }
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    XCTAssertEqual(manager.credentials.token(for: stored.key), "syd_srv1_1")
+                    AuthFailureSignal.report(container: accounts.container, key16: stored.key16, post: false)
+                    queue.update(id: upload) { $0.status = .failed; $0.failure = .signedOut }
+                    accounts.processAuthFailures()
+                    XCTAssertEqual(accounts.entries.map(\.status), [.signInRequired])
+                    refused += 1
+                }
+            }
+            return response
+        }
+        try await harness.accounts.add(server: origin, tokens: harness.tokens(server))
+        XCTAssertEqual(refused, 1)
+        XCTAssertEqual(harness.accounts.entries.map(\.status), [.ok])
+        XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_2")
+        XCTAssertEqual(harness.domains.removeCalls, [])
+        XCTAssertEqual(queue.entry(id: upload)?.status, .waiting, "goes on by itself")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: queue.fileURL(for: upload).path))
+    }
+
     func testRefusedCertificateKeepsTheAccountAndRecoversAfterTheCheck() async throws {
         let server = FakeSynclet(serverId: "srv1")
         Harness.serve(["nas.local": server])

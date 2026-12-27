@@ -43,6 +43,7 @@
   <data name="Problem_forbidden" xml:space="preserve"><value>Not allowed here – the change was not transferred.</value></data>
   <data name="Problem_name_conflict" xml:space="preserve"><value>An item with this name already exists at the destination.</value></data>
   <data name="Problem_space_unavailable" xml:space="preserve"><value>The storage of this space can’t be reached on the server right now.</value></data>
+  <data name="Problem_file_changing" xml:space="preserve"><value>This file keeps changing – it will be uploaded once it settles.</value></data>
   <data name="SignOut_Title" xml:space="preserve"><value>Sign out {0}?</value></data>
   <data name="SignOut_Explanation" xml:space="preserve"><value>Your files stay on the server. The folder and the copies downloaded to this device are removed.</value></data>
   <data name="SignOut_Unsynced" xml:space="preserve"><value>{0} file(s) have not been uploaded yet:</value></data>
@@ -77,6 +78,7 @@
   <data name="AddAccount_Network" xml:space="preserve"><value>{0} cannot be reached. Check the address and your connection.</value></data>
   <data name="AddAccount_NoServer" xml:space="preserve"><value>No Synclet server at {0}</value></data>
   <data name="AddAccount_Denied" xml:space="preserve"><value>The sign-in was refused ({0}).</value></data>
+  <data name="AddAccount_OtherAddress" xml:space="preserve"><value>The account “{0}” is already signed in here with the address {1}. If the address of your server has changed, open that account, choose “Sign In Again…” and enter the new address there. Nothing was changed.</value></data>
   <data name="AddAccount_NotVerified" xml:space="preserve"><value>The sign-in could not be verified. Please try again.</value></data>
   <data name="AddAccount_Failed" xml:space="preserve"><value>The sign-in failed: {0}</value></data>
   <data name="Settings_Title" xml:space="preserve"><value>Settings</value></data>
