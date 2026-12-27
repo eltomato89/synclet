@@ -29,7 +29,7 @@ permissions:
 concurrency:
   # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
   group: desktop-live-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   live:
