@@ -279,6 +279,52 @@ describe('OperationsRunner', () => {
     expect(await names(teamRoot())).toEqual(['a.txt', 'b.txt']);
   });
 
+  describe('a crash right after an item was committed', () => {
+    /** The process dies before the runner's own progress write; then the server starts again. */
+    const crashAfterFirstItem = async (payload: unknown) => {
+      const r = runner as unknown as { saveItemDone(...args: unknown[]): Promise<boolean> };
+      jest.spyOn(r, 'saveItemDone').mockResolvedValueOnce(false);
+      const { id } = await start(payload);
+      await runner.idle();
+      expect((await op(id)).status).toBe('running');
+      expect(await runner.recover()).toBe(1);
+      runner.kick();
+      await runner.idle();
+      return op(id);
+    };
+
+    it('delete: the item in the trash is reported as done', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const b = await upload('root', 'b.txt', 'b');
+      const done = await crashAfterFirstItem({ kind: 'delete', itemIds: [a.id, b.id] });
+      expect(done).toMatchObject({ status: 'done', doneItems: 2, doneBytes: 3, results: [{ sourceId: a.id, name: 'a.txt', outcome: 'done' }, { sourceId: b.id, outcome: 'done' }] });
+      await files.pendingTrash();
+      expect(await ctx.prisma.trashEntry.count()).toBe(2);
+    });
+
+    it('copy: the item is not copied again and does not conflict with its own copy', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const b = await upload('root', 'b.txt', 'b');
+      const done = await crashAfterFirstItem({ kind: 'copy', itemIds: [a.id, b.id], targetId: teamRoot() });
+      expect(done).toMatchObject({ status: 'done', doneItems: 2, doneBytes: 3, conflict: null });
+      expect(done.results.map((x: { outcome: string }) => x.outcome)).toEqual(['done', 'done']);
+      expect(await names(teamRoot())).toEqual(['a.txt', 'b.txt']);
+      const copied = await ctx.prisma.item.findFirstOrThrow({ where: { spaceId: team.id, name: 'a.txt', deletedAt: null } });
+      expect(done.results[0].resultId).toBe(`f_${copied.id}`);
+      // Into the source folder, where a second run would silently make one more copy.
+      const again = await crashAfterFirstItem({ kind: 'copy', itemIds: [a.id], targetId: 'root' });
+      expect(again.status).toBe('done');
+      expect(await names('root')).toEqual(['a (2).txt', 'a.txt', 'b.txt']);
+    });
+
+    it('move: the item is reported as done', async () => {
+      const a = await upload('root', 'a.txt', 'aa');
+      const done = await crashAfterFirstItem({ kind: 'move', itemIds: [a.id], targetId: teamRoot() });
+      expect(done).toMatchObject({ status: 'done', results: [{ sourceId: a.id, outcome: 'done', resultId: a.id }] });
+      expect(await names(teamRoot())).toEqual(['a.txt']);
+    });
+  });
+
   it('runs one operation per user and at most two at a time', async () => {
     const bob = await createTestUser(ctx, 'bob');
     const bobToken = await tokenOf(bob);

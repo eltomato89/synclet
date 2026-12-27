@@ -738,12 +738,12 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * (else 409 `conflict`), resolves the name (`onConflict`: fail → `name_conflict` with the existing
    * row, rename → "Name (2)"), publishes the copy by rename and creates rows with new ids for the
    * whole subtree (paths of the source, stats of the copy, contentHash if the source is indexed as it is), journaled
-   * as upserts. `beforePublish` runs once the temp tree is complete, before the publish transaction.
+   * as upserts. `beforePublish` runs once the temp tree is complete, before the publish transaction, `inTx` as the last step of it.
    * Share links and versions are not copied. The temp tree never survives the call.
    */
   async copy(
     src: IndexSpace, dst: IndexSpace, itemId: string, targetParent: string | null,
-    opts: { onConflict: OnConflict; onProgress?(bytes: number): void; signal?: AbortSignal; beforePublish?(): Promise<void> },
+    opts: { onConflict: OnConflict; onProgress?(bytes: number): void; signal?: AbortSignal; beforePublish?(): Promise<void>; inTx?(tx: Tx, copy: Item): Promise<void> },
   ): Promise<Item> {
     const pre = await this.prisma.$transaction(async (tx) => {
       const item = await this.store.getLive(tx, src.id, itemId);
@@ -823,6 +823,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         // Like announce(): only the top item can have same-key siblings, everything below is new.
         const same = await this.store.sameKeySiblings(tx, dst.id, targetParent, [top.nameKey], new Set([top.id]));
         await this.journal.record(tx, dst.id, [...rows.map((r) => ({ id: r.id!, type: r.type })), ...same], 'upsert');
+        await opts.inTx?.(tx, top);
         return top;
       }, { ...TX_OPTS, timeout: Math.max(TX_OPTS.timeout, stats.size * 5 + 30_000) });
     } catch (e) {
@@ -917,9 +918,9 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    * system, so neither the indexer nor a concurrent API call can ever see it half-gone); the
    * possibly slow copy to /meta happens after commit, in the background (`pendingTrash()`).
    * A crash in between is finished by `recoverStagedTrash()` at the next start, a failed copy is
-   * repeated by `TrashService.retryMoves()`.
+   * repeated by `TrashService.retryMoves()`. `inTx` runs as the last step of the transaction.
    */
-  async remove(space: IndexSpace, itemId: string, deletedBy?: string, opts: { ifMatchEtag?: string } = {}): Promise<void> {
+  async remove(space: IndexSpace, itemId: string, deletedBy?: string, opts: { ifMatchEtag?: string; inTx?(tx: Tx): Promise<void> } = {}): Promise<void> {
     const trashId = randomUUID();
     const staging = path.join(this.root(space), trashStagingName(trashId));
     let staged: { from: string; storePath: string } | null = null;
@@ -955,6 +956,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         await this.journal.record(tx, space.id, gone, 'delete');
         const sibs = await this.store.sameKeySiblings(tx, space.id, item.parentId, [item.nameKey], new Set([item.id]));
         await this.journal.record(tx, space.id, sibs, 'upsert');
+        await opts.inTx?.(tx);
       }, TX_OPTS);
     } catch (e) {
       // Rolled back after vacating: put the entry back where the DB still expects it.
