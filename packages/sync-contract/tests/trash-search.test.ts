@@ -56,8 +56,8 @@ describe('trash with a device token', () => {
     expect(gone.json().code).toBe('not_found');
   });
 
-  it('DELETE /trash empties the trash and reports {removed}', async () => {
-    // Only the entry of this test is removed from the user's perspective: it must be counted.
+  // Removes everything in the account's personal trash, also what the suite did not put there.
+  it.skipIf(!ctx.throwawayAccount)('DELETE /trash empties the trash and reports {removed}', async () => {
     const f = await uploadFile(api, box.id, 'empty-me.txt', 'x');
     expect((await api.del(`/sync/v1/items/${f.id}`)).status).toBe(204);
     const res = await api.del('/trash');

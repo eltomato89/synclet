@@ -22,7 +22,7 @@ function refreshCookie(res: Res): string | null {
   return null;
 }
 
-async function authenticate(anon: SyncletClient): Promise<{ token: string; webToken: string | null; login: ContractContext['login']; refresh: string | null }> {
+async function authenticate(anon: SyncletClient): Promise<{ token: string; webToken: string | null; login: ContractContext['login']; refresh: string | null; created?: boolean }> {
   let user = env('SYNCLET_USER');
   let password = env('SYNCLET_PASSWORD');
   if (env('SYNCLET_SETUP') === '1') {
@@ -31,7 +31,7 @@ async function authenticate(anon: SyncletClient): Promise<{ token: string; webTo
       user ??= 'contract';
       password ??= randomBytes(18).toString('base64url');
       const res = expectStatus(await anon.post('/setup', { setupToken: env('SYNCLET_SETUP_TOKEN'), username: user, displayName: 'Contract Admin', password }), 201, 'POST /setup');
-      return { token: res.json().accessToken, webToken: res.json().accessToken, login: { login: user, password }, refresh: refreshCookie(res) };
+      return { token: res.json().accessToken, webToken: res.json().accessToken, login: { login: user, password }, refresh: refreshCookie(res), created: true };
     }
     if (!user || !password) throw new Error('SYNCLET_SETUP=1 but the instance is already set up: also pass SYNCLET_USER and SYNCLET_PASSWORD (or SYNCLET_TOKEN)');
   }
@@ -87,6 +87,7 @@ export default async function setup(project: TestProject) {
     folderId: folder.id, folderName,
     skipThumbnails: env('SYNCLET_SKIP_THUMBNAILS') === '1' ? 'SYNCLET_SKIP_THUMBNAILS=1 (no derivatives worker running)' : null,
     thumbnailTimeoutMs: Number(env('SYNCLET_THUMBNAIL_TIMEOUT_MS') ?? 60_000),
+    throwawayAccount: auth.created === true || env('SYNCLET_CONTRACT_DESTRUCTIVE') === '1',
   };
   project.provide('contract', context);
 
