@@ -503,14 +503,16 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
         }
 
         // A folder that was never populated holds nothing local; enumerating it would ask for its placeholders.
-        if (entry is { IsFolder: true, Populated: false, ItemId: not null })
+        // A link in it (never entered) keeps the folder, like a local-only item.
+        var hasLinks = _fs.HasLinks(path);
+        if (entry is { IsFolder: true, Populated: false, ItemId: not null } && !hasLinks)
         {
             _ph.Delete(path);
             _state.RemoveSubtree(path);
             return true;
         }
 
-        var empty = true;
+        var empty = !hasLinks;
         // Known children are addressed by their stored path (the disk name may differ in case).
         foreach (var (disk, stored) in MatchChildren(path))
             empty &= RemoveLocal(stored?.Path ?? RelPath.Combine(path, RelPath.Name(disk.Path)), batch);
@@ -577,6 +579,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             RemoveLocal(sibling.Path, batch);
             if (_state.Get(sibling.Path) is not null) return false;
         }
+        if (_fs.IsLink(RelPath.Combine(parentPath, name))) return false;
         // The folder being populated is not enumerated (on Windows that would ask for its placeholders again).
         // Only untracked disk siblings count here; stored ones were checked above.
         if (parentPath == batch.Populating) return true;

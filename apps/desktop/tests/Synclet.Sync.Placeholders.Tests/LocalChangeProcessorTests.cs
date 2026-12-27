@@ -78,6 +78,33 @@ public sealed class LocalChangeProcessorTests : IDisposable
     }
 
     [Fact]
+    public async Task Links_are_not_uploaded()
+    {
+        Start();
+        _fs.UserCreateFolder($"{Top}/Neu");
+        _fs.UserLink($"{Top}/Neu/innen", "secret.txt");
+        _fs.UserLink($"{Top}/link", "secret.txt");
+        await _processor.ScanAsync();
+        await Settle(5);
+
+        Assert.Equal(["CreateFolder root Neu"], _actions.Calls);
+    }
+
+    [Fact]
+    public async Task Replacing_a_folder_by_a_link_does_not_delete_it_on_the_server()
+    {
+        _view.Items["d1"] = Folder("d1", Root, "Docs");
+        Start();
+        _fs.UserDelete($"{Top}/Docs");
+        _fs.UserLink($"{Top}/Docs", "a.txt"); // moved to another drive, a junction in its place
+        await _processor.ScanAsync();
+        await Settle(10);
+
+        Assert.Empty(_actions.Calls);
+        Assert.NotNull(_fs.Find($"{Top}/Docs/a.txt"));
+    }
+
+    [Fact]
     public async Task Failed_adoption_is_retried_and_a_change_meanwhile_becomes_a_new_version()
     {
         Start();

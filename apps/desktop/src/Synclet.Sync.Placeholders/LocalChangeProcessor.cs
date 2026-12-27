@@ -623,6 +623,14 @@ public sealed class LocalChangeProcessor : IDisposable
                 Resolved(path);
                 return null;
             }
+            if (_fs.IsLink(path))
+            {
+                // Replaced by a link (e.g. the folder was moved to another drive): no longer synced here, but that
+                // is no reason to delete it on the server.
+                _state.RemoveSubtree(path);
+                Resolved(path);
+                return null;
+            }
             // A missing parent is handled on its own (its delete takes the subtree along).
             var parent = RelPath.Parent(path);
             if (parent.Length > 0 && _state.Get(parent) is not null && _fs.GetEntry(parent) is null) return null;
