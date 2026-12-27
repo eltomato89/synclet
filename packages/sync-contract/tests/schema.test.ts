@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { contract } from '../src/context.js';
-import { lenient, schemaErrors } from '../src/schema.js';
+import { doc, lenient, schemaErrors } from '../src/schema.js';
 
 const { api } = contract();
 
@@ -18,5 +18,19 @@ describe('schema validator', () => {
     }
     expect(schemaErrors('SyncItem', { ...root, size: '0' })).toMatch(/integer/);
     expect(schemaErrors('SyncChange', { op: 'remove', id: 'root' })).not.toBe('');
+  });
+});
+
+// Answers that need two file systems or a full disk, so the live suite cannot provoke them
+// (the server side is covered by apps/server/src/files/cross-space-move.e2e.spec.ts).
+describe('documented responses', () => {
+  const described = (path: string, method: string, status: string) => {
+    const r = doc.paths[path]?.[method]?.responses[status];
+    return r?.$ref ? doc.components.responses[r.$ref.split('/').pop()!]?.description : r?.description;
+  };
+
+  it('PATCH /items/{id}: 409 is name_conflict or conflict, 507 insufficient_storage', () => {
+    expect(described('/sync/v1/items/{id}', 'patch', '409')).toMatch(/`name_conflict`.*`conflict`/s);
+    expect(described('/sync/v1/items/{id}', 'patch', '507')).toMatch(/`insufficient_storage`/);
   });
 });

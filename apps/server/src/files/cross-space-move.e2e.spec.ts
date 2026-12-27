@@ -5,6 +5,7 @@ import type { IndexSpace, IndexUser } from '../common/types';
 import { AuthService } from '../auth/auth.service';
 import { IndexerService } from '../indexer/indexer.service';
 import { FilesService } from './files.service';
+import * as fsOps from './fs-ops';
 
 const exists = (p: string) => stat(p).then(() => true, () => false);
 
@@ -159,7 +160,7 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       };
       const res = await api('PATCH', `/items/${folder.id}`, { payload: { parentId: `r_${team.id}` } });
       expect(res.statusCode).toBe(409);
-      expect(res.json().code).toBe('conflict');
+      expect(res.json()).toMatchObject({ code: 'conflict', item: { id: folder.id } });
       expect(await readFile(path.join(home(), 'W', 'w.txt'), 'utf8')).toBe('newer');
       expect(await exists(path.join(team.rootPath, 'W'))).toBe(false);
       expect((await ctx.prisma.item.findFirstOrThrow({ where: { id: folder.id.slice(2) } })).spaceId).toBe(alice.id);
@@ -169,6 +170,24 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
       files.moveOps.moveNoReplace = jest.fn().mockRejectedValueOnce(exdev()).mockImplementation(real);
       expect((await api('PATCH', `/items/${folder.id}`, { payload: { parentId: `r_${team.id}` } })).statusCode).toBe(200);
       expect(await readFile(path.join(team.rootPath, 'W', 'w.txt'), 'utf8')).toBe('newer');
+    });
+
+    it('a full disk at the target → 507 insufficient_storage, source intact', async () => {
+      const f = (await api('POST', '/items/upload?parentId=root&name=full.txt', { body: 'mine' })).json();
+      const copy = jest.spyOn(fsOps, 'copyTree').mockImplementation(async (_src, dst) => {
+        await writeFile(dst, 'mi'); // partial copy
+        throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+      });
+      try {
+        const res = await api('PATCH', `/items/${f.id}`, { payload: { parentId: `r_${team.id}` } });
+        expect(res.statusCode).toBe(507);
+        expect(res.json().code).toBe('insufficient_storage');
+      } finally {
+        copy.mockRestore();
+      }
+      expect(await readFile(path.join(home(), 'full.txt'), 'utf8')).toBe('mine');
+      expect((await ctx.prisma.item.findFirstOrThrow({ where: { id: f.id.slice(2) } })).spaceId).toBe(alice.id);
+      expect(await temps()).toEqual([]);
     });
 
     it('a failure at publish (name taken meanwhile) → 409, source intact, temp copy removed', async () => {
