@@ -7,6 +7,8 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -15,6 +17,7 @@ import tech.jensk.synclet.core.account.Account
 import tech.jensk.synclet.core.account.AccountSession
 import tech.jensk.synclet.core.account.AccountTokens
 import tech.jensk.synclet.core.account.ShareTarget
+import tech.jensk.synclet.core.upload.EnqueueResult
 import tech.jensk.synclet.testing.D1
 import tech.jensk.synclet.testing.MainDispatcherRule
 import tech.jensk.synclet.testing.api
@@ -35,7 +38,7 @@ class ShareViewModelTest {
 
     private fun vm(
         accounts: List<Account> = listOf(account), last: ShareTarget? = null,
-        upload: suspend (ShareTarget) -> Int = { 1 }, remember: suspend (ShareTarget) -> Unit = { },
+        upload: suspend (ShareTarget) -> EnqueueResult<String> = { EnqueueResult(1, emptyList()) }, remember: suspend (ShareTarget) -> Unit = { },
     ) = ShareViewModel(accounts, key.takeIf { accounts.isNotEmpty() }, last, { if (it == key) session() else null }, "My Files", upload, remember)
 
     private fun ShareViewModel.settle() = runBlocking { withTimeout(5_000) { state.first { !it.checking } } }
@@ -54,12 +57,25 @@ class ShareViewModelTest {
 
     @Test fun uploadEnqueuesAndRemembersTheTarget() = runBlocking {
         val uploaded = mutableListOf<ShareTarget>(); val remembered = mutableListOf<ShareTarget>()
-        val vm = vm(upload = { uploaded += it; 3 }, remember = { remembered += it })
+        val vm = vm(upload = { uploaded += it; EnqueueResult(3, emptyList()) }, remember = { remembered += it })
         val target = vm.settle().target!!
         vm.upload().join()
         assertEquals(listOf(target), uploaded)
         assertEquals(listOf(target), remembered)
         assertEquals(3, vm.state.value.done)
+    }
+
+    @Test fun aPartialFailureKeepsTheCardOpenUntilTheRestIsQueued() = runBlocking {
+        val results = ArrayDeque(listOf(EnqueueResult(4, listOf("c.jpg")), EnqueueResult(1, emptyList<String>())))
+        val vm = vm(upload = { results.removeFirst() })
+        vm.settle()
+        vm.upload().join()
+        assertNull(vm.state.value.done)
+        assertEquals(4, vm.state.value.queued)
+        assertEquals(listOf("c.jpg"), vm.state.value.failed)
+        assertFalse(vm.state.value.busy)
+        vm.upload().join()                          // only the failed one is left to upload
+        assertEquals(5, vm.state.value.done)
     }
 
     @Test fun noAccountShowsSignInHint() {
