@@ -8,7 +8,8 @@ namespace Synclet.Sync.Windows;
 /// FETCH_DATA): pinned files that are new or got a new version. Never runs inside a Cloud Files callback or under the
 /// engine lock. A path queued twice before it ran is hydrated once; a folder or an already hydrated file is skipped.
 /// A path that does not exist yet (its listing is still being answered) and a failed download are tried again after
-/// <see cref="RetryDelay"/> (doubling), <see cref="Attempts"/> times in all; then <see cref="Failed"/> is raised.
+/// <see cref="RetryDelay"/> (doubling), <see cref="Attempts"/> times in all; then <see cref="Failed"/> is raised (the host asks for it again later, see
+/// <see cref="Synclet.Sync.Placeholders.DownloadRetries"/>).
 /// </summary>
 internal sealed class HydrationQueue : IAsyncDisposable
 {
@@ -34,6 +35,9 @@ internal sealed class HydrationQueue : IAsyncDisposable
 
     /// <summary>A path finished (hydrated, skipped or given up); for tests.</summary>
     internal event Action<string>? Done;
+
+    /// <summary>The content of a path is on this device (downloaded now or before).</summary>
+    public event Action<string>? Succeeded;
 
     /// <summary>A download was given up after <see cref="Attempts"/> tries: (path, last error, or null when the file never appeared).</summary>
     public event Action<string, Exception?>? Failed;
@@ -95,6 +99,7 @@ internal sealed class HydrationQueue : IAsyncDisposable
                     continue;
                 }
                 if (retry && !_stopping) Raise(() => Failed?.Invoke(work.Path, error));
+                if (!retry) Raise(() => Succeeded?.Invoke(work.Path));
                 Raise(() => Done?.Invoke(work.Path));
             }
         }

@@ -352,6 +352,32 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Pinned_file_whose_download_failed_is_downloaded_after_a_reconnect()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "keep.txt", "always here");
+        await StartAsync();
+        var resolved = new System.Collections.Concurrent.ConcurrentQueue<LocalProblem>();
+        _host!.ProblemResolved += resolved.Enqueue;
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "keep.txt");
+        _server.BeforeCall = c =>
+        {
+            if (c.StartsWith("download", StringComparison.Ordinal)) throw new SyncApiException(0, null, "offline", null, null);
+        };
+        await _host.Pins.PinAsync(file.Id, Ct);
+        var problem = await Eventually(() => Problems().FirstOrDefault(p => p.Code == HostProblemCodes.DownloadFailed));
+        Assert.True(IsDehydrated(path));
+
+        _server.BeforeCall = null;
+        _ = _events!.PushAsync(new SyncEvent.Hello("0", new Dictionary<string, string>()));
+
+        await Eventually(() => !IsDehydrated(path));
+        await Eventually(() => resolved.Contains(problem));
+        Assert.Equal("always here", await File.ReadAllTextAsync(path, Ct));
+    }
+
+    [Fact]
     public async Task Free_up_space_dehydrates_and_unpins()
     {
         RequireWindows();
