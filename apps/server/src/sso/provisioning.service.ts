@@ -112,12 +112,13 @@ export class ProvisioningService {
 
   private async create(claims: SsoClaims, policy: SsoPolicy, email: string | null): Promise<User> {
     const role = intersects(claims.groups, policy.adminGroups) ? 'admin' : 'user';
-    // Only a verified email that nobody else uses is stored (an unverified one could later be used to link a victim's login).
-    const storeEmail = claims.emailVerified && email && !(await this.prisma.user.findUnique({ where: { email } })) ? email : null;
     const base = sanitizeUsername(claims.preferredUsername || email?.split('@')[0] || claims.name || claims.subject);
     const displayName = (claims.name?.trim() || claims.preferredUsername?.trim() || base).slice(0, 100);
     for (let attempt = 0; attempt < 5; attempt++) {
       const username = await this.freeUsername(base);
+      // Only a verified email that nobody else uses is stored (an unverified one could later be used to link a
+      // victim's login). Looked up on every attempt: a concurrent login may have taken it.
+      const storeEmail = claims.emailVerified && email && !(await this.prisma.user.findUnique({ where: { email } })) ? email : null;
       try {
         const user = await this.users.createExternal(
           { username, displayName, email: storeEmail, role },

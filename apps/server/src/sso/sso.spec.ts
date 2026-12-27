@@ -1,10 +1,11 @@
-import { stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
 import { FakeIdp, startFakeIdp } from '../../test/fake-idp';
 import { SecretBox } from '../common/secret-box';
 import { AuthService } from '../auth/auth.service';
+import { UsersService } from '../auth/users.service';
 import { safeReturnPath } from './oidc.service';
 import { ProvisioningService, SsoClaims } from './provisioning.service';
 import { OIDC_SECRET_PURPOSE, SsoPolicy, SsoSettingsService } from './sso-settings.service';
@@ -304,6 +305,33 @@ describe('SSO', () => {
       await putSso({ oidc: { buttonLabel: 'New label' } });
       await oidcLogin({ sub: 'r-1', preferred_username: 'rita' });
       expect(idp.discoveries).toBeGreaterThan(before);
+    });
+  });
+
+  describe('concurrent first logins', () => {
+    const policy: SsoPolicy = { linkByEmail: false, allowedGroups: [], adminGroups: [] } as unknown as SsoPolicy;
+    const login = (subject: string, preferredUsername: string, email: string | null = null) => ctx.app.get(ProvisioningService).resolve(
+      { provider: 'https://idp', subject, preferredUsername, name: null, email, emailVerified: !!email, groups: [] } as unknown as SsoClaims, policy);
+
+    it('two users whose names differ in case only never coexist', async () => {
+      await ctx.prisma.user.create({ data: { username: 'Alice', displayName: 'a' } });
+      await expect(ctx.prisma.user.create({ data: { username: 'alice', displayName: 'b' } })).rejects.toMatchObject({ code: 'P2002' });
+      const users = await Promise.all(['Bob', 'bob', 'BOB'].map((n, i) => login(`b${i}`, n)));
+      expect(new Set(users.map((u) => u.username.toLowerCase())).size).toBe(3);
+    });
+
+    it('two logins with one verified email: both get in, one keeps the address', async () => {
+      const users = await Promise.all([login('m1', 'mia', 'm@example.com'), login('m2', 'max', 'm@example.com')]);
+      expect(users.map((u) => u.email).sort()).toEqual(['m@example.com', null]);
+      expect((await readdir(ctx.config.dataRoot)).sort()).toEqual(expect.arrayContaining(['max', 'mia']));
+    });
+
+    it('local users created at the same time: one conflict, no server error', async () => {
+      const users = ctx.app.get(UsersService);
+      const make = (username: string) => users.create({ username, displayName: 'x', password: 'correct horse battery', role: 'user', adoptExistingFolder: 'if-present' });
+      const results = await Promise.allSettled([make('Zoe'), make('zoe')]);
+      expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+      expect((results.find((r) => r.status === 'rejected') as PromiseRejectedResult).reason).toMatchObject({ code: 'name_conflict' });
     });
   });
 

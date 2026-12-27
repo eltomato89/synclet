@@ -1,5 +1,5 @@
 import { HttpException, Inject, Injectable } from '@nestjs/common';
-import type { Prisma, User } from '@prisma/client';
+import { Prisma, type User } from '@prisma/client';
 import type { PublicUser } from '@synclet/shared';
 import * as argon2 from 'argon2';
 import { access, constants, lstat, mkdir, readdir, rmdir } from 'node:fs/promises';
@@ -84,6 +84,8 @@ export class UsersService {
       });
     } catch (e) {
       if (createdRoot) await this.removeUnusedRoot(input.username);
+      // Lost a race against the same name or email. An external identity may be the duplicate itself: its caller looks.
+      if (identity.provider === 'local' && e instanceof Prisma.PrismaClientKnownRequestError && e.code === 'P2002') throw new SyncError('name_conflict', 'username or email already in use');
       throw e;
     }
     this.events.emit('user.created', { id: user.id, username: user.username });
