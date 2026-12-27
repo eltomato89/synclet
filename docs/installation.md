@@ -27,7 +27,7 @@ If the key is lost, the server does not start and says so in its log. To start o
 docker compose exec postgres psql -U synclet synclet -c 'UPDATE "ServerConfig" SET "jwtSecret" = '"''"
 ```
 
-Files, accounts and existing share links keep working. Everyone has to sign in again in the browser, the OIDC client secret has to be entered again, and the address of an existing share link can only be shown after it has been renewed.
+Files, accounts, signed-in browsers and devices, and existing share links keep working. The OIDC client secret has to be entered again, and the address of an existing share link can only be shown after it has been renewed. This signs nobody out; to do that, revoke the sessions and devices of each user in the [admin area](admin.md).
 
 ## Building from source
 
