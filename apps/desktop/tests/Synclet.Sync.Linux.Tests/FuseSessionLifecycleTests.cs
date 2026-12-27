@@ -66,6 +66,32 @@ public sealed class FuseSessionLifecycleTests
     }
 
     [Fact]
+    public void Time_before_1970_is_shown_with_a_valid_fraction()
+    {
+        var mount = NewMountPoint();
+        using var session = FuseSession.Mount(mount, new MemoryTree(TimeSpan.Zero), Options);
+        session.Start();
+
+        var result = Shell.Run($"touch -d '1969-12-31 23:59:58.25 UTC' '{mount}/Meine Dateien/hallo.txt' && "
+            + $"TZ=UTC stat -c %y '{mount}/Meine Dateien/hallo.txt'", "/");
+
+        Assert.Equal("1969-12-31 23:59:58.250000000 +0000", result.Out);
+    }
+
+    [Fact]
+    public void Special_characters_in_the_name_do_not_add_mount_options()
+    {
+        var mount = NewMountPoint();
+        using var session = FuseSession.Mount(mount, new MemoryTree(TimeSpan.Zero), Options with { FsName = @"a,ro\b" });
+        session.Start();
+
+        var line = File.ReadAllLines("/proc/mounts").Single(l => l.Split(' ')[1] == mount).Split(' ');
+
+        Assert.Equal(@"a,ro\134b", line[0]); // /proc/mounts writes a backslash in octal
+        Assert.StartsWith("rw,", line[3]);
+    }
+
+    [Fact]
     public async Task Dispose_after_connection_abort_waits_for_the_pending_reply()
     {
         var mount = NewMountPoint();

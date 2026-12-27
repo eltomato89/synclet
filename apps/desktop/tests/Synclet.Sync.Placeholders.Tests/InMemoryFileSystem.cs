@@ -133,9 +133,13 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         return n is null || n.Path.Length == 0 || IsLink(n.Path) ? null : new FileEntry(n.Path, n.IsFolder, n.IsFolder ? 0 : n.Size, n.IsFolder ? 0 : n.Mtime);
     }
 
+    /// <summary>Runs before a folder is listed.</summary>
+    public Action<string>? Listing { get; set; }
+
     public IReadOnlyList<FileEntry> GetChildren(string folderPath)
     {
         folderPath = RelPath.Normalize(folderPath);
+        Listing?.Invoke(folderPath);
         CheckAccess(folderPath);
         if (Unlistable.Contains(folderPath)) throw new UnauthorizedAccessException(folderPath);
         return _nodes.Values

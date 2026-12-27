@@ -1,13 +1,18 @@
 import Foundation
 
 /// Names of conflict copies (spec §2.7):
-/// `"<base> (Konflikt <device> <yyyy-MM-dd HH-mm>).<ext>"`.
+/// `"<base> (Conflict <device> <yyyy-MM-dd HH-mm>).<ext>"`, the word in the user's language
+/// (SYNC_API.md §6.3).
 public enum ConflictNaming {
+    /// "Conflict" / "Konflikt".
+    public static var localizedWord: String { L10n.string("conflict.word", "Conflict") }
+
     /// Name of the conflict copy of `original`, created on `device` at `date`
     /// (time in `timeZone`, default: local).
-    public static func name(original: String, device: String, date: Date, timeZone: TimeZone = .current) -> String {
+    public static func name(original: String, device: String, date: Date, timeZone: TimeZone = .current,
+                            word: String = localizedWord) -> String {
         let (base, ext) = split(original)
-        let suffix = " (Konflikt \(sanitizedDeviceName(device)) \(timestamp(date, timeZone: timeZone)))"
+        let suffix = " (\(word) \(sanitizedDeviceName(device)) \(timestamp(date, timeZone: timeZone)))"
         if let ext { return base + suffix + "." + ext }
         return base + suffix
     }

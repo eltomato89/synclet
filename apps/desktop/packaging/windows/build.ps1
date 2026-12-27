@@ -67,13 +67,15 @@ if ($Task -eq 'integration') {
     $log = Join-Path $work 'output.log'
     $done = Join-Path $work 'exitcode'
     $runner = Join-Path $work 'run.ps1'
-    $quoted = ($TestArgs | ForEach-Object { "'" + ($_ -replace "'", "''") + "'" }) -join ' '
+    # PowerShell also takes typographic quotes for single quotes; EscapeSingleQuotedStringContent doubles all of them.
+    function Quote([string]$Text) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'" }
+    $quoted = ($TestArgs | ForEach-Object { Quote $_ }) -join ' '
     # The runner writes the exit code last, so its presence means "finished".
     @"
-Set-Location '$desktop'
-& dotnet test --project $project --no-build $quoted *> '$log'
+Set-Location -LiteralPath $(Quote $desktop)
+& dotnet test --project $project --no-build $quoted *> $(Quote $log)
 # No exit code at all (dotnet did not run) counts as failure.
-Set-Content -Path '$done' -Value `$(if (`$null -eq `$LASTEXITCODE) { 1 } else { `$LASTEXITCODE })
+Set-Content -LiteralPath $(Quote $done) -Value `$(if (`$null -eq `$LASTEXITCODE) { 1 } else { `$LASTEXITCODE })
 "@ | Set-Content -Path $runner -Encoding utf8
 
     $pwsh = (Get-Process -Id $PID).Path

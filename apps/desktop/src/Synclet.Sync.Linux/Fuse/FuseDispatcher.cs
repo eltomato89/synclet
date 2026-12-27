@@ -115,7 +115,7 @@ internal sealed unsafe class FuseDispatcher(IFuseFileSystem fs, FuseOptions opti
     private static void OnRead(nint req, ulong ino, nuint size, long off, FuseFileInfo* fi) => Guard(req, d =>
     {
         var fh = fi->Fh;
-        d.Reply(req, () => d.Fs.Read(ino, fh, off, (int)size), data =>
+        d.Reply(req, () => d.Fs.Read(ino, fh, off, ToInt(size)), data =>
         {
             fixed (byte* p = data.Span) LibFuse.fuse_reply_buf(req, p, (nuint)data.Length);
         });
@@ -125,7 +125,7 @@ internal sealed unsafe class FuseDispatcher(IFuseFileSystem fs, FuseOptions opti
     private static void OnWrite(nint req, ulong ino, byte* buf, nuint size, long off, FuseFileInfo* fi) => Guard(req, d =>
     {
         var fh = fi->Fh;
-        var data = new ReadOnlySpan<byte>(buf, (int)size).ToArray();
+        var data = new ReadOnlySpan<byte>(buf, ToInt(size)).ToArray();
         Trace($"write ino={ino} off={off} len={size}");
         d.Reply(req, () => d.Fs.Write(ino, fh, off, data), n => LibFuse.fuse_reply_write(req, (nuint)n));
     });
@@ -140,7 +140,7 @@ internal sealed unsafe class FuseDispatcher(IFuseFileSystem fs, FuseOptions opti
 
     [UnmanagedCallersOnly]
     private static void OnReaddir(nint req, ulong ino, nuint size, long off, FuseFileInfo* fi) => Guard(req, d =>
-        d.Reply(req, () => d.Fs.ReadDir(ino), entries => d.ReplyDir(req, ino, entries, (int)size, off)));
+        d.Reply(req, () => d.Fs.ReadDir(ino), entries => d.ReplyDir(req, ino, entries, ToInt(size), off)));
 
     [UnmanagedCallersOnly]
     private static void OnStatfs(nint req, ulong ino) => Guard(req, d =>
@@ -206,7 +206,7 @@ internal sealed unsafe class FuseDispatcher(IFuseFileSystem fs, FuseOptions opti
         nuint used = 0;
         fixed (byte* buf = buffer)
         {
-            for (var i = (int)off; i < all.Count; i++)
+            for (var i = (int)Math.Clamp(off, 0, all.Count); i < all.Count; i++)
             {
                 var (name, entryIno, isDir) = all[i];
                 var nameBytes = Encoding.UTF8.GetBytes(name + '\0');
@@ -225,14 +225,19 @@ internal sealed unsafe class FuseDispatcher(IFuseFileSystem fs, FuseOptions opti
     private StatData ToStat(NodeAttr a)
     {
         var perms = a.IsDir ? (a.ReadOnly ? 0x16Du : 0x1EDu) : (a.ReadOnly ? 0x124u : 0x1A4u); // 0555/0755, 0444/0644
-        var ticks = a.MTime.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks;
+        // Rounded down: before 1970 the fraction still counts forwards (tv_nsec is never negative).
+        var (seconds, fraction) = Math.DivRem(a.MTime.UtcTicks - DateTimeOffset.UnixEpoch.UtcTicks, TimeSpan.TicksPerSecond);
+        if (fraction < 0) (seconds, fraction) = (seconds - 1, fraction + TimeSpan.TicksPerSecond);
         return new StatData(
             Ino: a.Ino, Mode: (a.IsDir ? SIfDir : SIfReg) | perms, Nlink: a.IsDir ? 2u : 1u, Uid: _uid, Gid: _gid,
             Size: a.Size, Blocks: (a.Size + 511) / 512, BlkSize: 4096,
-            MTimeSec: ticks / TimeSpan.TicksPerSecond, MTimeNsec: ticks % TimeSpan.TicksPerSecond * 100);
+            MTimeSec: seconds, MTimeNsec: fraction * 100);
     }
 
     // ---- plumbing --------------------------------------------------------------------------------------------
+
+    /// <summary>A request size as int; answering less than asked for is allowed (a short read, write or listing).</summary>
+    private static int ToInt(nuint size) => (int)Math.Min(size, int.MaxValue);
 
     private static DateTimeOffset FromUnix(long sec, long nsec) =>
         DateTimeOffset.UnixEpoch.AddTicks(sec * TimeSpan.TicksPerSecond + nsec / 100);

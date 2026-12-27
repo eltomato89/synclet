@@ -29,7 +29,11 @@
 "problem.invalidName" = "The name is not allowed on the server.";
 "problem.permission" = "Not allowed here – the change was not synced.";
 "problem.conflictCopy" = "Changed elsewhere – your version was saved as “%@”.";
+"problem.downloadFailed" = "Couldn’t be downloaded for offline use – will retry later.";
 "problem.attachmentFailed" = "Couldn’t be added when it was shared – not uploaded.";
+
+/* Name of a conflict copy: "a (Conflict MacBook 2026-10-03 12-50).txt". */
+"conflict.word" = "Conflict";
 
 /* Changes kept at a sign-out (PreservedFolder). */
 "preserved.folder" = "Synclet – Saved";

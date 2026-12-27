@@ -113,6 +113,9 @@ public sealed class SyncAccountRuntime : IAsyncDisposable
 
     public Account Account { get; }
 
+    /// <summary>The account's API client (sign-out needs it for <see cref="ISyncApi.UnregisterCurrentDeviceAsync"/>).</summary>
+    public ISyncApi Api => _api;
+
     /// <summary>
     /// Raised after the status changed, one at a time on a dispatcher thread with no lock of the runtime held (a
     /// handler may marshal synchronously to a UI thread). Changes in quick succession are coalesced: the snapshot

@@ -314,6 +314,31 @@ public sealed class LoginFlowTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
     }
 
+    [Theory]
+    [InlineData("?state=%ZZ&code=a", LoginFailure.StateMismatch)]
+    [InlineData("?state=s1%&code=a", LoginFailure.StateMismatch)]
+    [InlineData("?%ZZ=%&state=s1", LoginFailure.MissingCode)]
+    [InlineData("?state=s1&error=%E4%", LoginFailure.Denied)]
+    public async Task Receiver_refuses_a_malformed_redirect(string query, LoginFailure expected)
+    {
+        await using var receiver = LoopbackReceiver.Start();
+        var wait = receiver.WaitForCodeAsync("s1", Ct);
+
+        // Raw: HttpClient would escape the lone percent signs.
+        var uri = new Uri(receiver.RedirectUri);
+        using var client = new System.Net.Sockets.TcpClient();
+        await client.ConnectAsync(System.Net.IPAddress.Loopback, uri.Port, Ct);
+        await using var stream = client.GetStream();
+        await stream.WriteAsync(System.Text.Encoding.ASCII.GetBytes(
+            $"GET {uri.AbsolutePath}{query} HTTP/1.1\r\nHost: {uri.Authority}\r\nConnection: close\r\n\r\n"), Ct);
+        using var reader = new StreamReader(stream);
+        var status = await reader.ReadLineAsync(Ct);
+
+        Assert.StartsWith("HTTP/1.1 400", status);
+        var e = await Assert.ThrowsAsync<LoginException>(() => wait.WaitAsync(TimeSpan.FromSeconds(10), Ct));
+        Assert.Equal(expected, e.Failure);
+    }
+
     [Fact]
     public async Task Receiver_answers_with_close_page()
     {

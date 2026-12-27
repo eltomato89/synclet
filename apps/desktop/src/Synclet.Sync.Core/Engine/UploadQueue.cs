@@ -105,6 +105,9 @@ public sealed class UploadQueue
     /// </summary>
     public event Action<Exception>? CallbackError;
 
+    /// <summary>A local file is read to hash it (for tests).</summary>
+    internal Action<string>? Hashing { get; set; }
+
     /// <summary>
     /// Progress of the running uploads (on any thread; at every chunk the API client reports, not throttled). The
     /// last event of an attempt has <see cref="UploadProgress.Ended"/> set.
@@ -390,24 +393,41 @@ public sealed class UploadQueue
 
     // ---------------- one attempt ----------------
 
-    private sealed record Local(FileStream File, long Length, string Sha256, DateTimeOffset ModifiedAt)
+    private sealed class Local(FileStream file, long length, DateTimeOffset modifiedAt, IProgress<long> progress, Action hashing)
     {
-        public Stream Rewound()
-        {
-            File.Position = 0;
-            return File;
-        }
+        private string? _sha256;
 
-        public bool Matches(SyncItem? item) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
-            && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
-
-        public bool Matches(ItemRecord? item) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length
-            && string.Equals(sha, Sha256, StringComparison.OrdinalIgnoreCase);
+        public long Length => length;
+        public DateTimeOffset ModifiedAt => modifiedAt;
 
         /// <summary>Reports the bytes the current request sent.</summary>
-        public IProgress<long>? Progress { get; init; }
+        public IProgress<long> Progress => progress;
+
+        public Stream Rewound()
+        {
+            file.Position = 0;
+            return file;
+        }
+
+        public Task<bool> MatchesAsync(SyncItem? item, CancellationToken ct) =>
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+
+        public Task<bool> MatchesAsync(ItemRecord? item, CancellationToken ct) =>
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+
+        private async Task<bool> HasHashAsync(string sha, CancellationToken ct) =>
+            string.Equals(sha, await HashAsync(ct).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Reads the whole file, once per attempt. Not remembered longer: a program can change the content and keep size
+        /// and time.
+        /// </summary>
+        public async Task<string> HashAsync(CancellationToken ct)
+        {
+            if (_sha256 is not null) return _sha256;
+            hashing();
+            return _sha256 = await UploadQueue.HashAsync(Rewound(), length, ct).ConfigureAwait(false);
+        }
     }
 
     /// <summary>Raises <see cref="Progress"/> for one attempt: from <see cref="Begin"/> on, ending once with <see cref="End"/>.</summary>
@@ -452,7 +472,10 @@ public sealed class UploadQueue
         });
         var length = file.Length;
         var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file.SafeFileHandle), TimeSpan.Zero);
-        var local = new Local(file, length, await HashAsync(file, length, ct).ConfigureAwait(false), mtime) { Progress = tracker };
+        var local = new Local(file, length, mtime, tracker, () => Hashing?.Invoke(row.LocalPath));
+        // A small file is read here once: a read error is then reported as one of the file, not of the connection. A large
+        // one is only hashed when its content must be compared.
+        if (length <= SyncApiClient.DirectUploadLimit) await local.HashAsync(ct).ConfigureAwait(false);
         tracker.Begin(length);
 
         if (row.ItemId is null)
@@ -460,8 +483,9 @@ public sealed class UploadQueue
                 .ConfigureAwait(false), null, null);
 
         // Touched, but the same content, time and base as the server's version (e.g. Windows only lost its in-sync mark).
-        if (_db.GetItem(row.ItemId) is { } known && known.ContentEtag == row.BaseEtag && local.Matches(known)
+        if (_db.GetItem(row.ItemId) is { } known && known.ContentEtag == row.BaseEtag
             && known.ModifiedAt.ToUnixTimeMilliseconds() == mtime.ToUnixTimeMilliseconds()
+            && await local.MatchesAsync(known, ct).ConfigureAwait(false)
             && await GetOrNullAsync(row.ItemId, ct).ConfigureAwait(false) is { } same && same.ContentEtag == row.BaseEtag)
             return new UploadResult(request, same, null, null);
 
@@ -489,7 +513,7 @@ public sealed class UploadQueue
                 .ConfigureAwait(false);
             return new UploadResult(request, item, null, null);
         }
-        if (local.Matches(server)) return new UploadResult(request, server, null, null);
+        if (await local.MatchesAsync(server, ct).ConfigureAwait(false)) return new UploadResult(request, server, null, null);
 
         // Changed on both sides: the local content becomes a conflict copy next to the server's version.
         var copyName = _conflictNames.GetOrAdd(row.Id, _ => ConflictNames.Build(server.Name, _deviceName,
@@ -515,10 +539,11 @@ public sealed class UploadQueue
                 var clash = false;
                 if (_db.GetItem(parentId) is { Listed: true } && _db.Lookup(parentId, name) is { } sibling)
                 {
-                    var current = sibling.IsFolder || !local.Matches(sibling) ? null : await GetOrNullAsync(sibling.Id, ct).ConfigureAwait(false);
-                    if (local.Matches(current) && current!.ParentId == parentId) return current;
+                    var same = await local.MatchesAsync(sibling, ct).ConfigureAwait(false);
+                    var current = same ? await GetOrNullAsync(sibling.Id, ct).ConfigureAwait(false) : null;
+                    if (await local.MatchesAsync(current, ct).ConfigureAwait(false) && current!.ParentId == parentId) return current;
                     // Taken by other content (a stale mirror at worst costs a "(2)" name); gone on the server: try as usual.
-                    clash = sibling.IsFolder || !local.Matches(sibling) || current?.ParentId == parentId;
+                    clash = !same || current?.ParentId == parentId;
                 }
                 if (!clash)
                 {
@@ -529,7 +554,7 @@ public sealed class UploadQueue
                     }
                     catch (SyncApiException e) when (e.Status == HttpStatusCode.Conflict && e.Code == SyncErrorCodes.NameConflict)
                     {
-                        if (local.Matches(e.Item)) return e.Item!;
+                        if (await local.MatchesAsync(e.Item, ct).ConfigureAwait(false)) return e.Item!;
                     }
                 }
                 return await _api.UploadNewAsync(parentId, name, local.Rewound(), local.Length, local.ModifiedAt,

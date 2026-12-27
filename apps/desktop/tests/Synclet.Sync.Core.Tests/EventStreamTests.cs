@@ -125,6 +125,29 @@ public class EventStreamTests : IAsyncDisposable
         Assert.True(parser.LineTooLong);
     }
 
+    [Fact]
+    public void Parser_flags_an_event_whose_data_lines_add_up_to_too_much()
+    {
+        var parser = new SseParser();
+        var line = System.Text.Encoding.UTF8.GetBytes("data: " + new string('x', SseParser.MaxLineBytes / 4) + "\n");
+        for (var i = 0; i < 3; i++) parser.Feed(line);
+        Assert.Single(parser.Feed("\n"u8)); // a finished event does not count for the next one
+        for (var i = 0; i < 3; i++) parser.Feed(line);
+        Assert.False(parser.LineTooLong);
+        for (var i = 0; i < 2; i++) parser.Feed(line);
+        Assert.True(parser.LineTooLong);
+        Assert.Empty(parser.Feed("\n"u8));
+    }
+
+    [Fact]
+    public void Parser_flags_an_endless_run_of_empty_data_lines()
+    {
+        var parser = new SseParser();
+        var lines = System.Text.Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("data\n", 100_000)));
+        for (var i = 0; i < 11 && !parser.LineTooLong; i++) parser.Feed(lines);
+        Assert.True(parser.LineTooLong);
+    }
+
     // ---- Policy ----
 
     [Fact]
