@@ -37,7 +37,7 @@ export class HashBackfill {
     const now = Date.now();
     for (const [id, at] of this.skipped) if (now - at > RETRY_AFTER_MS) this.skipped.delete(id);
     const rows = await this.prisma.item.findMany({
-      where: { type: 'file', deletedAt: null, contentHash: null, ...(this.skipped.size ? { id: { notIn: [...this.skipped.keys()] } } : {}) },
+      where: { type: 'file', deletedAt: null, contentHash: null, space: { status: 'available' }, ...(this.skipped.size ? { id: { notIn: [...this.skipped.keys()] } } : {}) },
       include: { space: { select: { rootPath: true } } },
       orderBy: { updatedAt: 'asc' },
       take: limit,

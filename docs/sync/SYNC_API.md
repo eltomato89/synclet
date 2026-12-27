@@ -330,7 +330,8 @@ contain them (a case-sensitive file system with `a.txt` and `A.txt`, or NFC and 
 2. In that order every item keeps its stored name while its name key is still free in the parent.
 3. The remaining items get, in rank order, the first free suffixed name:
    files `"<base> (n).<ext>"`, folders `"<name> (n)"`, n = 2, 3, … (`<base>`/`<ext>` = split at the
-   last dot that is not at position 0, so `.env` → `.env (2)`, `a.tar.gz` → `a.tar (2).gz`).
+   last dot that is not at position 0, so `.env` → `.env (2)`, `a.tar.gz` → `a.tar (2).gz`; the
+   base is shortened where the result would exceed 255 bytes).
 
 - Deterministic: depends only on the set of siblings, not on paging or request order; identical in
   `GET /items/:id`, `children`, `changes`, `search` and `recent`.
@@ -593,14 +594,15 @@ uploaded with `POST /items/upload?onConflict=rename` into the same folder, named
 - → `201 SyncItem` (version 1).
 - Collision (same name key as an existing sibling, file or folder): `onConflict=fail` (default) →
   `409 name_conflict` with `item` = the existing sibling; `rename` → the first free
-  `"<base> (2).<ext>"`, `(3)`, … (folders: `"<name> (2)"`, §4.3).
+  `"<base> (2).<ext>"`, `(3)`, … (folders: `"<name> (2)"`, §4.3); a long base is
+  shortened so that the name stays within 255 bytes.
 - Unknown parent → `404`; a file as parent → `400 invalid_request`; invalid name → `400 invalid_name`;
   invalid `onConflict` → `400 invalid_request`.
 - Large files should use tus (§7); this route is fine for small files and is not resumable.
 
 ### 6.5 ZIP of several items
 
-`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots or duplicates → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards). It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
+`POST /sync/v1/download-zip` `{ itemIds: string[] }` (1-10 000 distinct files and folders the caller can read; no space roots, duplicates or items inside another listed folder → `400 invalid_request`; no access → `404`; space missing → `503 space_unavailable`) → `200 { url, expiresAt }`. `url` (`/api/sync/v1/zip/<ticket>`) needs no `Authorization`, works **once** and expires after 2 minutes (`404` afterwards); a user has at most 20 unused tickets, a further one replaces the oldest. It streams `application/zip`: folders recursively, entry names as on disk; equal top-level names get a suffix ("name (2)"). Access is checked again when the ticket is redeemed; items without access are left out (none left → `404`). File name: `<folder name>.zip` for exactly one folder, else `Synclet-YYYY-MM-DD.zip`.
 
 ---
 
@@ -739,7 +741,7 @@ Not needed for syncing; used by the web app for multi-select (copy, move and del
 - `POST /sync/v1/operations` `{ kind: "copy" | "move" | "delete", itemIds: string[], targetId? }` → `201 Operation`. `itemIds`: 1-10 000 distinct sync ids of files/folders (no space roots → `400 invalid_request`), from any folders and spaces the caller can access; `targetId` (a folder or space root, needs write) is required for `copy`/`move` and not allowed for `delete` (`400 invalid_request`). Checked synchronously, nothing is created on failure: unknown item or no access → `404`; copy needs read on the sources, move and delete write (`403`); a folder into itself or one of its subfolders → `400 invalid_target`; a copy (or a move between file systems) larger than the free space at the target → `507 insufficient_storage`; a missing space → `503 space_unavailable`.
 - `GET /sync/v1/operations` → the caller's 50 newest operations; `?active=1` only `queued`, `running`, `waiting`.
 - `GET /sync/v1/operations/:id` → `Operation`; operations of other users → `404`.
-- `POST /sync/v1/operations/:id/resolve` `{ action: "replace" | "keepBoth" | "skip", applyToAll: boolean }` → `200 Operation`, only while `waiting` (else `409 conflict`). `applyToAll` answers every further conflict of this operation the same way. `replace` moves the existing item (file or whole folder) to the trash of its space – folders are never merged – for a copy only after the new item has been copied completely (a failed copy leaves the existing item in place), for a move first, then the item is moved. It is refused (`400 invalid_request`, `conflict.canReplace: false`) when the existing item is itself a source of the operation or a folder containing one of the operation's sources. `keepBoth` gives the new item a free name ("Report (2).docx").
+- `POST /sync/v1/operations/:id/resolve` `{ action: "replace" | "keepBoth" | "skip", applyToAll: boolean }` → `200 Operation`, only while `waiting` (else `409 conflict`). `applyToAll` answers every further conflict of this operation the same way. `replace` moves the existing item (file or whole folder) to the trash of its space – folders are never merged – for a copy only after the new item has been copied completely, for a move in one step with it; a failed copy or move leaves the existing item in place. It is refused (`400 invalid_request`, `conflict.canReplace: false`) when the existing item is itself a source of the operation or a folder containing one of the operation's sources. `keepBoth` gives the new item a free name ("Report (2).docx").
 - `POST /sync/v1/operations/:id/cancel` → `200 Operation`; idempotent, finished operations stay unchanged. A running copy stops between two files; items already done stay done.
 
 `Operation`: `{ id, kind, status, targetId, targetName, itemCount, totalItems, doneItems, totalBytes, doneBytes, conflict, results, error, createdAt, finishedAt }`. `targetId`, `targetName`, `conflict`, `error` and `finishedAt` are `null` when not applicable (`delete` has no target; `targetName` is also `null` for the personal space root).

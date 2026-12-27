@@ -4,7 +4,7 @@ import * as yauzl from 'yauzl';
 import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
 import { AuthService } from '../auth/auth.service';
 import type { IndexUser } from '../common/types';
-import { ZIP_TICKET_TTL_MS } from './zip-tickets';
+import { MAX_ZIP_TICKETS_PER_USER, ZIP_TICKET_TTL_MS, ZipTickets } from './zip-tickets';
 import { ZipController } from './zip.controller';
 
 /** Entry names and file contents of a ZIP (same helper as in public-shares.e2e.spec.ts). */
@@ -103,6 +103,33 @@ describe('multi-item ZIP download', () => {
     const other = slots.acquireZip('someone else', reply);
     expect((await fetchZip((await ticket([a.id])).json().url)).statusCode).toBe(503);
     other();
+  });
+
+  it('an item inside another selected folder is refused, and left out when it was moved there later', async () => {
+    const docs = await mkdir('root', 'Docs');
+    const sub = await mkdir(docs.id, 'Sub');
+    const deep = await upload(sub.id, 'b.txt', 'bb');
+    const twin = await mkdir('root', 'Docs2'); // only shares the prefix
+    for (const ids of [[docs.id, sub.id], [deep.id, docs.id], [deep.id, sub.id]]) {
+      const res = await ticket(ids);
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe('invalid_request');
+    }
+    const t = (await ticket([twin.id, docs.id])).json();
+    expect((await api('PATCH', `/items/${twin.id}`, { payload: { parentId: docs.id } })).statusCode).toBe(200);
+    expect([...(await unzip((await fetchZip(t.url)).rawPayload)).keys()]).toEqual(['Docs/', 'Docs/Docs2/', 'Docs/Sub/', 'Docs/Sub/b.txt']);
+  });
+
+  it('keeps a limited number of unused tickets per user; the oldest gives way', async () => {
+    const a = await upload('root', 'a.txt', 'a');
+    const bob = await createTestUser(ctx, 'bob');
+    const bobs = await ctx.app.get(ZipTickets).issue(bob.id, [a.id]);
+    const urls: string[] = [];
+    for (let i = 0; i <= MAX_ZIP_TICKETS_PER_USER; i++) urls.push((await ticket([a.id])).json().url);
+    expect((await fetchZip(urls[0])).statusCode).toBe(404);
+    expect((await fetchZip(urls[1])).statusCode).toBe(200);
+    expect((await fetchZip(urls.at(-1)!)).statusCode).toBe(200);
+    expect(ctx.app.get(ZipTickets).userOf(bobs.token)).toBe(bob.id);
   });
 
   it('expired, unknown and foreign items', async () => {

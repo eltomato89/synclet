@@ -277,12 +277,14 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
           return { step: { kind: 'waiting', conflict: await this.conflictOf(src.item, existing, sourceId, bytes, canReplace) }, items, bytes };
         }
         if (action === 'skip') return result('skipped');
-        if (action === 'replace' && op.kind === 'move') {
+        // Names that differ only in case (made on the host) are replaced one by one, each with its own decision.
+        if (action === 'replace' && op.kind === 'move' && (await this.sameNames(existing, src.item.id)) > 0) {
           try {
             await this.files.remove(dst.space, existing.id, op.userId);
           } catch (e) {
             return onError(e);
           }
+          continue;
         }
       }
       try {
@@ -296,7 +298,8 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
           : await this.files.update(src.space, src.item.id, {
             parentId, targetSpace: dst.space,
             ...(existing && action === 'keepBoth' ? { name: await this.freeNameIn(dst.space, parentId, name, src.item.type === 'folder') } : {}),
-          });
+            // Trashed together with the move: a move that fails leaves the old item in place.
+          }, existing && action === 'replace' ? { replace: { itemId: existing.id, by: op.userId } } : {});
         return result('done', { resultId: toSyncId(out) });
       } catch (e) {
         // Taken meanwhile (someone created the name in parallel): look again and decide.
@@ -305,6 +308,13 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
       }
     }
     return result('failed', { error: 'name_conflict' });
+  }
+
+  /** Further live items with the name of `item` in its folder, apart from `sourceId`. */
+  private sameNames(item: Item, sourceId: string): Promise<number> {
+    return this.prisma.item.count({
+      where: { spaceId: item.spaceId, parentId: item.parentId, nameKey: item.nameKey, deletedAt: null, id: { notIn: [item.id, sourceId] } },
+    });
   }
 
   /**

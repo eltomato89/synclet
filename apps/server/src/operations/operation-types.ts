@@ -1,5 +1,6 @@
 import type { Item, Operation } from '@prisma/client';
 import type { ConflictAction, OperationConflict, OperationKind, OperationResult, OperationStatus, SyncOperation } from '@synclet/shared';
+import type { IndexSpace } from '../common/types';
 import type { ItemStore } from '../journal/item-store';
 import type { Tx } from '../journal/journal.service';
 
@@ -22,6 +23,18 @@ export function serializeOperation(op: Operation): SyncOperation {
     conflict, results: (op.results ?? []) as unknown as OperationResult[], error: op.error,
     createdAt: op.createdAt.toISOString(), finishedAt: op.finishedAt?.toISOString() ?? null,
   };
+}
+
+/** `items` without those inside a folder that is listed as well (at any depth). */
+export function withoutNested<T extends { space: IndexSpace; item: Item }>(items: T[]): T[] {
+  const folders = new Set(items.filter((s) => s.item.type === 'folder').map((s) => `${s.space.id}:${s.item.path}`));
+  return items.filter((s) => {
+    for (let p = s.item.path, i = p.lastIndexOf('/'); i > 0; i = p.lastIndexOf('/')) {
+      p = p.slice(0, i);
+      if (folders.has(`${s.space.id}:${p}`)) return false;
+    }
+    return true;
+  });
 }
 
 /** Number of rows (the item + descendants) and bytes of files in an item's subtree. */
