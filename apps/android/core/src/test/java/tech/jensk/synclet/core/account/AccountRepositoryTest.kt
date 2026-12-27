@@ -20,6 +20,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -57,7 +58,8 @@ class AccountRepositoryTest {
 
     private fun repo() = AccountRepository(store, vault, OkHttpClient(), BrowserLogin(OkHttpClient()), DeviceRegistrar(OkHttpClient()),
         deviceName = "Pixel 9", installationId = "inst", appVersion = "0.1.5", scope = scope,
-        onSignedIn = { signedIn += it }, onSignedOut = { signedOut += it })
+        onSignedIn = { signedIn += it }, onSignedOut = { signedOut += it }, onRevokePending = { revokesPending++ })
+    private var revokesPending = 0
     private val accountJson = """{"userId":"u1","email":null,"displayName":"Jens","organizationId":"srv:u1","organizationName":"Synclet","slug":"jens","canWrite":true,"spaces":[{"id":"personal","kind":"personal","name":"Meine Dateien","rootId":"root","canWrite":true}],"areas":{"personal":true,"shared":false,"customers":false,"projects":false},"quotaBytes":0,"usedBytes":0,"maxUploadBytes":1000,"cursor":"1"}"""
     private val deviceJson = """{"id":"d1","name":"Pixel 9","platform":"android","appVersion":"0.1.5","createdAt":"2026-10-16T08:00:00.000Z","lastSeenAt":null}"""
     private val tokens = AppTokens("jwt", "syr_x", PublicUser("u1", "jens", "Jens", null, "admin"))
@@ -129,6 +131,47 @@ class AccountRepositoryTest {
         assertEquals("/api/sync/v1/devices/current", server.takeRequest().path)
         assertNull(vault.load("srv:u1")); assertNull(store.get("srv:u1")); assertNull(repo.session("srv:u1"))
         assertEquals(listOf("srv:u1"), signedOut)
+        assertEquals(0, revokesPending); assertFalse(repo.hasPendingRevokes())
+    }
+
+    @Test fun aSignOutTheServerMissedIsRevokedLater() = runBlocking {
+        server.json("""{"device":$deviceJson,"token":"syd_a","account":$accountJson}""", 201)
+        server.json(accountJson); server.enqueue(MockResponse().setResponseCode(204))
+        val repo = repo(); repo.load(); repo.completeBrowserLogin(server.url("/"), tokens)
+        repeat(3) { server.takeRequest() }
+
+        server.error(502, null)
+        repo.signOut("srv:u1")
+        assertNull(vault.load("srv:u1")); assertNull(store.get("srv:u1"))       // signed out here at once
+        assertEquals(1, revokesPending)
+        server.takeRequest()
+
+        val restarted = repo()                                                  // the record survives the process
+        assertTrue(restarted.hasPendingRevokes())
+        server.error(500, null)
+        assertFalse(restarted.revokePending())
+        server.takeRequest()
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertTrue(restarted.revokePending())
+        val revoke = server.takeRequest()
+        assertEquals("DELETE", revoke.method)
+        assertEquals("/api/sync/v1/devices/current", revoke.path)
+        assertEquals("Bearer syd_a", revoke.getHeader("Authorization"))
+        assertFalse(restarted.hasPendingRevokes())
+    }
+
+    @Test fun aTokenTheServerNoLongerAcceptsIsNotRevokedAgain() = runBlocking {
+        vault.addPendingRevoke(PendingRevoke(server.url("/").toString(), "syd_old", since = System.currentTimeMillis()))
+        server.error(401, "device_revoked")
+        assertTrue(repo().revokePending())
+        assertFalse(repo().hasPendingRevokes())
+    }
+
+    @Test fun aServerThatNeverComesBackIsGivenUpAfterAMonth() = runBlocking {
+        vault.addPendingRevoke(PendingRevoke(server.url("/").toString(), "syd_old", since = 0))
+        server.error(502, null)
+        assertTrue(repo().revokePending())
+        assertFalse(repo().hasPendingRevokes())
     }
 
     /** Leaving the login screen mid-way must neither lose the registered device nor leave the login session open. */

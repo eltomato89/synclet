@@ -66,7 +66,7 @@ Run on a phone and a tablet before a release. Each step lists the expected resul
 8. **Large upload:** upload a video of 200 MB or more and lock the device. Expected: the upload continues with a progress notification. Enable airplane mode during an upload. Expected: it resumes afterwards without a duplicate.
 9. **Storage full:** upload into a space without room (quota or full disk). Expected: "Storage full" with "Try Again".
 10. **Revoked device:** revoke the device in the web admin area. Expected: the app and the Files app show "Sign In Again"; signing in again restores everything and waiting uploads continue.
-11. **Sign out:** sign out. Expected: the root disappears from the Files app and the account's uploads and caches are deleted.
+11. **Sign out:** sign out. Expected: the root disappears from the Files app and the account's uploads and caches are deleted. Repeat in airplane mode. Expected: signed out at once; after going online the device disappears from the server's device list.
 12. **Live updates:** change a file on the web with the app in the foreground. Expected: the view updates within seconds. With the app in the background, the Files app shows the change when opened.
 13. **Tablet (600 dp or wider):** Expected: navigation rail, list on the left, preview on the right.
 14. **Themes and languages:** switch light/dark and German/English. Expected: all screens follow.

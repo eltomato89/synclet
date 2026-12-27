@@ -50,6 +50,7 @@ import tech.jensk.synclet.provider.ProviderEnvironment
 import tech.jensk.synclet.share.ShareIntentParser
 import tech.jensk.synclet.provider.ProviderNotifier
 import tech.jensk.synclet.sync.ForegroundSync
+import tech.jensk.synclet.sync.RevokeWorker
 import tech.jensk.synclet.core.R as CoreR
 
 /**
@@ -82,6 +83,7 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
         onAccountsChanged = { notifier.rootsChanged() },
         onSignedIn = { key -> resumeAfterSignIn(key); foregroundSync.onAccountsChanged(accounts()) },
         onSignedOut = { key -> forgetAccount(key) },
+        onRevokePending = { RevokeWorker.schedule(app) },
     )
     val foregroundSync: ForegroundSync = ForegroundSync(scope, accounts, sseHttp, listingCache, notifier, ready = { awaitReady() })
     val folderChanges: SharedFlow<FolderChange> get() = foregroundSync.changes
@@ -104,6 +106,8 @@ class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnviro
                 ready.completeExceptionally(e)
                 return@launch
             }
+            // Normally scheduled already; not when the process died during the sign-out.
+            launch { if (runCatching { accounts.hasPendingRevokes() }.getOrDefault(false)) RevokeWorker.schedule(app) }
             // Only now: sessions exist for every stored account.
             launch { accounts.accounts.collect { foregroundSync.onAccountsChanged(it) } }
             accounts.accounts.value.forEach { if (uploadQueue.hasWork(it.key)) UploadScheduler.schedule(app, it.key) }
