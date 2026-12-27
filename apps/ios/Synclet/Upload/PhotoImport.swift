@@ -43,6 +43,10 @@ enum PhotoImport {
         let target = folder.appending(path: name, directoryHint: .notDirectory)
         if needsJPEG(type, asJPEG: asJPEG) {
             try convertToJPEG(imported.url, to: target)
+            // The JPEG keeps the photo's modification time, which goes to the server.
+            if let modified = try fm.attributesOfItem(atPath: imported.url.path)[.modificationDate] {
+                try fm.setAttributes([.modificationDate: modified], ofItemAtPath: target.path)
+            }
         } else {
             try fm.moveItem(at: imported.url, to: target)
         }

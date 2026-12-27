@@ -23,6 +23,16 @@ final class UploadQueueTests: XCTestCase {
         XCTAssertEqual(e.status, .waiting); XCTAssertEqual(e.size, 5)
     }
 
+    func testEnqueueKeepsTheSourcesModificationTime() throws {
+        let dir = Fixtures.tempDirectory()
+        let src = Fixtures.tempFile("hello")
+        let modified = Date(timeIntervalSince1970: 1_700_000_000.125)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: src.path)
+        let e = try UploadQueue(directory: dir).enqueue(source: src, name: "a.txt", accountKey: "k", parentId: "root", parentName: "M")
+        XCTAssertEqual(e.modifiedAt, modified)
+        XCTAssertEqual(UploadQueue(directory: dir).entry(id: e.id)?.modifiedAt, modified)
+    }
+
     func testPersistsAcrossInstances() throws {
         let dir = Fixtures.tempDirectory()
         let e = try enqueue(UploadQueue(directory: dir))
