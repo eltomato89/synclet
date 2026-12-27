@@ -81,7 +81,7 @@ async function sizeOf(abs: string): Promise<bigint> {
   return total;
 }
 
-/** Rows per INSERT when a copy creates its subtree (Postgres takes at most 65535 bind values). */
+/** Rows per statement when a copy or move writes its subtree (Postgres takes at most 65535 bind values). */
 const CREATE_CHUNK = 1000;
 
 /** statEntry() of every entry below `root`, keyed by the path relative to it ('' = root, '/a', '/a/b'). */
@@ -732,8 +732,8 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         // Source: the subtree is gone (+ same-key siblings whose display names may change).
         await this.journal.record(tx, src.id, subtree, 'delete');
         await this.journal.record(tx, src.id, await this.store.sameKeySiblings(tx, src.id, item.parentId, [item.nameKey], new Set([item.id])), 'upsert');
-        // Target: the whole subtree is new.
-        await this.announce(tx, dst, arrived);
+        // Target: the whole subtree is new. No same-key siblings to announce: the name was free or its holder was replaced.
+        await this.journal.record(tx, dst.id, arrived, 'upsert');
         return arrived[0];
       }, TX_OPTS);
     } catch (e) {
@@ -905,11 +905,22 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
    */
   private async refreshStats(tx: Tx, space: IndexSpace, rows: Item[], sourceOf: (row: Item) => string): Promise<Item[]> {
     const out: Item[] = [];
+    const changed: Item[] = [];
+    const updatedAt = new Date();
     for (const r of rows) {
       const st = await statEntry(this.abs(space, r.path)).catch(() => null);
       const from = r.type === 'file' ? await statEntry(sourceOf(r)).catch(() => null) : null;
       const edited = from !== null && (from.size !== r.size || from.mtime.getTime() !== r.mtime.getTime());
-      out.push(st ? await tx.item.update({ where: { id: r.id }, data: { ino: st.ino, dev: st.dev, ...(edited ? {} : { mtime: st.mtime }) } }) : r);
+      const row = st ? { ...r, ino: st.ino, dev: st.dev, mtime: edited ? r.mtime : st.mtime, updatedAt } : r;
+      out.push(row);
+      if (st) changed.push(row);
+    }
+    // In bulk: both spaces are locked meanwhile, and the transaction has a time limit.
+    for (let i = 0; i < changed.length; i += CREATE_CHUNK) {
+      const values = changed.slice(i, i + CREATE_CHUNK).map((r) => Prisma.sql`(${r.id}::uuid, ${r.ino!.toString()}::bigint, ${r.dev!.toString()}::bigint, ${r.mtime.toISOString()}::timestamptz)`);
+      await tx.$executeRaw`
+        UPDATE "Item" AS i SET ino = v.ino, dev = v.dev, mtime = v.mtime AT TIME ZONE 'UTC', "updatedAt" = ${updatedAt.toISOString()}::timestamptz AT TIME ZONE 'UTC'
+        FROM (VALUES ${Prisma.join(values)}) AS v(id, ino, dev, mtime) WHERE i.id = v.id`;
     }
     return out;
   }
