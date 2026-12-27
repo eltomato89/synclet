@@ -480,6 +480,36 @@ public class ViewModelTests
     }
 
     [Fact]
+    public async Task Account_stored_with_another_address_can_be_moved_there_by_signing_it_in_again()
+    {
+        var platform = new FakePlatform();
+        platform.SessionList.Add(FakePlatform.Session(Origin));
+        var main = new MainViewModel(platform, ImmediateDispatcher.Instance, "1.0");
+        var stored = Assert.Single(main.Accounts);
+        platform.OnAdd = (_, _) => throw new AccountAtOtherAddressException(stored.Session.Account);
+
+        main.AddAccount();
+        var add = Assert.IsType<AddAccountViewModel>(main.Page);
+        add.ServerUrl = "new.example.com";
+        await add.SignInAsync();
+
+        // The message names the account and its address; the account is unchanged.
+        Assert.Equal(Strings.Format("AddAccount_OtherAddress", "anna", Origin.Authority), add.ErrorText);
+        Assert.Contains(Strings.Get("Account_SignInAgain"), add.ErrorText);
+        Assert.Same(stored, Assert.Single(main.Accounts));
+
+        // The way it points to is open although the account is fine, and takes a new address.
+        Assert.False(stored.NeedsSignIn);
+        platform.OnAdd = null;
+        stored.SignInAgainCommand.Execute(null);
+        var again = Assert.IsType<AddAccountViewModel>(main.Page);
+        again.ServerUrl = "new.example.com";
+        await again.SignInAsync();
+        Assert.Equal((new Uri("https://new.example.com/"), (string?)"anna"), platform.AddCalls[^1]);
+        Assert.Single(main.Accounts);
+    }
+
+    [Fact]
     public async Task Add_account_timeout_is_a_network_error_not_a_cancel()
     {
         var platform = new FakePlatform

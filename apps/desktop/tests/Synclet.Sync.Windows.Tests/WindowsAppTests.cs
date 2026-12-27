@@ -536,6 +536,44 @@ public sealed class WindowsAppTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Signing_in_again_at_a_new_address_keeps_files_that_are_not_uploaded_yet()
+    {
+        CloudFilesAvailability.Require();
+        var moved = _account with { Origin = new Uri("https://new.example"), FolderOrigin = _account.Origin };
+        var draft = Path.Combine(Root, Personal, "draft.txt");
+        AccountSession? running = null;
+        var session = await StartPlatformAsync(async (origin, again, _, ct) =>
+        {
+            Assert.Equal((moved.Origin, _account.Key), (origin, again?.Key));
+            // The registration revokes the device's old token before the new one is stored: the running host sees that.
+            _api.Locked(() => _server.BeforeCall = _ =>
+                throw new SyncApiException(System.Net.HttpStatusCode.Unauthorized, SyncErrorCodes.DeviceRevoked, "revoked", null, null));
+            await File.WriteAllTextAsync(draft, "only here", ct);
+            _platform!.SyncNow();
+            await Eventually(() => running!.Runtime.Status.State == SyncState.SignedOut);
+            await Task.Delay(500, ct); // time to sign out locally, which must not happen
+            Assert.True(File.Exists(draft));
+            _api.Locked(() => _server.BeforeCall = null);
+            await _vault.SetAsync(_account.Key, "new-token");
+            new AccountStore(_paths.DataDirectory).Save(moved);
+            return moved;
+        });
+        running = session;
+        Reader.List(Path.Combine(Root, Personal));
+
+        var fresh = await _platform!.AddAccountAsync(moved.Origin, session.Account, null, Ct);
+
+        Assert.Same(fresh, Assert.Single(_platform.Sessions));
+        Assert.Equal(Root, fresh.RootPath);
+        await Eventually(() => fresh.Runtime.Status.State == SyncState.Idle && fresh.UnsyncedLocalPaths().Count == 0);
+        Assert.Equal("only here", await File.ReadAllTextAsync(draft, Ct));
+        Assert.Contains(await _server.ListAllAsync(), n => n == "draft.txt");
+        Assert.False(Directory.Exists(Backup));
+        Assert.Equal("new-token", await _vault.GetAsync(_account.Key));
+        Assert.Empty(Notices());
+    }
+
+    [Fact]
     public async Task Host_problems_show_next_to_runtime_problems()
     {
         CloudFilesAvailability.Require();
@@ -727,11 +765,11 @@ public sealed class WindowsAppTests : IAsyncLifetime
 
     // ------------------------------------------------------------ helpers
 
-    private async Task<AccountSession> StartPlatformAsync()
+    private async Task<AccountSession> StartPlatformAsync(SignIn? signIn = null)
     {
         await _vault.SetAsync(_account.Key, "device-token");
         new AccountStore(_paths.DataDirectory).Save(_account);
-        NewPlatform(StartHost);
+        NewPlatform(StartHost, signIn);
         _platform!.StartStoredAccounts();
         var session = Assert.Single(_platform.Sessions);
         Assert.Equal(Root, session.RootPath);
@@ -747,10 +785,10 @@ public sealed class WindowsAppTests : IAsyncLifetime
             return (runtime, _api);
         }, _log, ct);
 
-    private WindowsPlatformServices NewPlatform(HostStarter starter)
+    private WindowsPlatformServices NewPlatform(HostStarter starter, SignIn? signIn = null)
     {
         _platform = new WindowsPlatformServices(_paths, _vault, _log, new RunKeyAutostart("Synclet-Test-unused"), starter,
-            (_, _, _, _) => throw new NotSupportedException("no browser in tests"),
+            signIn ?? ((_, _, _, _) => throw new NotSupportedException("no browser in tests")),
             _ => Task.CompletedTask,
             (_, _) => Backup);
         _platform.Notice += (title, message) =>
