@@ -9,6 +9,7 @@ import { APP_CONFIG, AppConfig } from '../config';
 import { attachmentDisposition, etagList, first, HeaderMap, openNoFollow, rawBody, sendFile } from '../sync/http-content';
 import { mimeFor } from '../sync/serializer.service';
 import { ipKey } from '../common/ip-key';
+import { secureCookie } from '../common/secure-cookie';
 import { ResolvedShare, ShareAuth, ShareRateLimits, UNLOCK_TTL_SEC, unlockCookieName } from './share-auth';
 import { ShareQuotas } from './share-quotas';
 import { SharesService } from './shares.service';
@@ -63,7 +64,7 @@ export class PublicSharesController {
     if (!rs.share.passwordHash) return;
     if (!(await this.shares.checkPassword(share, body.password))) throw new SyncError('unauthorized', 'wrong password');
     reply.setCookie(unlockCookieName(share.id), await this.auth.signUnlock(share), {
-      path: `/api/public/shares/${token}`, httpOnly: true, sameSite: 'lax', secure: this.config.secureCookies, maxAge: UNLOCK_TTL_SEC,
+      path: `/api/public/shares/${token}`, httpOnly: true, sameSite: 'lax', secure: secureCookie(this.config, req), maxAge: UNLOCK_TTL_SEC,
     });
   }
 

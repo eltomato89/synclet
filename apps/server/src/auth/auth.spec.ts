@@ -1,8 +1,33 @@
 import { mkdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import type { AppConfig } from '../config';
 import { AuthService } from './auth.service';
 import { RateLimits } from './rate-limit';
+
+describe('Secure flag of the session cookie', () => {
+  const cookie = async (config: Partial<AppConfig>, headers: Record<string, string>) => {
+    const ctx = await createTestApp(config);
+    try {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/setup', headers, payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery' } });
+      return String(res.headers['set-cookie']);
+    } finally {
+      await ctx.close();
+    }
+  };
+  const https = { 'x-forwarded-proto': 'https' };
+
+  it('follows the scheme of the request when nothing is configured', async () => {
+    expect(await cookie({ trustProxy: true }, https)).toContain('Secure');
+    expect(await cookie({ trustProxy: true }, {})).not.toContain('Secure');
+    expect(await cookie({ trustProxy: false }, https)).not.toContain('Secure');
+  });
+
+  it('an explicit setting wins', async () => {
+    expect(await cookie({ trustProxy: true, secureCookies: false }, https)).not.toContain('Secure');
+    expect(await cookie({ secureCookies: true }, {})).toContain('Secure');
+  });
+});
 
 describe('auth', () => {
   let ctx: TestContext;

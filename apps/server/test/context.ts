@@ -31,7 +31,7 @@ export async function createTestApp(overrides: Partial<AppConfig> = {}): Promise
   const storageRoot = await mkdtemp(path.join(os.tmpdir(), 'synclet-storage-'));
   const config: AppConfig = { ...loadConfig({}), dataRoot, metaRoot, teamsRoot, storageRoot, background: false, updateCheck: false, ...overrides };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();
-  const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter());
+  const app = moduleRef.createNestApplication<NestFastifyApplication>(new FastifyAdapter({ trustProxy: config.trustProxy }));
   await configureApp(app);
   await app.init();
   await app.getHttpAdapter().getInstance().ready();

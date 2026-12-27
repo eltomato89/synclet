@@ -2,6 +2,7 @@ import { Controller, Get, HttpCode, Logger, Post, Query, Req, Res } from '@nestj
 import type { LoginMethods } from '@synclet/shared';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { ipKey } from '../common/ip-key';
+import { secureCookie } from '../common/secure-cookie';
 import { SyncError } from '../common/sync-error';
 import { replaceRefreshCookie } from '../auth/auth.controller';
 import { hashToken } from '../auth/crypto';
@@ -47,7 +48,7 @@ export class SsoController {
       const { url, cookie } = await this.oidc.start(ret, current ? hashToken(current) : undefined);
       reply.setCookie(OIDC_COOKIE, cookie, {
         // Lax: the IdP redirects back with a cross-site top-level GET.
-        path: OIDC_COOKIE_PATH, httpOnly: true, sameSite: 'lax', secure: this.auth.config.secureCookies, maxAge: OIDC_COOKIE_TTL_S,
+        path: OIDC_COOKIE_PATH, httpOnly: true, sameSite: 'lax', secure: secureCookie(this.auth.config, req), maxAge: OIDC_COOKIE_TTL_S,
       });
       return reply.redirect(url, 302);
     } catch (e) {

@@ -17,7 +17,8 @@ export interface AppConfig {
   massDeleteThreshold: number;
   maxUploadBytes: number;
   publicUrl: string | null;
-  secureCookies: boolean;
+  /** Secure flag of cookies; null = decided per request (see common/secure-cookie.ts). */
+  secureCookies: boolean | null;
   /** Trust X-Forwarded-For (client IP for rate limiting). Only behind a reverse proxy that sets it. */
   trustProxy: boolean;
   /** Days a trashed item is kept before purge (0 = never). */
@@ -124,7 +125,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     massDeleteThreshold: int(env.SYNCLET_MASS_DELETE_THRESHOLD, 25),
     maxUploadBytes: byteCount('SYNCLET_MAX_UPLOAD_BYTES', env.SYNCLET_MAX_UPLOAD_BYTES, 50 * 1024 ** 3),
     publicUrl,
-    secureCookies: bool(env.SYNCLET_SECURE_COOKIES, publicUrl?.startsWith('https://') ?? false),
+    secureCookies: env.SYNCLET_SECURE_COOKIES ? bool(env.SYNCLET_SECURE_COOKIES, false) : publicUrl?.startsWith('https://') ? true : null,
     trustProxy: bool(env.SYNCLET_TRUST_PROXY, false),
     trashRetentionDays: int(env.SYNCLET_TRASH_RETENTION_DAYS, 30),
     searchLanguage: env.SYNCLET_SEARCH_LANGUAGE || 'simple',
