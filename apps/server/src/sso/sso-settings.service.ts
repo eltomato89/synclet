@@ -3,6 +3,7 @@ import type { AuthSettings, Prisma } from '@prisma/client';
 import type { LoginMethods, SsoSettingsWire } from '@synclet/shared';
 import { z } from 'zod';
 import { APP_CONFIG, AppConfig } from '../config';
+import { boundedArray } from '../common/bounded-array';
 import { SecretBox } from '../common/secret-box';
 import { SyncError } from '../common/sync-error';
 import { PrismaService } from '../prisma/prisma.service';
@@ -14,7 +15,7 @@ import { parseCidr } from './net';
 export const OIDC_SECRET_PURPOSE = 'oidc-client-secret';
 export const OIDC_CALLBACK_PATH = '/api/auth/oidc/callback';
 
-const groups = z.array(z.string().trim().min(1).max(200)).max(100);
+const groups = boundedArray(z.string().trim().min(1).max(200), 100);
 const header = z.string().trim().max(100).regex(/^[A-Za-z0-9-]+$/, 'header names may only contain letters, digits and "-"');
 const claim = z.string().trim().min(1).max(100).regex(/^\S+$/, 'claim names must not contain whitespace');
 
@@ -39,7 +40,7 @@ export const SsoSettingsInputSchema = z.object({
     emailHeader: header.optional(),
     nameHeader: header.optional(),
     groupsHeader: header.optional(),
-    trustedProxies: z.array(z.string().trim().min(1).max(100)).max(100).optional(),
+    trustedProxies: boundedArray(z.string().trim().min(1).max(100), 100).optional(),
     allowedGroups: groups.optional(),
     adminGroups: groups.optional(),
   }).strict().optional(),

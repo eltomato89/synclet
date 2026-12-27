@@ -25,7 +25,7 @@ export interface ThumbResult {
 const SHARP_INPUT = { limitInputPixels: 100_000_000, sequentialRead: true, failOn: 'error' as const };
 const SHARP_TIMEOUT = { seconds: 60 };
 const QUALITY = 78;
-/** SVGs are parsed from memory (no base path → librsvg resolves no external file references). */
+/** SVGs, and whatever is not surely a raster image, are parsed from memory (no base path → librsvg resolves no external file references). */
 const SVG_MAX_BYTES = 10 * 1024 * 1024;
 const RASTER_FORMATS = new Set(['jpeg', 'png', 'webp', 'gif', 'tiff', 'avif', 'heif', 'svg']);
 const HEIF_EXTS = new Set(['heic', 'heif']);
@@ -56,17 +56,26 @@ async function readCapped(abs: string, max: number): Promise<Buffer> {
   }
 }
 
+/** True if `head` (16 bytes) starts like one of the raster formats libvips decodes: JPEG, PNG, GIF, WebP, TIFF, AVIF/HEIF. */
+export function isRaster(head: Buffer): boolean {
+  const s = head.toString('latin1');
+  return s.startsWith('\xff\xd8\xff') || s.startsWith('\x89PNG\r\n\x1a\n') || /^GIF8[79]a/.test(s)
+    || (s.startsWith('RIFF') && s.slice(8, 12) === 'WEBP')
+    || /^(II[*+]\0|MM\0[*+])/.test(s)
+    || s.slice(4, 8) === 'ftyp';
+}
+
 /**
- * True if the file starts like XML/SVG (libvips would otherwise sniff and render it from the path).
+ * True if libvips may open the image by its path. Anything but a raster image could be an SVG,
+ * however it starts (libvips sniffs far into the file), and is parsed from memory instead.
  * Throws BadInputError for gzip data: no image format we accept, but libvips would open it as SVGZ.
  */
-async function looksLikeXml(abs: string): Promise<boolean> {
+async function openableByPath(abs: string): Promise<boolean> {
   const fh = await tryOpen(abs);
   try {
-    const buf = await readStart(fh, 512);
-    if (buf[0] === 0x1f && buf[1] === 0x8b) throw new BadInputError('gzip data is not an image');
-    const head = buf.toString('utf8').replace(/^﻿/, '').trimStart();
-    return head.startsWith('<');
+    const head = await readStart(fh, 16);
+    if (head[0] === 0x1f && head[1] === 0x8b) throw new BadInputError('gzip data is not an image');
+    return isRaster(head);
   } finally {
     await fh.close();
   }
@@ -105,7 +114,7 @@ export class Thumbnailer {
         input = await this.tool(() => pdfFirstPage(src.abs, path.join(tmpDir, 'page'), this.toolOptions));
       } else if (VIDEO_EXTS.includes(ext)) {
         input = await this.tool(() => videoFrame(src.abs, path.join(tmpDir, 'frame'), this.toolOptions));
-      } else if (SVG_EXTS.includes(ext) || (IMAGE_EXTS.includes(ext) && (await looksLikeXml(src.abs)))) {
+      } else if (SVG_EXTS.includes(ext) || (IMAGE_EXTS.includes(ext) && !(await openableByPath(src.abs)))) {
         input = await readCapped(src.abs, SVG_MAX_BYTES);
       }
       const meta = await this.render(job.sha, input);

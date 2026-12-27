@@ -81,6 +81,7 @@ public sealed partial class AccountViewModel : ObservableObject, IDisposable
     /// <summary>Signed in with plain http by an earlier version: it goes on, with a permanent note.</summary>
     public bool IsUnencrypted => ServerUrl.IsUnencrypted(Session.Account.Origin);
 
+    /// <summary>Signing in again is what to do next. It is always possible, e.g. when the server's address changed.</summary>
     public bool OffersSignIn => NeedsSignIn || IsUnencrypted;
 
     /// <summary>The server's certificate was refused and no round succeeded since.</summary>

@@ -4,6 +4,7 @@ import type { AdminSpaceMemberInput, AdminSpaceMemberWire, AdminSpaceWire } from
 import { z } from 'zod';
 import { AuthGuard } from '../auth/auth.guard';
 import { AdminOnly } from '../auth/current-user.decorator';
+import { boundedArray } from '../common/bounded-array';
 import { AppEvents } from '../common/events';
 import { UUID } from '../common/ids';
 import { SyncError } from '../common/sync-error';
@@ -24,7 +25,7 @@ const MIN_INTERVAL_SEC = 10;
 const MAX_INTERVAL_SEC = 365 * 24 * 3600;
 
 const Member = z.object({ kind: z.enum(['user', 'group']), id: z.string().regex(UUID, 'invalid id'), role: z.enum(['read', 'write']) });
-const Members = z.array(Member).max(10_000);
+const Members = boundedArray(Member, 10_000);
 // Name rules (file name rules, unique in /teams) are checked by DiscoveryService.
 const Name = z.string().max(1000);
 const CreateBody = z.object({ name: Name, members: Members.optional() });

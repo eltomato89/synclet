@@ -61,6 +61,20 @@ describe('TrashService', () => {
   describe('with default retention', () => {
     beforeEach(() => setup());
 
+    it('list() counts the items of each entry without loading the manifests', async () => {
+      const { proj } = await project();
+      const c = await files.upload(space, null, 'c.txt', body('c'), {});
+      const broken = await files.upload(space, null, 'd.txt', body('d'), {});
+      for (const i of [proj, c, broken]) await files.remove(space, i.id);
+      await ctx.prisma.trashEntry.update({ where: { id: (await trashOf(broken.id)).id }, data: { manifest: {} } });
+      const loaded = jest.spyOn(ctx.prisma.trashEntry, 'findMany');
+      const list = await trash.list(space);
+      expect(list.map((e) => [e.name, e.itemCount])).toEqual([['d.txt', 0], ['c.txt', 1], ['Projekt', 4]]);
+      const rows = (await Promise.all(loaded.mock.results.map((r) => r.value))).flat() as object[];
+      expect(rows).toHaveLength(3);
+      for (const r of rows) expect(r).not.toHaveProperty('manifest');
+    });
+
     it('remove() writes a rich manifest and expiresAt = deletedAt + 30 d', async () => {
       const { proj, a } = await project();
       await files.remove(space, proj.id);
