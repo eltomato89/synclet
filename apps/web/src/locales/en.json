@@ -220,7 +220,8 @@
       "upload_expired": "The interrupted upload has expired. Upload the file again.",
       "space_unavailable": "This space is not available right now.",
       "invalid_target": "A folder can’t be copied or moved into itself.",
-      "insufficient_storage": "There isn’t enough free space at the destination."
+      "insufficient_storage": "There isn’t enough free space at the destination.",
+      "rate_limited": "The server is busy right now. Try again in a moment."
     },
     "uploads": {
       "region": "Uploads",

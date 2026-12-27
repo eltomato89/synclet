@@ -111,3 +111,15 @@ it('stops for good, also while waiting to reconnect', async () => {
   await vi.advanceTimersByTimeAsync(5 * MAX_RETRY_MS);
   expect(s.opened()).toBe(1);
 });
+
+it('closes a stream with an event it cannot read, and opens a new one', async () => {
+  const s = server();
+  live.start();
+  await flush();
+  const { signal } = vi.mocked(fetch).mock.calls.at(-1)![1]!;
+  s.streams[0].send('event: hello\ndata: {"cursors"\n\n');
+  await flush();
+  expect(signal!.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(s.opened()).toBe(2);
+});

@@ -88,6 +88,7 @@ function Row({ entry }: { entry: TrackedOperation }) {
       )}
       {op.conflict && (
         <ConflictDialog
+          key={op.conflict.sourceId} // the next conflict starts without the answers to this one
           op={op}
           open={entry.conflictOpen}
           onOpenChange={(o) => ops.setConflictOpen(op.id, o)}

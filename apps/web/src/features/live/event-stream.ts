@@ -123,6 +123,7 @@ export class LiveChanges {
         feed(decoder.decode(value, { stream: true }));
       }
     } finally {
+      abort(); // also after an event that cannot be read: otherwise the stream would stay open next to the new one
       window.clearTimeout(silence);
       stopped.removeEventListener('abort', abort);
     }

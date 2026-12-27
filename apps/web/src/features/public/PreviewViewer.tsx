@@ -9,13 +9,15 @@ import { MarkdownViewer } from '@/features/preview/viewers/MarkdownViewer';
 import { TextViewer } from '@/features/preview/viewers/TextViewer';
 import { formatBytes } from '@/lib/format';
 import { cn } from '@/lib/utils';
-import { useProbedDownload } from './download';
+import { useFileDownload, useProbedDownload } from './download';
 import type { PreviewSource } from './preview';
 
 /** Props of every viewer. A viewer calls `onUnavailable` when it cannot show the file after all. */
 export interface ViewerProps {
   source: PreviewSource;
   onUnavailable(): void;
+  /** Set if the file may be downloaded; offered below a text that is cut off. */
+  onDownload?(): void;
 }
 export type Viewer = ComponentType<ViewerProps>;
 
@@ -131,9 +133,11 @@ export function PreviewStage({ source, className }: { source: PreviewSource; cla
   const View = failed ? undefined : viewers[source.kind];
   const url = source.contentUrl;
   const onUnavailable = useCallback(() => setFailedFor(url), [url]);
+  const download = useFileDownload();
+  const { downloadUrl } = source;
   return (
     <div className={cn('flex min-h-0 items-center justify-center', className)}>
-      {View ? <View key={source.contentUrl} source={source} onUnavailable={onUnavailable} /> : <NoPreview source={source} />}
+      {View ? <View key={source.contentUrl} source={source} onUnavailable={onUnavailable} onDownload={downloadUrl ? () => download(downloadUrl) : undefined} /> : <NoPreview source={source} />}
     </div>
   );
 }
