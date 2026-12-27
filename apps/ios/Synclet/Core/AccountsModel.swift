@@ -92,6 +92,8 @@ final class AccountsModel {
     }
     /// One monitor per signed-in account while the app is active (empty in the background).
     private(set) var monitors: [String: ForegroundMonitor] = [:]
+    /// The address each monitor's stream goes to.
+    @ObservationIgnored private var monitoredServers: [String: URL] = [:]
 
     @ObservationIgnored let manager: AccountManager
     @ObservationIgnored let resolver: FileProviderResolving
@@ -99,6 +101,8 @@ final class AccountsModel {
     /// Builds an account's monitor; set by ``startMonitoring(factory:)``, `nil` in the background.
     @ObservationIgnored private var makeMonitor: ((StoredAccount) -> ForegroundMonitor)?
     @ObservationIgnored private var subscribers: [UUID: AsyncStream<String>.Continuation] = [:]
+    /// Called with the key after a sign-in (uploads refused with the previous token go on).
+    @ObservationIgnored var onSignIn: ((String) async -> Void)?
     /// Called with the key after an account was signed out (the upload center drops its uploads).
     @ObservationIgnored var onSignOut: ((String) async -> Void)?
     /// Called before a sign-out that preserves changes: copies what is not uploaded yet (the
@@ -138,7 +142,9 @@ final class AccountsModel {
         entries = manager.accounts.all().map { account in
             let failed = AuthFailureSignal.pending(container: container, key16: account.key16) != nil
             // Only a missing token asks for a sign-in; a keychain read error is transient.
-            let missingToken = manager.credentials.lookupToken(for: account.key) == .notFound
+            // One of another address is as good as none (a sign-in that was interrupted while it was stored).
+            let token = manager.credentials.lookupToken(for: account.key, origin: account.serverURL, in: manager.accounts)
+            let missingToken = token == .notFound || token == .otherOrigin
             let refused = CertificateSignal.isPending(accounts: manager.accounts, key: account.key)
             return AccountEntry(account: account, status: failed || missingToken ? .signInRequired
                                 : refused ? .certificateRefused(changed: account.pin != nil) : .ok)
@@ -159,8 +165,9 @@ final class AccountsModel {
     /// Adds (or replaces) the account of a finished browser login and selects it. Signing in
     /// again clears the auth-failure marker and keeps the domain.
     @discardableResult
-    func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
-        let stored = try await manager.add(server: server, tokens: tokens, pin: pin)
+    func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil,
+             signInAgainKey: String? = nil) async throws -> StoredAccount {
+        let stored = try await manager.add(server: server, tokens: tokens, pin: pin, signInAgainKey: signInAgainKey)
         await didSignIn(stored)
         return stored
     }
@@ -168,18 +175,16 @@ final class AccountsModel {
     /// Shared tail of every sign-in (also the DEBUG test login).
     func didSignIn(_ stored: StoredAccount) async {
         AuthFailureSignal.clear(container: container, key16: stored.key16)
-        if let known = entry(key: stored.key), known.account.serverURL != stored.serverURL {
-            // The monitor's stream goes to the previous address (http until now): start a new one.
-            monitors[stored.key]?.stop()
-            monitors[stored.key] = nil
-        }
         let existingMonitor = monitors[stored.key]
         reload()
         selectedKey = stored.key
         // A monitor from before the sign-in reconnects with the new token (also out of `.authFailed`).
-        existingMonitor?.restart()
+        if let existingMonitor, monitors[stored.key] === existingMonitor { existingMonitor.restart() }
         // Let the system retry what failed while the token was rejected.
         await resolver.resolveAuthentication(domain: manager.domain(for: stored.key))
+        // Requests during the sign-in, or still to a previous address, failed as "not reachable".
+        await resolver.resolveTransientErrors(domain: manager.domain(for: stored.key))
+        await onSignIn?(stored.key)
     }
 
     /// Signs out: removes the domain, revokes the device (best effort), removes token and state,
@@ -270,6 +275,10 @@ final class AccountsModel {
         }
         for entry in entries {
             let monitor: ForegroundMonitor
+            if let existing = monitors[entry.id], monitoredServers[entry.id] != entry.account.serverURL {
+                existing.stop() // its stream goes to the previous address
+                monitors[entry.id] = nil
+            }
             if let existing = monitors[entry.id] {
                 monitor = existing
             } else {
@@ -278,6 +287,7 @@ final class AccountsModel {
                 // New or lost spaces, changed rights: the browser and the sidebar follow.
                 monitor.onSpacesChanged = { [weak self] in self?.reload() }
                 monitors[entry.id] = monitor
+                monitoredServers[entry.id] = entry.account.serverURL
                 // A refused certificate goes on trying: it recovers by itself when the server's is fine again.
                 if entry.status != .signInRequired { monitor.start() }
             }
