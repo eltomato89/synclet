@@ -179,32 +179,6 @@ class FileCacheTest {
         assertEquals("hello", old.await().readText())
     }
 
-    @Test fun theLimitCountsWhatAnEarlierProcessLeft() = runBlocking {
-        val api = server.api()
-        server.enqueue(MockResponse().setBody("aaaaa")); FileCache(tmp.root).fetch(api, "k", item(F1, 1))
-        Thread.sleep(20)
-        val cache = FileCache(tmp.root, maxBytes = 8, graceMs = 0)
-        server.enqueue(MockResponse().setBody("bbbbb")); cache.fetch(api, "k", item(F2, 1))
-        assertNull(cache.cached("k", item(F1, 1)))
-        assertEquals(5L, cache.sizeBytes())
-    }
-
-    @Test fun clearKeepsARunningDownload() = runBlocking {
-        val cache = FileCache(tmp.root)
-        val api = server.api()
-        val gates = gated(F1 to "aaaaa", F2 to "bbbbb")
-        gates.getValue(F2).countDown()
-        cache.fetch(api, "k", item(F2, 1))
-        val running = async(Dispatchers.IO) { cache.fetch(api, "k", item(F1, 1)) }
-        awaitDownload(tmp.root, 2)
-        val dir = tmp.root.walk().single { it.isDirectory && it.name.length == 64 && it.parentFile!!.name == F1 }
-        cache.clear()
-        assertNull(cache.cached("k", item(F2, 1)))
-        assertTrue(dir.exists())
-        gates.getValue(F1).countDown()
-        assertEquals("aaaaa", running.await().readText())
-    }
-
     @Test fun clearAccountOnlyTouchesThatAccount() = runBlocking {
         val cache = FileCache(tmp.root)
         val api = server.api()

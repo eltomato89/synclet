@@ -26,11 +26,9 @@ class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30, p
     /** A version directory being downloaded into; [users] counts the running download and those waiting for it. */
     private class Flight { val mutex = Mutex(); var users = 0 }
 
-    /** Guards [flights], [sizes] and everything that deletes files or hands out a path. */
+    /** Guards [flights], and makes handing out a path and evicting exclude each other. */
     private val lock = Any()
     private val flights = HashMap<File, Flight>()
-    /** Bytes per item directory; read from the disk once, then kept up to date. */
-    private var sizes: HashMap<File, Long>? = null
 
     private fun accountDir(accountKey: String) = File(dir, shortKey(accountKey))
     private fun itemDir(accountKey: String, itemId: String): File {
@@ -80,7 +78,6 @@ class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30, p
                         flights.remove(versionDir)
                         versionDir.delete()             // only when empty: the content was stored under another version
                     }
-                    measure(versionDir.parentFile!!)    // an interrupted download leaves its part behind
                 }
             }
         }
@@ -126,7 +123,6 @@ class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30, p
             if (!partial.renameTo(file)) throw IOException("cannot store ${item.name} in the cache")
             itemDir.listFiles()?.filter { it != versionDir && it !in flights }?.forEach { it.deleteRecursively() }
             itemDir.setLastModified(System.currentTimeMillis())
-            measure(itemDir)
             evictOldest()
         }
         file
@@ -140,44 +136,23 @@ class FileCache(private val dir: File, private val maxBytes: Long = 1L shl 30, p
             ?.also { itemDir.setLastModified(System.currentTimeMillis()) }
     }
 
-    fun evict(accountKey: String, itemId: String) {
-        val itemDir = itemDir(accountKey, itemId)
-        synchronized(lock) { itemDir.deleteRecursively(); sizes?.remove(itemDir) }
-    }
+    fun evict(accountKey: String, itemId: String) { itemDir(accountKey, itemId).deleteRecursively() }
 
-    /** Sign-out: running downloads of the account go too. */
-    suspend fun clearAccount(accountKey: String) = withContext(Dispatchers.IO) {
-        synchronized(lock) { accountDir(accountKey).deleteRecursively(); sizes = null }
-    }
+    suspend fun clearAccount(accountKey: String) = withContext(Dispatchers.IO) { accountDir(accountKey).deleteRecursively(); Unit }
 
-    /** Everything except running downloads. */
-    suspend fun clear() = withContext(Dispatchers.IO) {
-        synchronized(lock) { itemDirs().filterNot(::isDownloading).forEach { it.deleteRecursively() }; sizes = null }
-    }
+    suspend fun clear() = withContext(Dispatchers.IO) { dir.listFiles()?.forEach { it.deleteRecursively() }; Unit }
 
     fun sizeBytes(): Long = dir.walkBottomUp().filter { it.isFile }.sumOf { it.length() }
 
-    // The rest is called with [lock] held.
-
-    private fun itemDirs(): List<File> = dir.listFiles().orEmpty().flatMap { account -> account.listFiles().orEmpty().toList() }
-
-    private fun isDownloading(itemDir: File) = flights.keys.any { it.parentFile == itemDir }
-
-    private fun knownSizes() = sizes ?: itemDirs().associateWithTo(HashMap(), ::size).also { sizes = it }
-
-    private fun measure(itemDir: File) {
-        if (itemDir.exists()) knownSizes()[itemDir] = size(itemDir) else sizes?.remove(itemDir)
-    }
-
+    /** Called with [lock] held. */
     private fun evictOldest() {
-        val known = knownSizes()
-        var total = known.values.sum()
-        if (total <= maxBytes) return
+        val entries = dir.listFiles()?.flatMap { account -> account.listFiles()?.toList() ?: emptyList() } ?: return
         val now = System.currentTimeMillis()
-        for ((entry, usedAt) in known.keys.map { it to it.lastModified() }.sortedBy { it.second }) {
+        var total = entries.sumOf { size(it) }
+        for ((entry, usedAt) in entries.map { it to it.lastModified() }.sortedBy { it.second }) {
             if (total <= maxBytes) break
-            if (isDownloading(entry) || now - usedAt in 0 until graceMs) continue
-            total -= known.remove(entry) ?: 0
+            if (flights.keys.any { it.parentFile == entry } || now - usedAt in 0 until graceMs) continue
+            total -= size(entry)
             entry.deleteRecursively()
         }
     }
