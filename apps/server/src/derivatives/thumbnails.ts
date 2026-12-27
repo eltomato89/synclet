@@ -139,7 +139,9 @@ export class Thumbnailer {
       return { sizes: [256, 1024], poster, width, height, format: info.format };
     } catch (e) {
       if (e instanceof BadInputError) throw e;
-      // sharp/libvips errors (pixel limit, truncated or corrupt data, timeout) describe the input.
+      // sharp reports its time limit as a libvips progress line without an error code.
+      if (e instanceof Error && /^timeout: \d+% complete$/m.test(e.message)) throw e;
+      // Other code-less errors include the pixel limit and truncated or corrupt data.
       if (e instanceof Error && !('code' in e)) throw new BadInputError(e.message);
       throw e;
     }
