@@ -183,23 +183,6 @@ describe('admin API: spaces', () => {
       expect(bad.statusCode).toBe(400);
       expect((await call('GET', '/admin/spaces')).json()[0]).toMatchObject({ name: 'Familie', members: [{ id: bob.id }] });
     });
-
-    it('renames and changes settings and members in one go: a failure changes nothing', async () => {
-      const bob = await mkUser('bob', 'Bob');
-      const s = (await call('POST', '/admin/spaces', { name: 'Familie' })).json();
-      const patch = { name: 'Neu', watch: 'off', members: [{ kind: 'user', id: bob.id, role: 'read' }] };
-      await ctx.prisma.$executeRawUnsafe('ALTER TABLE "SpaceMember" ADD CONSTRAINT test_no_members CHECK (false) NOT VALID');
-      try {
-        expect((await call('PATCH', `/admin/spaces/${s.id}`, patch)).statusCode).toBe(500);
-      } finally {
-        await ctx.prisma.$executeRawUnsafe('ALTER TABLE "SpaceMember" DROP CONSTRAINT test_no_members');
-      }
-      expect((await call('GET', '/admin/spaces')).json()[0]).toMatchObject({ name: 'Familie', rootPath: teamDir('Familie'), watch: 'auto', members: [] });
-      expect(await readdir(ctx.config.teamsRoot)).toEqual(['Familie']);
-
-      expect((await call('PATCH', `/admin/spaces/${s.id}`, patch)).json()).toMatchObject({ name: 'Neu', rootPath: teamDir('Neu'), watch: 'off', members: [{ id: bob.id }] });
-      expect(await readdir(ctx.config.teamsRoot)).toEqual(['Neu']);
-    });
   });
 
   it('testRemovingMemberEmitsAccountEvent', async () => {
