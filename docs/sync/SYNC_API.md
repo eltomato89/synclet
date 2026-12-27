@@ -509,7 +509,8 @@ list changed. It never carries the changes themselves.
   `429 rate_limited` with `Retry-After`. One stream per signed-in account and device is enough.
 - **Proxies:** the stream must not be buffered or compressed. The bundled Caddy flushes
   immediately and does not compress `/api/*`. Outer reverse proxies work unchanged as long as their
-  upstream read timeout exceeds 25 s (see README, "Behind another reverse proxy").
+  upstream read timeout exceeds the ping interval (see `docs/configuration.md`, "Behind another
+  reverse proxy").
 
 ---
 

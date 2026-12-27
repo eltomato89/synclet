@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { loadConfig } from './config';
 
 const SECRET = 'config-test-secret-0123456789abcdef';
@@ -105,6 +107,19 @@ describe('loadConfig', () => {
     for (const v of ['50G', '1e9', '10 MB', '-1', ' 5', 'abc']) {
       expect(() => loadConfig({ SYNCLET_MAX_UPLOAD_BYTES: v })).toThrow(/SYNCLET_MAX_UPLOAD_BYTES must be a plain number of bytes/);
     }
+  });
+
+  it('every variable the server reads is documented, and compose.yml passes it on unless it is internal', () => {
+    const read = (file: string) => readFileSync(path.resolve(__dirname, '../../..', file), 'utf8');
+    const names = [...new Set([...read('apps/server/src/config.ts').matchAll(/\benv\.([A-Z][A-Z_]+)/g)].map((m) => m[1]))];
+    expect(names).toContain('SYNCLET_WATCH');
+    const has = (text: string, name: string) => new RegExp(`\\b${name}\\b`).test(text);
+    const docs = read('docs/configuration.md');
+    expect(names.filter((n) => !has(docs, n))).toEqual([]);
+    // Set in the image or left alone in containers (docs/configuration.md, "Internal variables").
+    const internal = ['PORT', 'SYNCLET_DATA_ROOT', 'SYNCLET_META_ROOT', 'SYNCLET_TEAMS_ROOT', 'SYNCLET_STORAGE_ROOT', 'SYNCLET_BACKGROUND', 'SYNCLET_BUILD_VERSION', 'SYNCLET_BUILD_REVISION'];
+    const compose = read('deploy/compose.yml');
+    expect(names.filter((n) => !internal.includes(n) && !new RegExp(`^ +${n}: `, 'm').test(compose))).toEqual([]);
   });
 
   it('SYNCLET_EVENTS_PING_SECONDS: default 25 s, at least 1 s', () => {
