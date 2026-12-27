@@ -135,7 +135,7 @@ describe('end of a session', () => {
     render(<Wrapper><authMod.AuthProvider><Status /><Grab /></authMod.AuthProvider></Wrapper>);
     await screen.findByText('authenticated');
     const preview = await import('@/features/preview/preview-url');
-    const queue = (await import('@/features/files/uploads')).getUploadQueue(() => {});
+    const queue = (await import('@/features/files/uploads')).getUploadQueue();
     const item = { id: 'f_a', etag: 'e' };
     await preview.previewToken(item);
     queue.addGroup('Holiday');
