@@ -64,9 +64,16 @@ public sealed class LoginFlowTests : IDisposable
     private void RespondTokens() =>
         _server.Respond(HttpStatusCode.OK, """{"accessToken":"jwt_access","refreshToken":"syr_refresh","user":{"id":"u1"}}""");
 
-    private void RespondHappyPath(bool withPrevious = false)
+    /// <summary>The code exchange and the account of the login session, asked for before the device is registered.</summary>
+    private void RespondLogin()
     {
         RespondTokens();
+        _server.Respond(HttpStatusCode.OK, AccountJson);
+    }
+
+    private void RespondHappyPath(bool withPrevious = false)
+    {
+        RespondLogin();
         _server.Respond(HttpStatusCode.Created, RegistrationJson);
         _server.Respond(HttpStatusCode.OK, AccountJson);
         if (withPrevious) _server.Respond(HttpStatusCode.NoContent);
@@ -103,7 +110,10 @@ public sealed class LoginFlowTests : IDisposable
             Assert.Equal(q["code_challenge"], Pkce.ChallengeFor(verifier));
         }
 
-        var register = _server.Requests[1];
+        Assert.Equal("https://files.example.com/api/sync/v1/account", _server.Requests[1].Uri.AbsoluteUri);
+        Assert.Equal("Bearer jwt_access", _server.Requests[1].Header("Authorization"));
+
+        var register = _server.Requests[2];
         Assert.Equal(HttpMethod.Post, register.Method);
         Assert.Equal("https://files.example.com/api/sync/v1/devices", register.Uri.AbsoluteUri);
         Assert.Equal("Bearer jwt_access", register.Header("Authorization"));
@@ -115,10 +125,10 @@ public sealed class LoginFlowTests : IDisposable
             Assert.Equal(InstallationId.From("abc"), body.RootElement.GetProperty("installationId").GetString());
         }
 
-        Assert.Equal("https://files.example.com/api/sync/v1/account", _server.Requests[2].Uri.AbsoluteUri);
-        Assert.Equal("Bearer syd_new", _server.Requests[2].Header("Authorization"));
-        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[3].Uri.AbsoluteUri);
-        Assert.Equal(4, _server.Requests.Count);
+        Assert.Equal("https://files.example.com/api/sync/v1/account", _server.Requests[3].Uri.AbsoluteUri);
+        Assert.Equal("Bearer syd_new", _server.Requests[3].Header("Authorization"));
+        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[4].Uri.AbsoluteUri);
+        Assert.Equal(5, _server.Requests.Count);
 
         Assert.Equal("syd_new", await _vault.GetAsync("srv:u1"));
         Assert.Equal(new Account("srv:u1", "0c0d69c1eb2ad7df", Origin, "u1", "jens", "Jens K", "Jens's Laptop", Now), account);
@@ -128,7 +138,7 @@ public sealed class LoginFlowTests : IDisposable
     [Fact]
     public async Task Account_falls_back_to_registration_when_account_call_fails()
     {
-        RespondTokens();
+        RespondLogin();
         _server.Respond(HttpStatusCode.Created, RegistrationJson);
         _server.Respond(HttpStatusCode.BadGateway, "<html>proxy</html>", "text/html");
         _server.Respond(HttpStatusCode.NoContent);
@@ -177,7 +187,7 @@ public sealed class LoginFlowTests : IDisposable
     public async Task Vault_failure_unregisters_device()
     {
         _vault.FailOnSet = true;
-        RespondTokens();
+        RespondLogin();
         _server.Respond(HttpStatusCode.Created, RegistrationJson);
         _server.Respond(HttpStatusCode.OK, AccountJson);
         _server.Respond(HttpStatusCode.NoContent); // DELETE /devices/current
@@ -186,11 +196,11 @@ public sealed class LoginFlowTests : IDisposable
         await Assert.ThrowsAsync<IOException>(() =>
             _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), Ct));
 
-        var unregister = _server.Requests[3];
+        var unregister = _server.Requests[4];
         Assert.Equal(HttpMethod.Delete, unregister.Method);
         Assert.Equal("https://files.example.com/api/sync/v1/devices/current", unregister.Uri.AbsoluteUri);
         Assert.Equal("Bearer syd_new", unregister.Header("Authorization"));
-        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[4].Uri.AbsoluteUri);
+        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[5].Uri.AbsoluteUri);
         Assert.Empty(_store.Load());
     }
 
@@ -203,17 +213,60 @@ public sealed class LoginFlowTests : IDisposable
         await _vault.SetAsync("srv:u1", "syd_old");
         RespondHappyPath(withPrevious: true);
 
-        var account = await _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), Ct);
+        var account = await _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), Ct, null, "srv:u1");
 
-        var revoke = _server.Requests[3];
+        var revoke = _server.Requests[4];
         Assert.Equal(HttpMethod.Delete, revoke.Method);
         Assert.Equal("https://old.example.com/api/sync/v1/devices/current", revoke.Uri.AbsoluteUri);
         Assert.Equal("Bearer syd_old", revoke.Header("Authorization"));
         Assert.Equal("syd_new", await _vault.GetAsync("srv:u1"));
         Assert.Equal(Origin, account.Origin);
         Assert.Equal(earlier.AddedAt, account.AddedAt);
-        Assert.Null(account.FolderOrigin); // not "sign in again": no claim to the earlier folder
+        Assert.Equal(earlier.Origin, account.FolderOrigin);
         Assert.Equal(account, Assert.Single(_store.Load()));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("other:u1")] // another account is signed in again
+    public async Task Account_stored_with_another_address_is_left_alone_unless_it_is_signed_in_again(string? signInAgainKey)
+    {
+        var stored = new Account("srv:u1", AccountStore.Key16("srv:u1"), new Uri("https://nas.local/"), "u1", "jens", "Jens", "Old", Now);
+        _store.Save(stored);
+        await _vault.SetAsync("srv:u1", "syd_old");
+        RespondLogin();
+        _server.Respond(HttpStatusCode.NoContent); // logout
+
+        var e = await Assert.ThrowsAsync<AccountAtOtherAddressException>(() =>
+            _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, signInAgainKey));
+
+        Assert.Equal(stored, e.Existing);
+        Assert.Equal(stored, Assert.Single(_store.Load()));
+        Assert.Equal("syd_old", await _vault.GetAsync("srv:u1"));
+        // Not even registered: at the same server that would revoke the device of the stored account.
+        Assert.Equal(["/api/auth/app/token", "/api/sync/v1/account", "/api/auth/logout"], _server.Requests.Select(r => r.Uri.AbsolutePath));
+    }
+
+    [Fact]
+    public async Task Account_that_changes_after_the_registration_does_not_replace_a_stored_one()
+    {
+        var stored = new Account("srv:u1", AccountStore.Key16("srv:u1"), new Uri("https://nas.local/"), "u1", "jens", "Jens", "Old", Now);
+        _store.Save(stored);
+        await _vault.SetAsync("srv:u1", "syd_old");
+        RespondTokens();
+        _server.Respond(HttpStatusCode.OK, AccountJson.Replace("srv:u1", "srv2:u1"));
+        _server.Respond(HttpStatusCode.Created, RegistrationJson);
+        _server.Respond(HttpStatusCode.OK, AccountJson);
+        _server.Respond(HttpStatusCode.NoContent); // DELETE /devices/current
+        _server.Respond(HttpStatusCode.NoContent); // logout
+
+        await Assert.ThrowsAsync<AccountAtOtherAddressException>(() =>
+            _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct));
+
+        Assert.Equal(stored, Assert.Single(_store.Load()));
+        Assert.Equal("syd_old", await _vault.GetAsync("srv:u1"));
+        Assert.Equal("Bearer syd_new", _server.Requests[4].Header("Authorization"));
+        Assert.Equal(HttpMethod.Delete, _server.Requests[4].Method);
     }
 
     [Fact]
@@ -222,15 +275,8 @@ public sealed class LoginFlowTests : IDisposable
         var http = new Uri("http://192.168.1.5:8080/");
         _store.Save(new Account("srv:u1", AccountStore.Key16("srv:u1"), http, "u1", "jens", "Jens", "Old", Now));
 
-        // Another account with the same user name was signed in again, but the server claims to be this one's.
         RespondHappyPath();
-        var account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, "other:u1");
-        Assert.Null(account.FolderOrigin);
-
-        _store.Save(account with { Origin = http });
-        await _vault.DeleteAsync("srv:u1");
-        RespondHappyPath();
-        account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, "srv:u1");
+        var account = await _flow.SignInAsync(Origin, "jens", Options, Browser(s => $"code=c1&state={s}"), Ct, null, "srv:u1");
         Assert.Equal((Origin, http), (account.Origin, account.FolderOrigin));
 
         // It stays so at the next sign-in, however it was started.
@@ -246,7 +292,7 @@ public sealed class LoginFlowTests : IDisposable
     {
         _store.Save(new Account("srv:u1", AccountStore.Key16("srv:u1"), Origin, "u1", "jens", "Jens", "Old", Now));
         await _vault.SetAsync("srv:u1", "syd_old");
-        RespondTokens();
+        RespondLogin();
         _server.Respond(HttpStatusCode.Created, RegistrationJson);
         _server.Respond(HttpStatusCode.OK, AccountJson);
         _server.Respond(HttpStatusCode.Unauthorized, """{"statusCode":401,"code":"device_revoked","message":"revoked"}""");
@@ -468,7 +514,7 @@ public sealed class LoginFlowTests : IDisposable
     public async Task Cancelled_account_fetch_unregisters_device()
     {
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(Ct);
-        RespondTokens();
+        RespondLogin();
         _server.Respond(HttpStatusCode.Created, RegistrationJson);
         _server.Respond(_ =>
         {
@@ -481,11 +527,11 @@ public sealed class LoginFlowTests : IDisposable
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             _flow.SignInAsync(Origin, null, Options, Browser(s => $"code=c1&state={s}"), cts.Token));
 
-        var unregister = _server.Requests[3];
+        var unregister = _server.Requests[4];
         Assert.Equal(HttpMethod.Delete, unregister.Method);
         Assert.Equal("https://files.example.com/api/sync/v1/devices/current", unregister.Uri.AbsoluteUri);
         Assert.Equal("Bearer syd_new", unregister.Header("Authorization"));
-        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[4].Uri.AbsoluteUri);
+        Assert.Equal("https://files.example.com/api/auth/logout", _server.Requests[5].Uri.AbsoluteUri);
         Assert.Empty(_vault.Tokens);
         Assert.Empty(_store.Load());
     }
@@ -500,7 +546,7 @@ public sealed class LoginFlowTests : IDisposable
         await _flow.SignInAsync(Origin, null, Options with { Platform = platform, ClientId = platform, DeviceName = "  " },
             Browser(s => $"code=c1&state={s}"), Ct);
 
-        using var body = JsonDocument.Parse(_server.Requests[1].BodyText);
+        using var body = JsonDocument.Parse(_server.Requests[2].BodyText);
         Assert.Equal(expected, body.RootElement.GetProperty("name").GetString());
     }
 

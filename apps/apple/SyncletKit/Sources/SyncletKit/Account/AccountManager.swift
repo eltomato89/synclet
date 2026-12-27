@@ -62,6 +62,18 @@ public struct SystemFileProviderDomains: FileProviderDomainControlling {
     }
 }
 
+/// The server says it is the server of an account stored with another address.
+public struct AccountAddressConflict: Error, Sendable, Equatable, LocalizedError {
+    /// `<username>@<host[:port]>` of the stored account.
+    public var account: String
+
+    public init(account: String) { self.account = account }
+
+    public var errorDescription: String? {
+        String(format: L10n.string("account.otherAddress", "This account is already set up as “%@”. If the server’s address has changed, choose “Sign In Again” for it under “Accounts” and enter the new address."), account)
+    }
+}
+
 /// Adds and removes Synclet accounts: device registration, token, metadata and the
 /// File Provider domain (one per account). Shared by the macOS and iOS apps.
 ///
@@ -69,7 +81,8 @@ public struct SystemFileProviderDomains: FileProviderDomainControlling {
 /// - Domain identifier = ``AccountStore/key16(for:)`` of the key, display name
 ///   `Synclet – <username>@<host>`.
 /// - Signing in again with the same key replaces the token and metadata and keeps the
-///   existing domain (no second domain, no re-download of pinned content).
+///   existing domain (no second domain, no re-download of pinned content). Another address for
+///   a stored account needs the user's "Sign In Again" for exactly this account.
 public final class AccountManager: Sendable {
     public let credentials: CredentialStore
     public let accounts: AccountStore
@@ -109,18 +122,32 @@ public final class AccountManager: Sendable {
     /// token and metadata (upsert by account key) and adds the domain unless it exists.
     /// Finally ends the login session (the refresh token is not needed any more).
     ///
-    /// - Parameter pin: the certificate the user accepted for `server` (`nil`: the system trusts it).
+    /// - Parameters:
+    ///   - pin: the certificate the user accepted for `server` (`nil`: the system trusts it).
+    ///   - signInAgainKey: the account the user chose "Sign In Again" for; only its address may change.
+    /// - Throws: ``AccountAddressConflict`` when `server` names a stored account of another address.
     @discardableResult
-    public func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
+    public func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil,
+                    signInAgainKey: String? = nil) async throws -> StoredAccount {
         let connection = SignInConnection(server: server, pin: pin, session: session)
         // Its session ends with it; `auth` needs it until the end.
         defer { withExtendedLifetime(connection) {} }
         let auth = AuthAPI(session: connection.session)
+        // Before the registration: that ends the stored account's own sign-in when it is the same server.
+        if accounts.all().contains(where: { isConflict($0, server: server, signInAgainKey: signInAgainKey) }),
+           let account = try? await SyncAPIClient(baseURL: server, token: tokens.accessToken, session: connection.session).account() {
+            do {
+                try checkAddress(key: account.organizationId, server: server, signInAgainKey: signInAgainKey)
+            } catch {
+                await auth.endSession(server: server, refreshToken: tokens.refreshToken)
+                throw error
+            }
+        }
         let registration = try await auth.registerDevice(server: server, accessToken: tokens.accessToken,
                                                          name: deviceName, installationId: await installationID())
         // The login session is not needed after the registration – end it whatever happens next.
         do {
-            let stored = try await activate(registration: registration, connection: connection)
+            let stored = try await activate(registration: registration, connection: connection, signInAgainKey: signInAgainKey)
             await auth.endSession(server: server, refreshToken: tokens.refreshToken)
             return stored
         } catch {
@@ -130,9 +157,38 @@ public final class AccountManager: Sendable {
         }
     }
 
+    private func isConflict(_ account: StoredAccount, server: URL, signInAgainKey: String?) -> Bool {
+        account.key != signInAgainKey && !UploadRequestBuilder.isSameOrigin(account.serverURL, server)
+    }
+
+    /// The key is the server's own claim: it does not get the account of another address.
+    private func checkAddress(key: String, server: URL, signInAgainKey: String?) throws {
+        guard let existing = accounts.account(key: key),
+              isConflict(existing, server: server, signInAgainKey: signInAgainKey) else { return }
+        throw AccountAddressConflict(account: "\(existing.username)@\(ServerURL.displayHost(existing.serverURL))")
+    }
+
+    /// Stores account and token of a sign-in. The account first: until its token follows, app and
+    /// extensions find no usable one (``CredentialStore/lookupToken(for:origin:in:)``), and never
+    /// send the new token to the previous address. If the token cannot be stored, nothing changes.
+    private func store(_ account: StoredAccount, token: String) throws -> StoredAccount {
+        let previous = accounts.account(key: account.key)
+        var account = account
+        account.tokenHash = StoredAccount.hash(ofToken: token)
+        let stored = try accounts.upsert(account)
+        do {
+            try credentials.save(token: token, for: account.key)
+        } catch {
+            if let previous { try? accounts.upsert(previous) } else { try? accounts.remove(key: account.key) }
+            throw error
+        }
+        return stored
+    }
+
     /// Second half of ``add(server:tokens:)``. If `addDomain` fails, token and metadata
     /// stay stored; ``restoreMissingDomains()`` (called at app start) adds the domain later.
-    private func activate(registration: SyncDeviceRegistration, connection: SignInConnection) async throws -> StoredAccount {
+    private func activate(registration: SyncDeviceRegistration, connection: SignInConnection,
+                          signInAgainKey: String?) async throws -> StoredAccount {
         let server = connection.server
         let deviceClient = SyncAPIClient(baseURL: server, token: registration.token, session: connection.session)
         // `/account` with the new device token (authoritative for `spaces`); the
@@ -140,29 +196,31 @@ public final class AccountManager: Sendable {
         let account = (try? await deviceClient.account()) ?? registration.account
         let key = account.organizationId
         // Re-login of a known account: remember the previous device token to revoke it.
-        let previousToken = credentials.token(for: key)
         let previous = accounts.account(key: key)
-
-        // Every operation that started before this moment may still hold the previous token.
-        let tokenStoredAt = Date()
-        do {
-            try credentials.save(token: registration.token, for: key)
-        } catch {
-            // Token cannot be stored ⇒ sign the device out again.
-            try? await deviceClient.revokeCurrentDevice()
-            throw error
+        var previousToken: String?
+        if let previous, case .found(let token) = credentials.lookupToken(for: key, origin: previous.serverURL, in: accounts) {
+            previousToken = token
         }
 
-        let stored = try accounts.upsert(StoredAccount(
-            key: key, serverURL: server, userId: account.userId, username: account.slug,
-            displayName: account.displayName, spaces: account.spaces,
-            deviceName: registration.device.name, deviceId: registration.device.id, email: account.email,
-            signedInAt: tokenStoredAt, pinnedCertificate: connection.pin?.fingerprint))
+        let stored: StoredAccount
+        do {
+            try checkAddress(key: key, server: server, signInAgainKey: signInAgainKey)
+            // Every operation that started before this moment may still hold the previous token.
+            let tokenStoredAt = Date()
+            stored = try store(StoredAccount(
+                key: key, serverURL: server, userId: account.userId, username: account.slug,
+                displayName: account.displayName, spaces: account.spaces,
+                deviceName: registration.device.name, deviceId: registration.device.id, email: account.email,
+                signedInAt: tokenStoredAt, pinnedCertificate: connection.pin?.fingerprint), token: registration.token)
+        } catch {
+            // Nothing was stored ⇒ sign the device out again.
+            await Self.bestEffort(timeout: .seconds(3)) { try? await deviceClient.revokeCurrentDevice() }
+            throw error
+        }
         if let pin = connection.pin { try accept(pin, server: server) }
         CertificateSignal.clear(accounts: accounts, key: key)
 
-        // Only now that the new address and certificate are stored too: until then the extensions would
-        // send the new token to the previous address. Sign the previous device out (best effort, bounded).
+        // Sign the previous device out (best effort, bounded).
         // The server may already have revoked it (same installationId, §2.2) – that is fine.
         if let previousToken, previousToken != registration.token {
             // At the previous address only the previously accepted certificate counts.
@@ -222,11 +280,10 @@ public final class AccountManager: Sendable {
         let account = try await SyncAPIClient(baseURL: server, token: deviceToken, session: session ?? .shared).account()
         let key = account.organizationId
         let tokenStoredAt = Date()
-        try credentials.save(token: deviceToken, for: key)
-        let stored = try accounts.upsert(StoredAccount(
+        let stored = try store(StoredAccount(
             key: key, serverURL: server, userId: account.userId, username: account.slug,
             displayName: account.displayName, spaces: account.spaces, deviceName: deviceName,
-            email: account.email, signedInAt: tokenStoredAt))
+            email: account.email, signedInAt: tokenStoredAt), token: deviceToken)
         try await ensureDomain(stored)
         return stored
     }
@@ -254,7 +311,8 @@ public final class AccountManager: Sendable {
             Log.account.error("domain not removed; account kept: \(String(describing: error), privacy: .public)")
             throw error
         }
-        if let account = accounts.account(key: key), let token = credentials.token(for: key) {
+        if let account = accounts.account(key: key),
+           case .found(let token) = credentials.lookupToken(for: key, origin: account.serverURL, in: accounts) {
             let client = SyncAPIClient(baseURL: account.serverURL, token: token, session: session(for: key))
             await Self.bestEffort(timeout: timeout) { try? await client.revokeCurrentDevice() }
         }
@@ -304,11 +362,9 @@ public final class AccountManager: Sendable {
     /// API client of an account; reads the token from the keychain on every request.
     public func client(for key: String) -> SyncAPIClient? {
         guard let account = accounts.account(key: key) else { return nil }
-        let credentials = credentials
-        return SyncAPIClient(baseURL: account.serverURL, token: {
-            guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
-            return token
-        }, session: session(for: key))
+        let (credentials, accounts, server) = (credentials, accounts, account.serverURL)
+        return SyncAPIClient(baseURL: server, token: { try credentials.requestToken(for: key, origin: server, in: accounts) },
+                             session: session(for: key))
     }
 
     /// Re-adds domains of stored accounts that the system lost. Returns the keys restored.

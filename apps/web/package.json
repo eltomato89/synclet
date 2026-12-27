@@ -15,7 +15,7 @@
     "@tanstack/react-query": "^5.104.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.2",
     "highlight.js": "^11.12.0",
     "i18next": "^26.4.4",
     "lucide-react": "^1.57.0",
@@ -24,7 +24,7 @@
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-i18next": "^17.0.16",
-    "react-router": "^7.18.4",
+    "react-router": "^7.18.8",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.0",
     "tus-js-client": "^4.3.1",
@@ -43,7 +43,7 @@
     "shadcn": "^4.21.5",
     "tailwindcss": "^4.3.3",
     "typescript": "~6.0.2",
-    "vite": "^8.3.0",
+    "vite": "^8.4.6",
     "vitest": "^5.0.4"
   }
 }

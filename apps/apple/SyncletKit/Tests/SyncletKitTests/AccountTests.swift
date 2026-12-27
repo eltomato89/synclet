@@ -301,6 +301,143 @@ final class AccountManagerTests: XCTestCase {
         XCTAssertEqual(Set(domains.all.values), ["Synclet – jens@a.example.com", "Synclet – jens@b.example.com"])
     }
 
+    // MARK: - Another address
+
+    private let oldServer = URL(string: "http://192.168.1.10:3000")!
+    private let newServer = URL(string: "https://files.example.com")!
+
+    /// Hosts and tokens of the requests since the last ``serve(token:serverId:accountJSON:)``.
+    private var sentTokens: [String: Set<String>] {
+        Dictionary(grouping: MockURLProtocol.requests, by: { $0.request.url?.host() ?? "" })
+            .mapValues { Set($0.compactMap { $0.header("Authorization") }) }
+    }
+
+    func testClientsOfThePreviousAddressNeverSendTheNewToken() async throws {
+        let (manager, domains, credentials, accounts) = makeManager()
+        serve(token: "syd_old")
+        let stored = try await manager.add(server: oldServer, tokens: tokens)
+        let appClient = try XCTUnwrap(manager.client(for: stored.key))
+        let context = SyncletReplicatedExtension.makeContextProvider(domain: manager.domain(for: stored.key),
+                                                                     accounts: accounts, credentials: credentials)
+        XCTAssertNotNil(try context())
+
+        serve(token: "syd_new")
+        try await manager.add(server: newServer, tokens: tokens, signInAgainKey: stored.key)
+        do {
+            _ = try await appClient.account()
+            XCTFail("error expected")
+        } catch let error as SyncAPIError {
+            XCTAssertTrue(error.isTransient, "not a reason to ask for another sign-in")
+        }
+        _ = try await XCTUnwrap(manager.client(for: stored.key)).account()
+        XCTAssertEqual(sentTokens["192.168.1.10"], ["Bearer syd_old"], "only to sign the previous device out")
+        XCTAssertEqual(sentTokens["files.example.com"], ["Bearer jwt.access", "Bearer syd_new"])
+        XCTAssertEqual(try context()?.client.baseURL, newServer)
+        XCTAssertEqual(domains.all.count, 1)
+        XCTAssertEqual(domains.addCalls, 1, "the domain and what is not uploaded in it stay")
+        XCTAssertEqual(domains.preservingRemovals, [])
+    }
+
+    /// Whatever another process reads at any moment of the sign-in, address and token belong together.
+    func testTokenAndAddressNeverMixWhileStoring() throws {
+        let storage = InMemorySecureStorage()
+        let credentials = CredentialStore(storage: storage)
+        let accounts = AccountStore(directory: directory)
+        var account = StoredAccount(key: "k", serverURL: oldServer, userId: "u1", username: "jens", displayName: "Jens", spaces: [])
+        try accounts.upsert(account) // of an earlier version: no hash
+        storage.write("syd_old", account: "k")
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: oldServer, in: accounts), .found("syd_old"))
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: newServer, in: accounts), .otherOrigin)
+
+        account.serverURL = newServer
+        account.tokenHash = StoredAccount.hash(ofToken: "syd_new")
+        try accounts.upsert(account)
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: oldServer, in: accounts), .otherOrigin)
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: newServer, in: accounts), .otherOrigin, "still the old token")
+        try accounts.update(key: "k") { $0.spaces = [Fixtures.personal] }
+        storage.write("syd_new", account: "k")
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: oldServer, in: accounts), .otherOrigin)
+        XCTAssertEqual(credentials.lookupToken(for: "k", origin: newServer, in: accounts), .found("syd_new"))
+        XCTAssertEqual(credentials.lookupToken(for: "other", origin: newServer, in: accounts), .notFound)
+    }
+
+    func testFailingTokenStorageKeepsThePreviousSignIn() async throws {
+        final class Full: SecureStorage, @unchecked Sendable {
+            let base = InMemorySecureStorage()
+            var fails = false
+            func read(account: String) -> String? { base.read(account: account) }
+            func write(_ value: String, account: String) -> OSStatus { fails ? errSecIO : base.write(value, account: account) }
+            func remove(account: String) { base.remove(account: account) }
+        }
+        let storage = Full()
+        let accounts = AccountStore(directory: directory)
+        let manager = AccountManager(credentials: CredentialStore(storage: storage), accounts: accounts, domains: MockDomains(),
+                                     session: MockURLProtocol.session(), deviceName: "Mac", installationID: { nil })
+        storage.fails = true
+        serve(token: "syd_1")
+        do {
+            _ = try await manager.add(server: oldServer, tokens: tokens)
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(accounts.all(), [])
+
+        storage.fails = false
+        let stored = try await manager.add(server: oldServer, tokens: tokens)
+        storage.fails = true
+        serve(token: "syd_2")
+        do {
+            _ = try await manager.add(server: newServer, tokens: tokens, signInAgainKey: stored.key)
+            XCTFail("error expected")
+        } catch {}
+        XCTAssertEqual(accounts.all(), [stored])
+        XCTAssertEqual(manager.credentials.lookupToken(for: stored.key, origin: oldServer, in: accounts), .found("syd_1"))
+        let revoked = MockURLProtocol.requests.filter { $0.method == "DELETE" }
+        XCTAssertEqual(revoked.map { $0.header("Authorization") }, ["Bearer syd_2"], "only the new device is signed out")
+    }
+
+    func testAnotherAddressNeedsSigningInAgainForThatAccount() async throws {
+        let (manager, _, credentials, accounts) = makeManager()
+        serve(token: "syd_1")
+        let stored = try await manager.add(server: oldServer, tokens: tokens)
+        for signInAgainKey in [nil, "srv9:u9"] {
+            serve(token: "syd_2")
+            do {
+                _ = try await manager.add(server: newServer, tokens: tokens, signInAgainKey: signInAgainKey)
+                XCTFail("error expected")
+            } catch {
+                XCTAssertEqual(error as? AccountAddressConflict, AccountAddressConflict(account: "jens@192.168.1.10:3000"))
+            }
+            // Registering would already end the stored sign-in when it is the same server.
+            XCTAssertEqual(MockURLProtocol.requests.map(\.path), ["/api/sync/v1/account", "/api/auth/logout"])
+        }
+        XCTAssertEqual(accounts.all(), [stored])
+        XCTAssertEqual(credentials.token(for: stored.key), "syd_1")
+    }
+
+    /// The key only turns up with the registration.
+    func testAnotherAddressIsAlsoRefusedAfterTheRegistration() async throws {
+        let (manager, _, credentials, accounts) = makeManager()
+        serve(token: "syd_1")
+        let stored = try await manager.add(server: oldServer, tokens: tokens)
+        MockURLProtocol.reset { request in
+            switch (request.method, request.path) {
+            case ("POST", "/api/sync/v1/devices"): .json(201, Fixtures.registrationJSON(token: "syd_2"))
+            case ("GET", "/api/sync/v1/account"): .empty(503)
+            default: .empty(204)
+            }
+        }
+        do {
+            _ = try await manager.add(server: newServer, tokens: tokens)
+            XCTFail("error expected")
+        } catch {
+            XCTAssertTrue(error is AccountAddressConflict)
+        }
+        XCTAssertEqual(accounts.all(), [stored])
+        XCTAssertEqual(credentials.token(for: stored.key), "syd_1")
+        XCTAssertNil(sentTokens["192.168.1.10"], "the stored sign-in is not ended")
+        XCTAssertTrue(MockURLProtocol.requests.contains { $0.method == "DELETE" && $0.header("Authorization") == "Bearer syd_2" })
+    }
+
     func testAddWithPhase1cServerSynthesizesPersonalSpace() async throws {
         let (manager, _, _, _) = makeManager()
         serve(accountJSON: Fixtures.phase1cAccountJSON)

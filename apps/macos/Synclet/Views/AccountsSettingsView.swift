@@ -51,9 +51,8 @@ struct AccountRow: View {
             if case .certificateRefused = entry.status {
                 Button("Check Certificate…") { actions.checkCertificate(entry.id) }
             }
-            if entry.status == .needsLogin || entry.account.isUnencrypted {
-                Button("Sign In Again…") { actions.signIn(entry.account) }
-            }
+            // Always: the only way to give the account the server's new address.
+            Button("Sign In Again…") { actions.signIn(entry.account) }
             Button("Sign Out…") { actions.signOut(entry.id) }
         }
         .padding(.vertical, 4)

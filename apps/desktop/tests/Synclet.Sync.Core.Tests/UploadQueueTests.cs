@@ -101,6 +101,22 @@ public sealed class UploadQueueTests : IAsyncDisposable
 
     private static SyncApiException Error(HttpStatusCode status, string? code) => new(status, code, $"{(int)status}", null, null);
 
+    /// <summary>
+    /// The file is saved again (<paramref name="again"/> queued) once the server has read the first upload completely and
+    /// before it answers. A save before that ends the attempt (<see cref="File_changed_between_hash_and_upload_is_not_published_half"/>).
+    /// </summary>
+    private void SaveAgainOnceSent(string path, string text, UploadRequest again)
+    {
+        var saved = false;
+        Queue.Progress += p =>
+        {
+            if (saved || p.Ended || p.BytesSent != p.BytesTotal) return;
+            saved = true;
+            File.WriteAllText(path, text);
+            Queue.Enqueue(again);
+        };
+    }
+
     private int Uploads(string prefix) => _server.Calls.Count(c => c.StartsWith(prefix, StringComparison.Ordinal));
 
     [Fact]
@@ -706,6 +722,76 @@ public sealed class UploadQueueTests : IAsyncDisposable
         Assert.Equal("lokal", _server.ContentText(result.Item.Id));
     }
 
+    [Theory]
+    [InlineData("zweite!", false)]
+    [InlineData("zweite!", true)] // size and time stay: only the content tells
+    [InlineData("eine längere Fassung", false)]
+    public async Task File_changed_between_hash_and_upload_is_not_published_half(string second, bool keepTime)
+    {
+        var path = LocalFile("a.txt", "erste F");
+        var changed = false;
+        _server.BeforeCall = c =>
+        {
+            if (changed || !c.StartsWith("upload", StringComparison.Ordinal)) return;
+            changed = true;
+            File.WriteAllText(path, second);
+            if (keepTime) File.SetLastWriteTimeUtc(path, LocalMtime.UtcDateTime);
+        };
+        Queue.Enqueue(New("k1", "root", "a.txt", path));
+
+        Run();
+        await _clock.WaitForTimerAsync(TimeSpan.FromSeconds(2), Ct);
+        Assert.Equal(1, Queue.Pending);
+        Assert.False(_done.Reader.TryRead(out _));
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        var result = await NextResultAsync();
+
+        Assert.Equal("a.txt", result.Item.Name); // the first attempt left nothing on the server
+        Assert.Equal(second, _server.ContentText(result.Item.Id));
+        Assert.Equal(File.GetLastWriteTimeUtc(path), result.LocalModifiedAt!.Value.UtcDateTime);
+        Assert.False(_failed.Reader.TryRead(out _));
+    }
+
+    [Fact]
+    public async Task File_written_all_the_time_backs_off_and_does_not_hold_up_others()
+    {
+        var path = LocalFile("log.txt", "0");
+        var writes = 0;
+        var writing = true;
+        _server.BeforeCall = c =>
+        {
+            if (writing && c.Contains("log.txt", StringComparison.Ordinal)) File.WriteAllText(path, $"Zeile {++writes}");
+        };
+        var blocked = new System.Collections.Concurrent.ConcurrentQueue<SyncApiException>();
+        Queue.Blocked += (_, e) => blocked.Enqueue(e);
+        Queue.Enqueue(New("log", "root", "log.txt", path));
+
+        Run();
+        for (var n = 0; n < UploadQueue.MaxAttempts; n++)
+        {
+            var wait = UploadQueue.Backoff(n);
+            await _clock.WaitForTimerAsync(wait, Ct);
+            Assert.Equal(n + 1, writes);
+            Assert.Equal(n + 1 == UploadQueue.MaxAttempts ? 1 : 0, blocked.Count);
+            // A newer save of the file is queued: it waits as well instead of starting over.
+            Queue.Enqueue(New("log", "root", "log.txt", path));
+            await _clock.WaitForTimerAsync(wait, Ct);
+            Assert.Equal(n + 1, writes);
+            // Other files go on.
+            Queue.Enqueue(New($"k{n}", "root", $"{n}.txt", LocalFile($"{n}.txt", "x")));
+            Assert.Equal($"{n}.txt", (await NextResultAsync()).Item.Name);
+            await _clock.WaitForTimerAsync(wait, Ct);
+            if (n + 1 == UploadQueue.MaxAttempts) writing = false;
+            _clock.Advance(wait);
+        }
+
+        var result = await NextResultAsync();
+        await WaitEmptyAsync();
+        Assert.Equal($"Zeile {writes}", _server.ContentText(result.Item.Id));
+        Assert.Equal(SyncErrorCodes.FileChanging, blocked.Single().Code);
+        Assert.False(_failed.Reader.TryRead(out _));
+    }
+
     [Fact]
     public async Task Cancelled_entry_is_not_uploaded()
     {
@@ -743,23 +829,11 @@ public sealed class UploadQueueTests : IAsyncDisposable
     {
         var item = _server.AddFile("root", "Bericht.docx", "alt");
         var path = LocalFile("Bericht.docx", "erste Fassung");
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _server.BeforeCallAsync = async c =>
-        {
-            if (c != $"put {item.Id} If-Match v1") return;
-            entered.TrySetResult();
-            await release.Task;
-        };
+        // An editor saves again before the first upload returned; the platform still knows only v1.
+        SaveAgainOnceSent(path, "zweite Fassung", Replace("k1", item, path));
         Queue.Enqueue(Replace("k1", item, path));
 
         Run();
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
-        // An editor saves again before the first upload returned; the platform still knows only v1.
-        File.WriteAllText(path, "zweite Fassung");
-        Queue.Enqueue(Replace("k1", item, path));
-        Assert.Equal(1, Queue.Pending);
-        release.SetResult();
         var first = await NextResultAsync();
         var second = await NextResultAsync();
 
@@ -775,21 +849,10 @@ public sealed class UploadQueueTests : IAsyncDisposable
     public async Task Enqueue_while_new_file_in_flight_replaces_the_uploaded_file()
     {
         var path = LocalFile("Bericht.docx", "erste Fassung");
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _server.BeforeCallAsync = async c =>
-        {
-            if (c != "upload root/Bericht.docx fail" || entered.Task.IsCompleted) return;
-            entered.TrySetResult();
-            await release.Task;
-        };
+        SaveAgainOnceSent(path, "zweite Fassung", New("k1", "root", "Bericht.docx", path));
         Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
 
         Run();
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
-        File.WriteAllText(path, "zweite Fassung");
-        Queue.Enqueue(New("k1", "root", "Bericht.docx", path));
-        release.SetResult();
         var first = await NextResultAsync();
         var second = await NextResultAsync();
 
@@ -807,22 +870,11 @@ public sealed class UploadQueueTests : IAsyncDisposable
         _server.Write(item.Id, "vom Server");
         var path = LocalFile("Bericht.docx", "erste Fassung");
         var firstSaved = File.GetLastWriteTimeUtc(path);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        _server.BeforeCallAsync = async c =>
-        {
-            if (c != $"put {item.Id} If-Match v1" || entered.Task.IsCompleted) return;
-            entered.TrySetResult();
-            await release.Task;
-        };
+        // Saved again just after the conflict copy was sent; the platform still knows only v1.
+        SaveAgainOnceSent(path, "zweite Fassung", Replace("k1", item, path, baseEtag: "v1"));
         Queue.Enqueue(Replace("k1", item, path, baseEtag: "v1"));
 
         Run();
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
-        // Saved again while the first upload runs into the conflict; the platform still knows only v1.
-        File.WriteAllText(path, "zweite Fassung");
-        Queue.Enqueue(Replace("k1", item, path, baseEtag: "v1"));
-        release.SetResult();
         var first = await NextResultAsync();
         var second = await NextResultAsync();
 

@@ -4,6 +4,7 @@ import type { AdminGroupWire } from '@synclet/shared';
 import { z } from 'zod';
 import { AuthGuard } from '../auth/auth.guard';
 import { AdminOnly } from '../auth/current-user.decorator';
+import { boundedArray } from '../common/bounded-array';
 import { UUID } from '../common/ids';
 import { nameKey } from '../common/names';
 import { SyncError } from '../common/sync-error';
@@ -14,7 +15,7 @@ import { AccountSignal } from '../spaces/account-signal';
 type Tx = Prisma.TransactionClient;
 
 const GroupName = z.string().trim().min(1).max(100);
-const MemberIds = z.array(z.string().regex(UUID, 'invalid user id')).max(10_000);
+const MemberIds = boundedArray(z.string().regex(UUID, 'invalid user id'), 10_000);
 const CreateBody = z.object({ name: GroupName, memberIds: MemberIds.optional() });
 const PatchBody = z.object({ name: GroupName.optional(), memberIds: MemberIds.optional() });
 

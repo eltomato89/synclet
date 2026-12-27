@@ -4,7 +4,7 @@ import Foundation
 /// a file, and resumes after network errors with `Range: bytes=<have>-` and
 /// `If-Range: "<etag>"`.
 ///
-/// - Up to `maxAttempts` attempts in total; only network errors are retried.
+/// - Up to `maxAttempts` attempts in total; only network errors are retried, not a refused certificate.
 /// - A `200` instead of `206` (the content changed, so `If-Range` no longer matched) restarts
 ///   the file from byte 0. Bytes are never spliced across versions.
 /// - Without an `ETag` from the first response a resume also starts over.
@@ -87,7 +87,7 @@ public final class RangeDownloader: Sendable {
                 throw SyncAPIClient.error(response, data: stream.errorBody)
             case .failure(let error):
                 if error is CancellationError { throw error }
-                guard case SyncAPIError.transport = error else { throw error }
+                guard case SyncAPIError.transport = error, (error as? SyncAPIError)?.isCertificateFailure != true else { throw error }
                 if let response = outcome.response, response.statusCode == 200 || response.statusCode == 206,
                    let total = stream.expectedTotal, have == total {
                     // Every byte arrived before the connection dropped: complete.
@@ -134,6 +134,8 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
     private let trust: ServerTrust?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Outcome, Never>?
+    /// The end, when it came before the continuation (cancelled before the start).
+    private var early: Outcome?
     private var response: HTTPURLResponse?
     private var writeError: Error?
     private var writing = false
@@ -156,8 +158,11 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
         let task = session.dataTask(with: request)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                lock.withLock { self.continuation = continuation }
-                task.resume()
+                let early = lock.withLock { () -> Outcome? in
+                    if self.early == nil { self.continuation = continuation }
+                    return self.early
+                }
+                if let early { continuation.resume(returning: early) } else { task.resume() }
             }
         } onCancel: {
             task.cancel()
@@ -234,10 +239,7 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let (continuation, response) = lock.withLock { () -> (CheckedContinuation<Outcome, Never>?, HTTPURLResponse?) in
-            defer { self.continuation = nil }
-            return (self.continuation, self.response)
-        }
+        let response = lock.withLock { self.response }
         let result: Result<HTTPURLResponse, Error>
         if let writeError {
             result = .failure(writeError)
@@ -253,6 +255,12 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
         } else {
             result = .failure(SyncAPIError.invalidResponse("Not an HTTP response"))
         }
-        continuation?.resume(returning: Outcome(response: response, result: result))
+        let outcome = Outcome(response: response, result: result)
+        let continuation = lock.withLock { () -> CheckedContinuation<Outcome, Never>? in
+            defer { self.continuation = nil }
+            if self.continuation == nil { early = outcome }
+            return self.continuation
+        }
+        continuation?.resume(returning: outcome)
     }
 }

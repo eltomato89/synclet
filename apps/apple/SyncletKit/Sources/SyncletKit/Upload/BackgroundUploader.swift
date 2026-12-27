@@ -375,12 +375,14 @@ public final class BackgroundUploader: NSObject, Sendable {
             return apply(.fail(.signedOut, message: nil), entryId: entry.id, step: step)
         }
         let token: String
-        switch credentials.lookupToken(for: entry.accountKey) {
+        switch credentials.lookupToken(for: entry.accountKey, origin: account.serverURL, in: accounts) {
         case .found(let value): token = value
         case .notFound: return apply(.fail(.signedOut, message: nil), entryId: entry.id, step: step)
         case .failed(let status):
             Log.upload.error("keychain read failed (\(status)); retrying later")
             return apply(.retry, entryId: entry.id, step: step)
+        case .otherOrigin:
+            return apply(.retry, entryId: entry.id, step: step) // a sign-in is just being stored
         }
         let api = SyncAPIClient(baseURL: account.serverURL, token: token)
         let fm = FileManager.default
