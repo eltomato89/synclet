@@ -43,6 +43,7 @@
   <data name="Problem_forbidden" xml:space="preserve"><value>Not allowed here – the change was not transferred.</value></data>
   <data name="Problem_name_conflict" xml:space="preserve"><value>An item with this name already exists at the destination.</value></data>
   <data name="Problem_space_unavailable" xml:space="preserve"><value>The storage of this space can’t be reached on the server right now.</value></data>
+  <data name="Problem_file_changing" xml:space="preserve"><value>This file keeps changing – it will be uploaded once it settles.</value></data>
   <data name="SignOut_Title" xml:space="preserve"><value>Sign out {0}?</value></data>
   <data name="SignOut_Explanation" xml:space="preserve"><value>Your files stay on the server. The folder and the copies downloaded to this device are removed.</value></data>
   <data name="SignOut_Unsynced" xml:space="preserve"><value>{0} file(s) have not been uploaded yet:</value></data>

@@ -64,3 +64,6 @@
 "certificate.changedMeanwhile" = "The server presented another certificate than the one you accepted. Nothing was sent.";
 "certificate.notSupported" = "The system lets apps accept such a certificate only for addresses in the local network: an IP address, a name without dots or a name ending in “.local”. For this address, use a certificate from a recognized authority such as Let’s Encrypt, or install and trust your own CA on this device.";
 "certificate.browserStopped" = "The sign-in was not finished. If the browser refused the certificate, open the server’s page there once and allow it, then try again.";
+
+/* Accounts (AccountManager). */
+"account.otherAddress" = "This account is already set up as “%@”. If the server’s address has changed, choose “Sign In Again” for it under “Accounts” and enter the new address.";

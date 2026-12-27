@@ -64,3 +64,6 @@
 "certificate.changedMeanwhile" = "Der Server hat ein anderes Zertifikat vorgelegt als das akzeptierte. Es wurde nichts gesendet.";
 "certificate.notSupported" = "Das System erlaubt Apps ein solches Zertifikat nur für Adressen im lokalen Netz: eine IP-Adresse, einen Namen ohne Punkte oder einen Namen, der auf „.local“ endet. Verwende für diese Adresse ein Zertifikat einer anerkannten Stelle wie Let’s Encrypt, oder installiere deine eigene CA auf diesem Gerät und vertraue ihr.";
 "certificate.browserStopped" = "Die Anmeldung wurde nicht abgeschlossen. Falls der Browser das Zertifikat abgelehnt hat, öffne die Seite des Servers dort einmal, lass sie zu und versuche es erneut.";
+
+/* Accounts (AccountManager). */
+"account.otherAddress" = "Dieses Konto ist bereits als „%@“ eingerichtet. Wenn sich die Adresse des Servers geändert hat, melde dich unter „Konten“ bei diesem Konto erneut an und gib dabei die neue Adresse ein.";

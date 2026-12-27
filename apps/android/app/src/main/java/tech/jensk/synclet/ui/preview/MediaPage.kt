@@ -34,7 +34,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.ui.components.iconFor
@@ -51,7 +53,7 @@ fun MediaPage(vm: PreviewViewModel, item: SyncItem, isCurrent: Boolean, modifier
     }
     val url = urlResult?.getOrNull()
     val owner = LocalLifecycleOwner.current
-    val exo = remember(item.id) { ExoPlayer.Builder(context).build() }
+    val exo = remember(item.id) { ExoPlayer.Builder(context, DefaultMediaSourceFactory(OkHttpDataSource.Factory(vm.mediaCalls))).build() }
     DisposableEffect(exo) { onDispose { exo.release() } }
     LaunchedEffect(url) {
         url?.let { exo.setMediaItem(MediaItem.fromUri(it)); exo.prepare() }

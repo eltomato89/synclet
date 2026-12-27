@@ -88,6 +88,20 @@ describe('app login (PKCE)', () => {
     expect((await post('refresh', { refreshToken: r.json().refreshToken })).statusCode).toBe(401); // family revoked
   });
 
+  it('refreshing counts unknown tokens only and leaves the sign-in limit alone', async () => {
+    let { refreshToken } = (await exchange((await authorize()).json().code)).json();
+    for (let i = 0; i < 20; i++) {
+      const r = await post('refresh', { refreshToken });
+      expect(r.statusCode).toBe(200);
+      refreshToken = r.json().refreshToken;
+    }
+    expect((await authorize()).statusCode).toBe(200);
+    for (let i = 0; i < 60; i++) expect((await post('refresh', { refreshToken: `syr_guess${i}` })).statusCode).toBe(401);
+    const limited = await post('refresh', { refreshToken });
+    expect(limited.statusCode).toBe(429);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+  });
+
   it('rejects a wrong verifier, and the code stays usable only with the right one', async () => {
     const { code } = (await authorize()).json();
     expect((await exchange(code, { codeVerifier: 'w'.repeat(50) })).statusCode).toBe(400);

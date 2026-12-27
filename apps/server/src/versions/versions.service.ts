@@ -414,8 +414,8 @@ export class VersionsService {
       WHERE NOT EXISTS (SELECT 1 FROM "Item" i WHERE i.id = v."itemId")
         AND NOT EXISTS (
           SELECT 1 FROM "TrashEntry" t
-          CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.manifest) = 'array' THEN t.manifest ELSE '[]'::jsonb END) e
-          WHERE t."spaceId" = v."spaceId" AND (t."itemId" = v."itemId" OR (jsonb_typeof(e) = 'object' AND e->>'id' = v."itemId"::text)))`;
+          WHERE t."spaceId" = v."spaceId" AND (t."itemId" = v."itemId"
+            OR t.manifest @> jsonb_build_array(jsonb_build_object('id', v."itemId"::text))))`;
     const byOwner = new Map<string, string[]>();
     for (const r of rows) byOwner.set(r.spaceId, [...(byOwner.get(r.spaceId) ?? []), r.itemId]);
     let n = 0;

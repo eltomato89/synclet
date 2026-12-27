@@ -278,7 +278,7 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
         }
         if (action === 'skip') return result('skipped');
         // Names that differ only in case (made on the host) are replaced one by one, each with its own decision.
-        if (action === 'replace' && op.kind === 'move' && (await this.sameNames(existing, src.item.id)) > 0) {
+        if (action === 'replace' && (await this.sameNames(existing, src.item.id)) > 0) {
           try {
             await this.files.remove(dst.space, existing.id, op.userId);
           } catch (e) {
@@ -292,8 +292,8 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
           ? await this.files.copy(src.space, dst.space, src.item.id, parentId, {
             onConflict: action === 'keepBoth' ? 'rename' : 'fail', onProgress: onBytes, signal,
             inTx: (tx, copy) => recordDone(tx, result('done', { resultId: toSyncId(copy) })),
-            // Replace trashes the old item only once the copy is complete (a long copy may be cancelled).
-            ...(existing && action === 'replace' ? { beforePublish: () => this.trashIfUnchanged(dst.space, existing, op.userId) } : {}),
+            // Trashed together with publishing the copy: a copy that fails or is cancelled leaves the old item in place.
+            ...(existing && action === 'replace' ? { replace: { itemId: existing.id, by: op.userId } } : {}),
           })
           : await this.files.update(src.space, src.item.id, {
             parentId, targetSpace: dst.space,
@@ -315,17 +315,6 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
     return this.prisma.item.count({
       where: { spaceId: item.spaceId, parentId: item.parentId, nameKey: item.nameKey, deletedAt: null, id: { notIn: [item.id, sourceId] } },
     });
-  }
-
-  /**
-   * Trashes the item a copy replaces, but only while it is still the one decided on: live, same space,
-   * folder and name. Renamed, moved or deleted meanwhile → left alone; the publish then runs with
-   * `fail` and a name taken again sends the retry loop back to deciding.
-   */
-  private async trashIfUnchanged(space: IndexSpace, decided: Item, userId: string): Promise<void> {
-    const now = await this.prisma.item.findUnique({ where: { id: decided.id } });
-    if (!now || now.deletedAt || now.spaceId !== decided.spaceId || now.parentId !== decided.parentId || now.nameKey !== decided.nameKey) return;
-    await this.files.remove(space, decided.id, userId);
   }
 
   /** "Replace" never trashes one of the operation's own sources or a folder containing one. */
