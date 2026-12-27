@@ -41,6 +41,10 @@ public class HeadlessTests
 
             var account = Single<AccountView>(window);
             Assert.NotNull(account);
+            // Signing in again is always offered (the server's address may have changed), as the main action only when needed.
+            var again = account.GetVisualDescendants().OfType<Button>().Single(b => b.Command == main.Accounts[0].SignInAgainCommand);
+            Assert.True(again.IsEffectivelyVisible && again.IsEffectivelyEnabled);
+            Assert.DoesNotContain("accent", again.Classes);
             window.GetVisualDescendants().OfType<TabControl>().Single().SelectedIndex = 1;
             Single<OfflineView>(window);
             Assert.Contains(window.GetVisualDescendants().OfType<TextBlock>(), t => t.Text == "Meine Dateien");

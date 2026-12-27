@@ -4,16 +4,25 @@ import { marked } from 'marked';
 /**
  * Markdown → sanitized HTML. Loaded as its own chunk (marked + DOMPurify) by MarkdownViewer.
  *
- * - No raw HTML survives that could run script: DOMPurify strips `<script>`, event handlers,
- *   `javascript:`/`data:` URLs, forms, frames and embedded SVG/MathML.
- * - No external requests: images (and other media) are removed, not just left unloaded, so a
- *   README cannot ping a tracker or show remote content.
+ * Allowlist: only the tags and attributes a formatted text needs survive.
+ * - No scripts, event handlers, forms, frames or embedded SVG/MathML.
+ * - No `class`, `id`, `style` or `popover`: the app's own stylesheet applies here, so a file could
+ *   otherwise draw over the app.
+ * - No external requests: images and everything else that loads something (e.g. `background`) are
+ *   removed, not just left unloaded, so a README cannot ping a tracker or show remote content.
  * - GFM task lists keep their checkboxes: `input` survives only as a disabled checkbox.
  * - Links open in a new tab without referrer/opener; only http(s) and mailto links are kept,
  *   relative links (which would point into the app) lose their href.
  */
-const FORBID_TAGS = ['img', 'picture', 'source', 'video', 'audio', 'track', 'iframe', 'frame', 'object', 'embed', 'svg', 'math', 'style', 'link', 'meta', 'base', 'form', 'button', 'textarea', 'select'];
-const SAFE_HREF = /^(https?:|mailto:)/i;
+const ALLOWED_TAGS = [
+  'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'div', 'span', 'blockquote', 'pre', 'code',
+  'a', 'strong', 'b', 'em', 'i', 'u', 'del', 's', 'ins', 'mark', 'small', 'sub', 'sup', 'kbd', 'samp', 'var', 'abbr', 'q', 'cite',
+  'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'input', 'details', 'summary',
+  'table', 'caption', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td',
+];
+const ALLOWED_ATTR = ['href', 'title', 'type', 'checked', 'start', 'open', 'align', 'colspan', 'rowspan'];
+/** With the slashes: browsers resolve `https:/path` and `https:path` against the app's own address. */
+const SAFE_HREF = /^(https?:\/\/|mailto:)/i;
 
 let purify: ReturnType<typeof DOMPurify> | null = null;
 
@@ -36,9 +45,10 @@ function sanitizer() {
 
 export function sanitizeHtml(html: string): string {
   const body = sanitizer().sanitize(html, {
-    FORBID_TAGS,
-    FORBID_ATTR: ['style', 'srcset', 'src', 'action', 'formaction', 'xlink:href', 'name', 'value', 'form'],
+    ALLOWED_TAGS,
+    ALLOWED_ATTR,
     ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
     RETURN_DOM: true,
   }) as HTMLElement;
   for (const input of body.querySelectorAll('input')) {
