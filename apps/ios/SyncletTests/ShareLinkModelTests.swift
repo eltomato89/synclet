@@ -135,6 +135,22 @@ final class ShareLinkModelTests: XCTestCase {
         XCTAssertEqual(body?["expiresAt"] as? String, "2030-03-17T17:46:40Z")
     }
 
+    func testShortPasswordIsNotSent() async {
+        let model = makeModel(file)
+        await model.load()
+        model.usePassword = true
+        model.password = "12345"
+        let url = await model.createOrUpdate()
+        XCTAssertNil(url)
+        XCTAssertNotNil(model.error)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertTrue(writes.isEmpty)
+        model.password = "123456"
+        _ = await model.createOrUpdate()
+        XCTAssertNil(model.error)
+        XCTAssertEqual(writes.first?.json?["password"] as? String, "123456")
+    }
+
     func testRemovingPasswordSendsNull() async {
         links = [AppFixtures.share(id: "s1", item: file, hasPassword: true)]
         let model = makeModel(file)

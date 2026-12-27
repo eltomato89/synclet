@@ -85,7 +85,15 @@ fun ShareLinkSheet(graph: AppGraph, accountKey: String, item: SyncItem, onDismis
                     visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     label = { Text(stringResource(R.string.share_password)) },
-                    supportingText = if (state.active?.hasPassword == true) ({ Text(stringResource(R.string.share_password_kept)) }) else null,
+                    isError = state.passwordProblem != null,
+                    supportingText = {
+                        Text(when (state.passwordProblem) {
+                            ShareLinkViewModel.PasswordProblem.REQUIRED -> stringResource(R.string.share_password_required)
+                            ShareLinkViewModel.PasswordProblem.TOO_SHORT -> stringResource(R.string.share_password_too_short, PASSWORD_MIN)
+                            null -> if (state.active?.hasPassword == true) stringResource(R.string.share_password_kept)
+                                else stringResource(R.string.share_password_hint, PASSWORD_MIN)
+                        })
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -100,7 +108,10 @@ fun ShareLinkSheet(graph: AppGraph, accountKey: String, item: SyncItem, onDismis
                 SwitchRow(stringResource(R.string.share_allow_upload), form.allowUpload) { on -> vm.edit { it.copy(allowUpload = on) } }
             }
 
-            state.error?.let { Text(context.syncErrorMessage(it), color = MaterialTheme.colorScheme.error) }
+            state.error?.let {
+                val message = if (isPasswordRefused(it)) stringResource(R.string.share_password_refused) else context.syncErrorMessage(it)
+                Text(message, color = MaterialTheme.colorScheme.error)
+            }
 
             Button(
                 onClick = { vm.save() }, enabled = !state.busy && state.loaded,

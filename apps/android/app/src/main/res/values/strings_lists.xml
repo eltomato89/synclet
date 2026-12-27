@@ -27,5 +27,9 @@
     <string name="share_send">Share</string>
     <string name="share_revoke">Revoke</string>
     <string name="share_password_kept">A password is set. Enter a new one to change it.</string>
+    <string name="share_password_required">Enter a password or turn the password off.</string>
+    <string name="share_password_too_short">The password needs at least %1$d characters.</string>
+    <string name="share_password_hint">At least %1$d characters.</string>
+    <string name="share_password_refused">The server did not accept this password. Try a longer one.</string>
     <string name="trash_group_unknown">Space</string>
 </resources>

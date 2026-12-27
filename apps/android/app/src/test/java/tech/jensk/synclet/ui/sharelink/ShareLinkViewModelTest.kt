@@ -12,6 +12,7 @@ import org.junit.Assert.assertNull
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
+import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.testing.D1
 import tech.jensk.synclet.testing.F1
 import tech.jensk.synclet.testing.MainDispatcherRule
@@ -56,13 +57,13 @@ class ShareLinkViewModelTest {
         server.json("[]")
         server.json(link("n"))
         val vm = vm(); vm.settle()
-        vm.edit { it.copy(usePassword = true, password = "pw", expiresAt = Instant.parse("2026-10-20T00:00:00Z"), allowUpload = true) }
+        vm.edit { it.copy(usePassword = true, password = "secret", expiresAt = Instant.parse("2026-10-20T00:00:00Z"), allowUpload = true) }
         vm.save()
         vm.settleAfterSave()
         server.takeRequest()
         val req = server.takeRequest()
         assertEquals("POST", req.method); assertEquals("/api/shares", req.path)
-        assertEquals("""{"itemId":"$F1","password":"pw","expiresAt":"2026-10-20T00:00:00Z","allowDownload":true,"allowUpload":false}""",
+        assertEquals("""{"itemId":"$F1","password":"secret","expiresAt":"2026-10-20T00:00:00Z","allowDownload":true,"allowUpload":false}""",
             req.body.readUtf8())
         assertEquals(1, vm.state.value.shareEvent)
     }
@@ -88,6 +89,49 @@ class ShareLinkViewModelTest {
         val req = server.takeRequest()
         assertEquals("PATCH", req.method); assertEquals("/api/shares/l1", req.path)
         assertEquals("""{"password":null}""", req.body.readUtf8())
+    }
+
+    @Test fun aNewLinkNeedsAPasswordOfSixCharacters() {
+        server.json("[]"); server.json(link("n", password = true))
+        val vm = vm(); vm.settle()
+        vm.edit { it.copy(usePassword = true) }
+        vm.save()
+        assertEquals(ShareLinkViewModel.PasswordProblem.REQUIRED, vm.state.value.passwordProblem)
+        vm.edit { it.copy(password = "12345") }
+        assertNull(vm.state.value.passwordProblem)
+        vm.save()
+        assertEquals(ShareLinkViewModel.PasswordProblem.TOO_SHORT, vm.state.value.passwordProblem)
+        assertEquals(false, vm.state.value.busy)
+        assertEquals(1, server.requestCount)
+        vm.edit { it.copy(password = "123456") }
+        vm.save()
+        vm.settleAfterSave()
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun aProtectedLinkKeepsItsPasswordButANewOneIsChecked() {
+        server.json("[${link("l1", password = true)}]"); server.json(link("l1", password = true, download = false))
+        val vm = vm(); vm.settle()
+        vm.edit { it.copy(password = "12345") }
+        vm.save()
+        assertEquals(ShareLinkViewModel.PasswordProblem.TOO_SHORT, vm.state.value.passwordProblem)
+        vm.edit { it.copy(password = "", allowDownload = false) }
+        vm.save()
+        vm.settleAfterSave()
+        server.takeRequest()
+        assertEquals("""{"allowDownload":false}""", server.takeRequest().body.readUtf8())
+    }
+
+    @Test fun aPasswordRefusedByTheServerIsRecognized() {
+        server.json("[]")
+        server.error(400, "invalid_request", "password: String must contain at least 8 character(s)")
+        val vm = vm(); vm.settle()
+        vm.edit { it.copy(usePassword = true, password = "123456") }
+        vm.save()
+        runBlocking { withTimeout(5_000) { vm.state.first { it.error != null } } }
+        assertEquals(true, isPasswordRefused(vm.state.value.error!!))
+        assertEquals(false, isPasswordRefused(SyncError.Http(400, "invalid_request", "expiresAt must be in the future")))
+        assertEquals(false, isPasswordRefused(SyncError.Http(500, null, "password: boom")))
     }
 
     @Test fun relativeUrlIsResolvedAgainstTheServer() {

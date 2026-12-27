@@ -1251,6 +1251,16 @@
         }
       }
     },
+    "The password needs at least %lld characters." : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Das Passwort braucht mindestens %lld Zeichen."
+          }
+        }
+      }
+    },
     "The sign-in could not be verified. Please try again." : {
       "localizations" : {
         "de" : {
