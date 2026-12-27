@@ -87,7 +87,7 @@ function setup(refresh: () => Promise<boolean>, token: () => string | null) {
       super(file, { ...options, httpStack: server.stack(), urlStorage: storage, fileReader: blobReader as unknown as tus.UploadOptions['fileReader'] });
     }
   }
-  const transport: UploadTransport = { Upload: TestUpload, supported: true, publishRetryMs: 0 };
+  const transport: UploadTransport = { Upload: TestUpload, publishRetryMs: 0 };
   const done = vi.fn();
   const q = new UploadQueue(token, done, refresh, transport);
   const file = new File(['0123456789'], 'a.txt', { type: 'text/plain', lastModified: Date.UTC(2024, 0, 2) });

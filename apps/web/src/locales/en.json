@@ -6,7 +6,6 @@
     "rename": "Rename",
     "move": "Move",
     "download": "Download",
-    "comingSoon": "Soon",
     "loading": "Loading …",
     "showPassword": "Show password",
     "hidePassword": "Hide password",
@@ -76,7 +75,6 @@
     "unavailable": "Not available",
     "unavailableTitle": "This space is not available",
     "unavailableBody": "Its storage cannot be reached right now. Try again later or contact your administrator.",
-    "space": "Space",
     "readOnlyMenu": "Read only – you can’t add anything here"
   },
   "files": {

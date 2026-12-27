@@ -1,24 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
-import { type UploadTransport, UploadQueue } from './uploads';
+import { describe, expect, it } from 'vitest';
+import { FakeUpload, item, itemResponse, TUS } from '@/test/tus';
+import { UploadQueue } from './uploads';
 
-class FakeXHR {
-  static instances: FakeXHR[] = [];
-  upload = { onprogress: null as null | ((e: { loaded: number; total: number }) => void) };
-  onload: null | (() => void) = null; onerror: null | (() => void) = null;
-  status = 0; responseText = '';
-  open() {} setRequestHeader() {}
-  send() { FakeXHR.instances.push(this); }
-  abort() {}
-}
-const RAW: UploadTransport = { Upload: class {} as unknown as UploadTransport['Upload'], supported: false };
 const file = (name: string) => new File(['x'], name, { lastModified: 0 });
 
 function setup() {
-  FakeXHR.instances = [];
-  vi.stubGlobal('XMLHttpRequest', FakeXHR as unknown as typeof XMLHttpRequest);
-  return new UploadQueue(() => 'tok', () => {}, undefined, RAW);
+  FakeUpload.instances = [];
+  return new UploadQueue(() => 'tok', () => {}, undefined, TUS);
 }
-const finish = (x: FakeXHR) => { x.status = 201; x.responseText = JSON.stringify({ id: 'f_x' }); x.onload?.(); };
+const finish = async (u: FakeUpload) => { u.options.onSuccess!({ lastResponse: itemResponse(item()) }); await new Promise((r) => setTimeout(r, 0)); };
 
 describe('UploadQueue folder groups', () => {
   it('tracks a folder upload from folder creation to its files', () => {
@@ -33,7 +23,7 @@ describe('UploadQueue folder groups', () => {
     expect(q.hasGroup(g)).toBe(true);
   });
 
-  it('clearFinished drops finished groups only, clearInactive also those with errors', () => {
+  it('clearFinished drops finished groups only, clearInactive also those with errors', async () => {
     const q = setup();
     const done = q.addGroup('A');
     const creating = q.addGroup('B');
@@ -41,7 +31,7 @@ describe('UploadQueue folder groups', () => {
     q.enqueue([file('a.jpg')], 'd_1', done);
     q.updateGroup(done, { state: 'ready' });
     q.updateGroup(withErr, { state: 'ready', errors: [{ path: 'C', code: 'forbidden', files: 2 }] });
-    finish(FakeXHR.instances[0]);
+    await finish(FakeUpload.instances[0]);
     q.clearFinished();
     expect(q.groupSnapshot().map((x) => x.name)).toEqual(['B', 'C']);
     q.clearInactive();

@@ -1,6 +1,6 @@
 import type { PublicShareEntry } from '@synclet/shared';
 import { fetchPreviewText } from '@/features/preview/remote-text';
-import type { PreviewKind, PreviewSource as ViewerSource } from '@/features/preview/source';
+import { extOf, isRasterSafe, type PreviewKind, type PreviewSource as ViewerSource } from '@/features/preview/source';
 import { shareUrls } from './api';
 
 /**
@@ -21,51 +21,38 @@ export interface PreviewSource extends ViewerSource {
   downloadUrl: string | null;
 }
 
-const ext = (name: string) => {
-  const dot = name.lastIndexOf('.');
-  return dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
-};
-
-const RASTER = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'bmp']);
-const IMAGE = new Set([...RASTER, 'svg', 'heic', 'heif', 'tif', 'tiff', 'ico']);
-const VIDEO = new Set(['mp4', 'm4v', 'mov', 'webm', 'ogv']);
-const AUDIO = new Set(['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'oga', 'opus']);
-const MARKDOWN = new Set(['md', 'markdown']);
-const TEXT = new Set(['txt', 'log', 'csv', 'tsv']);
-const CODE = new Set([
-  'json', 'yaml', 'yml', 'toml', 'xml', 'html', 'htm', 'css', 'scss', 'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'rb',
-  'go', 'rs', 'java', 'kt', 'swift', 'c', 'h', 'cpp', 'hpp', 'cs', 'php', 'sh', 'zsh', 'bash', 'ps1', 'sql', 'ini', 'conf',
-  'cfg', 'lua', 'dart', 'vue', 'svelte',
-]);
-
-/** Extension → highlight.js language, as the server reports it for signed-in users (preview-kind.ts). */
+/**
+ * Preview kinds and languages by extension: the server's rule (preview-kind.ts), which signed-in
+ * users get with each item but share entries lack. preview.test.ts compares the two.
+ */
 const LANGUAGES = new Map(Object.entries({
   ts: 'typescript', tsx: 'typescript', js: 'javascript', jsx: 'javascript', json: 'json',
   py: 'python', go: 'go', rs: 'rust', java: 'java', kt: 'kotlin', swift: 'swift',
   c: 'c', h: 'c', cpp: 'cpp', cs: 'csharp', rb: 'ruby', php: 'php', sh: 'bash',
   yml: 'yaml', yaml: 'yaml', toml: 'ini', xml: 'xml', html: 'xml', css: 'css', sql: 'sql',
 }));
+const EXTENSIONS: Partial<Record<PreviewKind, string[]>> = {
+  image: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'tif', 'tiff', 'bmp', 'svg'],
+  pdf: ['pdf'],
+  markdown: ['md', 'markdown'],
+  text: ['txt', 'log', 'csv', 'tsv', 'ini', 'conf'],
+  code: [...LANGUAGES.keys()],
+  video: ['mp4', 'm4v', 'mov', 'webm', 'mkv'],
+  audio: ['mp3', 'm4a', 'aac', 'wav', 'flac', 'ogg', 'opus'],
+};
+const BY_EXT = new Map(Object.entries(EXTENSIONS).flatMap(([kind, exts]) => exts.map((e) => [e, kind as PreviewKind])));
 
-/** Preview kind of a file from its name (and mime as a fallback). */
+/** Preview kind of a file from its extension (the MIME type is a fallback for unknown ones). */
 export function previewKind(name: string, mime: string | null): PreviewKind {
-  const e = ext(name);
-  if (IMAGE.has(e)) return 'image';
-  if (VIDEO.has(e)) return 'video';
-  if (AUDIO.has(e)) return 'audio';
-  if (e === 'pdf') return 'pdf';
-  if (MARKDOWN.has(e)) return 'markdown';
-  if (CODE.has(e)) return 'code';
-  if (TEXT.has(e)) return 'text';
-  const m = mime ?? '';
-  if (m === 'application/pdf') return 'pdf';
-  if (m.startsWith('video/')) return 'video';
-  if (m.startsWith('audio/')) return 'audio';
-  if (m.startsWith('image/') && m !== 'image/svg+xml') return 'image';
-  if (m.startsWith('text/')) return 'text';
+  const byExt = BY_EXT.get(extOf(name));
+  if (byExt) return byExt;
+  if (mime === 'text/plain') return 'text';
+  if (mime === 'text/markdown') return 'markdown';
+  if (mime === 'application/pdf') return 'pdf';
+  if (mime?.startsWith('video/')) return 'video';
+  if (mime?.startsWith('audio/')) return 'audio';
   return 'none';
 }
-
-export const isRasterSafe = (name: string) => RASTER.has(ext(name));
 
 /**
  * Source of a file inside a public share. `entry.id` is its sync id (for a file share
@@ -86,7 +73,7 @@ export function publicPreviewSource(
     downloadUrl: allowDownload ? urls.content(entry.id, { download: true }) : null,
     thumbnailUrl: (size) => (entry.hasThumbnail === false ? null : urls.thumbnail(entry.id, size)),
     rasterSafe: isRasterSafe(entry.name),
-    language: LANGUAGES.get(ext(entry.name)),
+    language: LANGUAGES.get(extOf(entry.name)),
     loadText: (signal) => fetchPreviewText(urls.content(entry.id), entry.size, signal),
   };
 }
