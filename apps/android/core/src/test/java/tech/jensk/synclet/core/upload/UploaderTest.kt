@@ -147,6 +147,25 @@ class UploaderTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test fun offsetsOutsideTheFileFailCleanly() = runBlocking {
+        for (offset in listOf(11L, -1L)) {
+            // Resuming: HEAD answers nonsense.
+            val resumed = create("0123456789")
+            queue.update(resumed.id) { it.copy(tusUrl = server.url("/api/sync/v1/uploads/u1").toString(), tusOffset = 4) }
+            tusHead(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(resumed.id)!!) as UploadOutcome.Failed).failure)
+            // Uploading: PATCH answers nonsense.
+            val fresh = create("0123456789")
+            tusCreated(); tusOffset(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(fresh.id)!!) as UploadOutcome.Failed).failure)
+            // After an offset mismatch: the re-read offset is nonsense.
+            val mismatched = create("0123456789")
+            tusCreated(); server.enqueue(MockResponse().setResponseCode(409)); tusHead(offset)
+            assertEquals(UploadFailure.OTHER, (uploader.upload(queue.entry(mismatched.id)!!) as UploadOutcome.Failed).failure)
+        }
+        assertEquals(2 * (1 + 2 + 3), server.requestCount)
+    }
+
     @Test fun replaceUsesPutWithIfMatch() = runBlocking {
         replace("hello", ifMatch = "v1")
         server.json(itemJson(F1, "a.txt", version = 2))

@@ -116,7 +116,7 @@ class Uploader(
         var offset = 0L
         if (url != null) {
             offset = try {
-                tus.head(url)
+                checked(tus.head(url), length)
             } catch (e: SyncError.Http) {
                 if (e.status == 404 || e.status == 410) { url = null; 0L } else throw e
             }
@@ -149,7 +149,7 @@ class Uploader(
                     409, 423 -> {                                // offset mismatch / being published: re-read the offset
                         if (++busy > 3) throw e
                         delay(1_000)
-                        offset = tus.head(uploadUrl)
+                        offset = checked(tus.head(uploadUrl), length)
                         continue
                     }
                     else -> throw e
@@ -160,12 +160,15 @@ class Uploader(
                 is TusPatchResult.Completed -> return result.item
                 is TusPatchResult.Offset -> {
                     if (chunk == 0L || result.offset <= base) throw SyncError.InvalidResponse("tus: no progress at offset $base")
-                    offset = result.offset
+                    offset = checked(result.offset, length)
                     queue.update(entry.id) { it.copy(tusOffset = offset, sent = offset) } ?: throw RemovedSignal()
                 }
             }
         }
     }
+
+    private fun checked(offset: Long, length: Long): Long =
+        if (offset in 0..length) offset else throw SyncError.InvalidResponse("tus: Upload-Offset $offset outside the file ($length)")
 
     private fun map(e: SyncError): UploadOutcome = when (e) {
         is SyncError.SignInRequired -> UploadOutcome.Failed(UploadFailure.SIGNED_OUT, null)
