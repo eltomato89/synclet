@@ -1290,6 +1290,7 @@
     },
     "myFiles": "Meine Dateien",
     "cancel": "Abbrechen",
+    "cancelFailed": "Abbrechen fehlgeschlagen: {{error}}",
     "decide": "Entscheiden",
     "showErrors": "Fehler anzeigen",
     "hideErrors": "Fehler ausblenden",

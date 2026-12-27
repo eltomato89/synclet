@@ -1290,6 +1290,7 @@
     },
     "myFiles": "My files",
     "cancel": "Cancel",
+    "cancelFailed": "Couldn't cancel: {{error}}",
     "decide": "Decide",
     "showErrors": "Show errors",
     "hideErrors": "Hide errors",

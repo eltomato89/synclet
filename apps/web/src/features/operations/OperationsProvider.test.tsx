@@ -127,3 +127,26 @@ it('a failed create shows a translated toast and returns null', async () => {
   expect(res).toBeNull();
   expect(toast.error).toHaveBeenCalledWith('A folder can’t be copied or moved into itself.', expect.anything());
 });
+
+it('keeps asking for running operations when the first request after loading fails', async () => {
+  let down = true;
+  const answer = vi.mocked(apiMod.api).getMockImplementation()!;
+  vi.mocked(apiMod.api).mockImplementation(async (path, init) => {
+    if (down) throw new apiMod.ApiError(502, 'server_error', 'x');
+    return answer(path, init);
+  });
+  server.active = [{ ...base, status: 'running' }];
+  renderProvider();
+  await tick(1500);
+  expect(apiMod.api).toHaveBeenCalledTimes(2); // at once, after 1 s
+  down = false;
+  await tick(2000);
+  expect(screen.getByText('o1:running:false')).toBeInTheDocument();
+});
+
+it('does not repeat the first request when the server refuses it', async () => {
+  vi.mocked(apiMod.api).mockRejectedValue(new apiMod.ApiError(403, 'forbidden', 'x'));
+  renderProvider();
+  await tick(30_000);
+  expect(apiMod.api).toHaveBeenCalledTimes(1);
+});
