@@ -6,6 +6,7 @@ import sharp from 'sharp';
 import { itIfTool } from '../../test/tools';
 import { AppConfig, loadConfig } from '../config';
 import { DerivedStore } from './derived-store';
+import { THUMB_EXTS } from './preview-kind';
 import { BadInputError, Thumbnailer } from './thumbnails';
 
 const FIXTURES = path.join(__dirname, '..', '..', 'test', 'fixtures');
@@ -138,6 +139,11 @@ describe('Thumbnailer', () => {
     expect((await run('sample.mp3')).status).toBe('unsupported');
     expect((await run('sample.txt')).status).toBe('unsupported');
     expect(await store.has(store.pathFor(SHA, 'thumb', 256))).toBe(false);
+  });
+
+  it('bmp → unsupported instead of a failed job', async () => {
+    expect(await run('sample.png', 'old.bmp')).toMatchObject({ status: 'unsupported', meta: { reason: 'type' } });
+    expect(THUMB_EXTS).not.toContain('bmp');
   });
 
   it('decompression bomb → BadInputError before decoding', async () => {
