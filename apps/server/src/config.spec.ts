@@ -35,7 +35,13 @@ describe('loadConfig', () => {
   it('trustProxy defaults to false and reads SYNCLET_TRUST_PROXY', () => {
     expect(loadConfig({}).trustProxy).toBe(false);
     expect(loadConfig({ SYNCLET_TRUST_PROXY: '' }).trustProxy).toBe(false);
-    expect(loadConfig({ SYNCLET_TRUST_PROXY: 'true' }).trustProxy).toBe(true);
+    for (const v of ['true', '1', 'on', 'Yes']) expect(loadConfig({ SYNCLET_TRUST_PROXY: v }).trustProxy).toBe(true);
+    for (const v of ['false', '0', 'off', 'no']) expect(loadConfig({ SYNCLET_TRUST_PROXY: v }).trustProxy).toBe(false);
+  });
+
+  it('SYNCLET_TRUST_PROXY takes the addresses of the proxies; anything unclear stops the start instead of trusting everyone', () => {
+    expect(loadConfig({ SYNCLET_TRUST_PROXY: '192.168.1.10, 10.1.0.0/16,fd00::/8' }).trustProxy).toEqual(['192.168.1.10/32', '10.1.0.0/16', 'fd00::/8']);
+    for (const v of ['2', '10.0.0.0/33', '0.0.0.0/0', 'proxy.lan', '10.0.0.1,']) expect(() => loadConfig({ SYNCLET_TRUST_PROXY: v })).toThrow(/SYNCLET_TRUST_PROXY must be/);
   });
 
   it('phase 1c defaults', () => {

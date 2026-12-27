@@ -135,11 +135,12 @@ export class ShareAuth {
     return share;
   }
 
-  /** Full resolution of a public request (404 / 410 / 401 share_password_required / 404). */
+  /** Full resolution of a public request (404 / 410 / 401 share_password_required); nobody is asked for the password of a dead link. */
   async resolve(token: string, req: FastifyRequest): Promise<ResolvedShare> {
     const share = await this.findActive(token);
+    const rs = await this.load(share);
     if (share.passwordHash && !(await this.unlocked(req, share))) throw new SyncError('share_password_required');
-    return this.load(share);
+    return rs;
   }
 
   /**

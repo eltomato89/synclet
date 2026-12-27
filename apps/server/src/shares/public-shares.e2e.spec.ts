@@ -356,16 +356,19 @@ describe('Share links', () => {
       expect((await pub('POST', `${s.token}/unlock`, { payload: { password: 'pw' }, ip: '198.51.100.98' })).statusCode).toBe(204);
     });
 
-    it('unlock answers 404 for a trashed item or a disabled owner', async () => {
+    it('a locked link and its unlock answer 404 for a trashed item or a disabled owner', async () => {
       const t = await tree();
       const s = await share(t.sub.id, { password: 'pw' });
       const s2 = await share(t.A.id, { password: 'pw' });
+      expect((await pub('GET', s.token)).statusCode).toBe(401);
       await api('DELETE', `/sync/v1/items/${t.sub.id}`);
+      expect((await pub('GET', s.token)).statusCode).toBe(404); // no password prompt that leads nowhere
       const res = await pub('POST', `${s.token}/unlock`, { payload: { password: 'pw' } });
       expect(res.statusCode).toBe(404);
       expect(cookieOf(res)).toBeUndefined();
       await ctx.prisma.user.update({ where: { id: userId }, data: { disabledAt: new Date() } });
       expect((await pub('POST', `${s2.token}/unlock`, { payload: { password: 'pw' }, ip: '198.51.100.3' })).statusCode).toBe(404);
+      expect((await pub('GET', s2.token)).statusCode).toBe(404);
     });
 
     it('browses the shared folder and its live descendants only', async () => {
