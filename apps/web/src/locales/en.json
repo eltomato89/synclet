@@ -575,6 +575,7 @@
     "scopeLabel": "Search in",
     "scopeAll": "All files",
     "scopeFolder": "“{{name}}”",
+    "loadMore": "Load more",
     "groupNames": "Names",
     "groupContents": "Contents",
     "recentSearches": "Recent searches",
