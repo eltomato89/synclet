@@ -2,7 +2,8 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import i18n from '@/lib/i18n';
 import { PublicError } from './api';
-import { probeDownload, ShareErrorContext, useProbedDownload } from './download';
+import { downloads } from '@/lib/download';
+import { probeDownload, ShareErrorContext, useProbedDownload, useZipDownload } from './download';
 
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock('sonner', () => ({ toast: { error: toastError } }));
@@ -82,5 +83,27 @@ describe('useProbedDownload', () => {
     await act(async () => { fireEvent.click(screen.getByText('dl')); });
     expect(onShareError).toHaveBeenCalledWith(expect.any(PublicError));
     expect(click).not.toHaveBeenCalled();
+  });
+});
+
+describe('useZipDownload', () => {
+  const ZipLink = () => <a href="/api/public/shares/tok/zip" download onClick={useZipDownload()}>zip</a>;
+
+  it('downloads without a probe, shows errors and hands an expired link to the page', async () => {
+    void i18n.changeLanguage('en');
+    const start = vi.spyOn(downloads, 'start').mockImplementation(() => {});
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    const onShareError = vi.fn();
+    render(<ShareErrorContext.Provider value={onShareError}><ZipLink /></ShareErrorContext.Provider>);
+    expect(fireEvent.click(screen.getByText('zip'))).toBe(false); // default prevented
+    expect(start).toHaveBeenCalledWith(expect.stringMatching(/\/api\/public\/shares\/tok\/zip$/), expect.any(Function));
+    expect(fetchMock).not.toHaveBeenCalled();
+    const fail = start.mock.calls[0][1];
+    fail({ status: 429, code: 'rate_limited', message: 'x' });
+    expect(toastError).toHaveBeenLastCalledWith('Too many downloads right now. Try again in a moment.');
+    expect(onShareError).not.toHaveBeenCalled();
+    fail({ status: 410, code: 'share_expired', message: 'x' });
+    expect(onShareError).toHaveBeenCalledWith(expect.objectContaining({ status: 410, code: 'share_expired' }));
+    expect(toastError).toHaveBeenCalledTimes(1);
   });
 });

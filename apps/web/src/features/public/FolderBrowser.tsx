@@ -9,7 +9,7 @@ import { FileIcon, fileKind, FolderBadge, kindStyle } from '@/features/files/Fil
 import { formatBytes, formatDate } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { shareUrls } from './api';
-import { useProbedDownload } from './download';
+import { useProbedDownload, useZipDownload } from './download';
 
 export interface Crumb { id: string | null; name: string }
 export type ViewMode = 'list' | 'grid';
@@ -183,6 +183,7 @@ export function FolderBrowser({ token, trail, items, loading, error, allowDownlo
   onRetry(): void;
 }) {
   const { t } = useTranslation();
+  const zipDownload = useZipDownload();
   const [view, setView] = useViewMode();
   const current = trail[trail.length - 1];
   const inSubfolder = trail.length > 1;
@@ -225,7 +226,7 @@ export function FolderBrowser({ token, trail, items, loading, error, allowDownlo
         <Breadcrumbs trail={trail} onNavigate={onNavigate} />
         {inSubfolder && allowDownload && (
           <Button asChild variant="ghost" size="sm" className="text-muted-foreground">
-            <a href={shareUrls(token).zip(current.id)} download title={t('publicShare.zipHint')}>
+            <a href={shareUrls(token).zip(current.id)} download onClick={zipDownload} title={t('publicShare.zipHint')}>
               <Download />
               <span className="max-sm:sr-only">{t('publicShare.downloadFolder')}</span>
             </a>

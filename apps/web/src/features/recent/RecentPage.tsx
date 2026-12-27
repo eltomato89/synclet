@@ -17,7 +17,7 @@ import { FileList } from '@/features/files/FileList';
 import { type SortDir, type SortKey, sortItems, useFileMutations } from '@/features/files/queries';
 import { revealUrl } from '@/features/files/reveal';
 import { useSpaceLabel } from '@/features/spaces/useSpaces';
-import { ApiError, api } from '@/lib/api';
+import { api } from '@/lib/api';
 
 const RenameDialog = lazy(() => import('@/features/files/RenameDialog').then((m) => ({ default: m.RenameDialog })));
 const MoveDialog = lazy(() => import('@/features/files/MoveDialog').then((m) => ({ default: m.MoveDialog })));
@@ -88,7 +88,8 @@ export function RecentPage() {
   /** Shows the file in its folder (selected there; previewed where the folder view supports it). */
   const reveal = (item: SyncItem) => navigate(revealUrl(item));
   const download = (item: SyncItem) => {
-    mutations.download(item).catch((err: unknown) => notify.error(err instanceof ApiError ? t(errorKey(err)) : t('files.toast.downloadFailed')));
+    const failed = (err: unknown) => notify.error(t(errorKey(err, 'files.toast.downloadFailed')));
+    mutations.download(item, (e) => failed(e.code)).catch(failed);
   };
   const capabilities = useCapabilities();
   const office = capabilities.office.enabled;

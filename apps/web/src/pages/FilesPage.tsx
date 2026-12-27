@@ -212,10 +212,12 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   const onDialogOpenChange = (o: boolean) => { if (!o) setDialog((cur) => (cur ? { ...cur, open: false } : cur)); };
 
   const download = (item: SyncItem) => {
-    mutations.download(item).catch((err: unknown) => notify.error(err instanceof ApiError ? t(errorKey(err)) : t('files.toast.downloadFailed')));
+    const failed = (err: unknown) => notify.error(t(errorKey(err, 'files.toast.downloadFailed')));
+    mutations.download(item, (e) => failed(e.code)).catch(failed);
   };
   const zip = (list: SyncItem[]) => {
-    downloadZip(list).catch(() => notify.error(t('files.bulk.zipFailed')));
+    const failed = (err: unknown) => notify.error(t(errorKey(err, 'files.bulk.zipFailed')));
+    downloadZip(list, (e) => failed(e.code)).catch(failed);
   };
   const open = (item: SyncItem) => {
     if (item.type === 'folder') navigate(folderPath(item.id));

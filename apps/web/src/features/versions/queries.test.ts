@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as apiMod from '@/lib/api';
+import { downloads } from '@/lib/download';
 import { testQueryClient } from '@/test/query';
 import { downloadVersion, useRestoreVersion, useVersions, versionContentUrl } from './queries';
 import { canPreviewVersion } from './source';
@@ -22,12 +23,11 @@ describe('version queries', () => {
 
   it('downloads through a download token and the version route', async () => {
     const spy = vi.spyOn(apiMod, 'api').mockResolvedValue({ token: 'tok', url: '/x' });
-    const assign = vi.fn();
-    vi.stubGlobal('location', { ...window.location, assign });
-    await downloadVersion('f_1', 'v1');
+    const start = vi.spyOn(downloads, 'start').mockImplementation(() => {});
+    const onError = vi.fn();
+    await downloadVersion('f_1', 'v1', onError);
     expect(spy).toHaveBeenCalledWith('/sync/v1/items/f_1/download-token', { method: 'POST' });
-    expect(assign).toHaveBeenCalledWith('/api/sync/v1/items/f_1/versions/v1/content?dt=tok');
-    vi.unstubAllGlobals();
+    expect(start).toHaveBeenCalledWith('/api/sync/v1/items/f_1/versions/v1/content?dt=tok', onError);
   });
 
   it('restore posts and refreshes versions, item and folder', async () => {
