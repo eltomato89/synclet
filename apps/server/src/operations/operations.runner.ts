@@ -9,6 +9,7 @@ import { FilesService } from '../files/files.service';
 import { SchedulerService } from '../indexer/scheduler.service';
 import { ItemStore } from '../journal/item-store';
 import type { Tx } from '../journal/journal.service';
+import { pathBelow } from '../journal/subtree-sql';
 import { PrismaService } from '../prisma/prisma.service';
 import { ItemResolver, type Resolved } from '../sync/item-resolver';
 import { toSyncId } from '../sync/sync-ids';
@@ -333,10 +334,11 @@ export class OperationsRunner implements OnApplicationBootstrap, OnModuleDestroy
     const uuids = op.sourceIds.map((id) => id.slice(2));
     if (uuids.includes(existing.id)) return false;
     if (existing.type !== 'folder') return true;
-    const inside = await this.prisma.item.count({
-      where: { id: { in: uuids }, spaceId: existing.spaceId, deletedAt: null, path: { startsWith: `${existing.path}/` } },
-    });
-    return inside === 0;
+    // Not `startsWith`: Prisma does not escape %, _ and \ in it.
+    const inside = await this.prisma.$queryRaw<unknown[]>`
+      SELECT 1 FROM "Item" WHERE id = ANY(${uuids}::uuid[]) AND "spaceId" = ${existing.spaceId}::uuid AND "deletedAt" IS NULL
+      AND ${pathBelow(existing.path)} LIMIT 1`;
+    return inside.length === 0;
   }
 
   private async conflictOf(source: Item, existing: Item, sourceId: string, sourceBytes: bigint, canReplace: boolean): Promise<OperationConflict> {

@@ -162,6 +162,18 @@ describe('OperationsRunner', () => {
     expect((await api('POST', `/operations/${id}/resolve`, { payload: { action: 'replace', applyToAll: false } })).statusCode).toBe(400);
   });
 
+  it('a folder with wildcard characters in its name can be replaced although a similarly named one holds a source', async () => {
+    const t = await mkdir('root', 'T');
+    await mkdir(t.id, 'a_b');
+    const other = await mkdir(t.id, 'axb');
+    const s = await mkdir('root', 'S');
+    const src = await mkdir(s.id, 'a_b');
+    const inOther = await upload(other.id, 'x.txt', 'x');
+    const { id } = await start({ kind: 'copy', itemIds: [src.id, inOther.id], targetId: t.id });
+    await runner.idle();
+    expect(await op(id)).toMatchObject({ status: 'waiting', conflict: { name: 'a_b', canReplace: true } });
+  });
+
   it('copy+replace trashes the old item only after the copy: a cancelled copy leaves it in place', async () => {
     const t = await mkdir('root', 'T');
     await upload(t.id, 'a.txt', 'old');
