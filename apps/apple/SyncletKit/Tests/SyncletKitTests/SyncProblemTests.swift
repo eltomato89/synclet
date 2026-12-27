@@ -129,7 +129,7 @@ final class SyncProblemTests: XCTestCase {
                                  context: context, progress: nil)
         let expectedTime = ConflictNaming.timestamp(Date(timeIntervalSince1970: 1_791_031_815))
         XCTAssertEqual(ext.problems, [SyncProblem(code: .conflictCopy, fileName: "Angebot.pdf", itemIdentifier: "f_copy",
-                                                  detail: "Angebot (Konflikt Jens' MacBook \(expectedTime)).pdf")])
+                                                  detail: "Angebot (\(ConflictNaming.localizedWord) Jens' MacBook \(expectedTime)).pdf")])
         XCTAssertTrue(ext.problems[0].isInfo)
     }
 }

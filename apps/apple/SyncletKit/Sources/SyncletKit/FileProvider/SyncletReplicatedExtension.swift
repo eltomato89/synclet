@@ -444,7 +444,7 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
     ///   `CocoaError(.featureUnsupported)`; other fields are ignored.
     /// - Moving into the root container → ``SpaceLayoutError/readOnlyTopLevel``.
     /// - `412` (PUT, or tus replace at creation or completion): the local content is uploaded as a conflict copy
-    ///   `"<base> (Konflikt <device> <date>).<ext>"` into the same folder and the server
+    ///   `"<base> (Conflict <device> <date>).<ext>"` into the same folder and the server
     ///   state is returned (`shouldFetchContent`). If the server state already has the local
     ///   content (size + sha256: our own attempt whose response was lost), it is returned
     ///   as is – no copy.

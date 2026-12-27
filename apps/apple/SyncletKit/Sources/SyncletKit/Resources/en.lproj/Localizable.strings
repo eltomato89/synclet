@@ -32,6 +32,9 @@
 "problem.downloadFailed" = "Couldn’t be downloaded for offline use – will retry later.";
 "problem.attachmentFailed" = "Couldn’t be added when it was shared – not uploaded.";
 
+/* Name of a conflict copy: "a (Conflict MacBook 2026-10-03 12-50).txt". */
+"conflict.word" = "Conflict";
+
 /* Changes kept at a sign-out (PreservedFolder). */
 "preserved.folder" = "Synclet – Saved";
 "preserved.unreadable" = "The changes that have not been uploaded could not be read.";
