@@ -294,15 +294,33 @@ describe('IndexerService', () => {
     expect(await indexer.reconcileDir(space, '', { recursive: false })).toMatchObject({ deleted: 1 });
   });
 
-  it('refuses to empty the user root while the data root looks unmounted (watcher path)', async () => {
+  it('refuses to empty a small user root that lies on another file system than its items (volume not mounted)', async () => {
     await writeFile(path.join(root, 'a.txt'), 'x');
+    await mkdir(path.join(root, 'b'));
     await indexer.fullScan(space);
     const cursor = await journal.currentCursor(user.id);
     await rm(path.join(root, 'a.txt'));
-    jest.spyOn(indexer, 'dataRootLooksMounted').mockResolvedValue(false);
+    await rm(path.join(root, 'b'), { recursive: true });
+    // The volume the items were indexed on is gone; someone re-created the empty user folder below it.
+    await ctx.prisma.item.updateMany({ where: { spaceId: space.id }, data: { dev: 987654321n } });
+    const logError = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
     expect(await indexer.reconcileDir(space, '', { recursive: false })).toMatchObject({ deleted: 0 });
-    expect(await live()).toHaveLength(1);
+    expect(await indexer.fullScan(space)).toBeNull();
+    expect(logError).toHaveBeenCalledWith(expect.stringContaining('Check the SYNCLET_DATA mount'));
+    expect(await live()).toHaveLength(2);
     expect(await journal.currentCursor(user.id)).toBe(cursor);
+    ctx.config.massDeleteThreshold = 0; // the admin confirms the deletion (e.g. the volume was replaced)
+    expect(await indexer.fullScan(space)).toMatchObject({ deleted: 2 });
+  });
+
+  it('a user root emptied on the file system of its items is emptied, items of unknown device included', async () => {
+    await writeFile(path.join(root, 'a.txt'), 'x');
+    await writeFile(path.join(root, 'b.txt'), 'x');
+    await indexer.fullScan(space);
+    await ctx.prisma.item.updateMany({ where: { spaceId: space.id, name: 'b.txt' }, data: { dev: null } });
+    await rm(path.join(root, 'a.txt'));
+    await rm(path.join(root, 'b.txt'));
+    expect(await indexer.fullScan(space)).toMatchObject({ deleted: 2 });
   });
 
   it('folder inode-reuse guard requires shared children or two empty folders', () => {

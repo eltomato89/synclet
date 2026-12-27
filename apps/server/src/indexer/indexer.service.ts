@@ -69,36 +69,11 @@ export class IndexerService {
     @Inject(APP_CONFIG) private readonly config: AppConfig,
   ) {}
 
-  /** Mass-deletion guard: an empty or missing data root almost always means an unmounted volume. */
-  async dataRootLooksMounted(): Promise<boolean> {
-    return this.looksMounted(this.config.dataRoot);
-  }
-
-  private async looksMounted(dir: string): Promise<boolean> {
-    try {
-      const entries = await readdir(dir, { withFileTypes: true });
-      return entries.some((e) => e.isDirectory());
-    } catch {
-      return false;
-    }
-  }
-
-  /**
-   * Whether the volume holding the space root looks mounted. Personal spaces: the data root has a
-   * user folder; team spaces: the teams root has a team folder. External storages are their own
-   * mount point (an empty one is caught by refuseEmptyRoot).
-   */
-  private async parentLooksMounted(space: IndexSpace): Promise<boolean> {
-    if (space.kind === 'personal') return this.dataRootLooksMounted();
-    if (space.kind === 'team') return this.looksMounted(this.config.teamsRoot);
-    return true;
-  }
-
   async fullScan(space: IndexSpace): Promise<ScanStats | null> {
     const root = space.rootPath;
-    const rootOk = await isRealDir(root);
-    if (!rootOk || !(await this.parentLooksMounted(space))) {
-      this.log.error(`space root ${root} missing or its volume looks unmounted – refusing to scan`);
+    // The space's own folder is on the volume: without the volume it is missing, too.
+    if (!(await isRealDir(root))) {
+      this.log.error(`space root ${root} missing (volume not mounted?) – refusing to scan`);
       return null;
     }
     const { stats, refused, partial } = await this.run(space, '', true);
@@ -213,23 +188,26 @@ export class IndexerService {
   /**
    * Mass-deletion guard for an empty space root (unmounted volume, wiped mount point, …).
    * Team folders and external storages never lose their whole index to an empty root: that is a
-   * missing mount (discovery marks the space missing). Personal roots refuse when the data root
-   * looks unmounted or above SYNCLET_MASS_DELETE_THRESHOLD.
+   * missing mount (discovery marks the space missing). Personal roots refuse above
+   * SYNCLET_MASS_DELETE_THRESHOLD, or when none of the items was indexed on the file system the root
+   * is on now (volume not mounted, an empty folder re-created below it). 0 turns both off.
    */
   private async refuseEmptyRoot(tx: Tx, space: IndexSpace, abs: string): Promise<boolean> {
-    const liveRoot = await tx.item.count({ where: { spaceId: space.id, parentId: null, deletedAt: null } });
+    const byDevice = await tx.item.groupBy({ by: ['dev'], where: { spaceId: space.id, parentId: null, deletedAt: null }, _count: { _all: true } });
+    const liveRoot = byDevice.reduce((n, d) => n + d._count._all, 0);
     if (liveRoot === 0) return false;
     const limit = this.config.massDeleteThreshold;
-    const unmounted = space.kind !== 'personal' || !(await this.dataRootLooksMounted());
-    if (!unmounted && !(limit > 0 && liveRoot > limit)) return false;
+    const { dev } = await lstat(abs, { bigint: true });
+    const otherDevice = byDevice.every((d) => d.dev !== null && d.dev !== dev);
+    if (space.kind === 'personal' && !(limit > 0 && (liveRoot > limit || otherDevice))) return false;
+    const confirm = 'If the deletion is intended, set SYNCLET_MASS_DELETE_THRESHOLD=0 and restart the server (then set it back).';
     this.log.error(
       `space root ${abs} is empty but ${liveRoot} item(s) are indexed there – refusing to delete them ` +
         (space.kind !== 'personal'
           ? '(storage not mounted?). Check the mount; the space is unavailable until it is back.'
-          : unmounted
-            ? '(data root looks unmounted). Check the SYNCLET_DATA mount and restart the server.'
-            : `(more than SYNCLET_MASS_DELETE_THRESHOLD=${limit}). If the deletion is intended, ` +
-              'set SYNCLET_MASS_DELETE_THRESHOLD=0 and restart the server (then set it back).'),
+          : otherDevice
+            ? `(the folder is on another file system than they were). Check the SYNCLET_DATA mount and restart the server. ${confirm}`
+            : `(more than SYNCLET_MASS_DELETE_THRESHOLD=${limit}). ${confirm}`),
     );
     return true;
   }
