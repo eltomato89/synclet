@@ -72,7 +72,7 @@ extension View {
     /// Shows the open question of `confirmation` as a sheet.
     public func certificatePrompt(_ confirmation: CertificateConfirmation) -> some View {
         sheet(item: Binding(get: { confirmation.prompt }, set: { if $0 == nil { confirmation.answer(false) } })) { prompt in
-            CertificatePromptView(prompt: prompt) { confirmation.answer($0) }
+            CertificatePromptView(prompt: prompt) { confirmation.answer($0, to: prompt) }
         }
     }
 }

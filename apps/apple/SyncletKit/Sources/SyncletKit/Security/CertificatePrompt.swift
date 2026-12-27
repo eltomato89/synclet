@@ -96,6 +96,7 @@ extension SignInConnection {
             guard await confirm(prompt) else { throw CertificateError.declined }
             try Task.checkCancellation()
         }
+        // Exactly the certificate shown, whatever the server presented since.
         accept(refused)
         do {
             if try await check() != nil { throw CertificateError.changedMeanwhile }
@@ -115,9 +116,10 @@ public final class CertificateConfirmation {
 
     public init() {}
 
-    /// Shows the question; an earlier one still open counts as declined.
+    /// Shows the question. An open one stays as it is, never replaced under the user's finger;
+    /// the later one counts as declined.
     public func ask(_ prompt: CertificatePrompt) async -> Bool {
-        answer(false)
+        guard self.prompt == nil else { return false }
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
             self.prompt = prompt
@@ -125,7 +127,9 @@ public final class CertificateConfirmation {
     }
 
     /// The user's answer; closing the dialog in any other way is `false`.
-    public func answer(_ accepted: Bool) {
+    /// - Parameter shown: what the answering dialog displayed; an answer to another question than the open one is ignored.
+    public func answer(_ accepted: Bool, to shown: CertificatePrompt? = nil) {
+        if let shown, shown != prompt { return }
         prompt = nil
         continuation?.resume(returning: accepted)
         continuation = nil

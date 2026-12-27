@@ -266,6 +266,49 @@ final class ServerTrustTests: XCTestCase {
             XCTFail("accepted another certificate")
         } catch CertificateError.changedMeanwhile {}
         XCTAssertEqual(servers.last?.requests.count, 0)
+        XCTAssertNotEqual(connection.pin?.fingerprint, Self.hex(replacement))
+    }
+
+    /// "Certificate has changed": the server changes it once more while the dialog is open.
+    func testCertificateSwappedDuringTheCheckOfAnAccountIsNotStored() async throws {
+        let old = try certificate(), shown = try certificate(), newer = try certificate()
+        let server = try start(shown)
+        try store(server.url(), pin: old)
+        let manager = AccountManager(credentials: CredentialStore(storage: InMemorySecureStorage()), accounts: accounts, domains: MockDomains())
+        var prompts: [CertificatePrompt] = []
+        do {
+            try await manager.checkCertificate(key: key) { prompt in
+                prompts.append(prompt)
+                server.stop()
+                _ = try? self.start(newer, port: server.port)
+                // Another connection of the account meets the newer certificate meanwhile.
+                _ = try? await self.client().account()
+                return true
+            }
+            XCTFail("accepted another certificate")
+        } catch CertificateError.changedMeanwhile {}
+        XCTAssertEqual(prompts.map(\.certificate.fingerprint), [Self.hex(shown)])
+        XCTAssertEqual(accounts.account(key: key)?.pinnedCertificate, Self.hex(old))
+        XCTAssertTrue(CertificateSignal.isPending(accounts: accounts, key: key))
+        XCTAssertEqual(servers.last?.requests.count, 0)
+    }
+
+    func testAnOpenQuestionIsNotReplacedAndAnswersCountOnlyForWhatWasShown() async {
+        let confirmation = CertificateConfirmation()
+        func prompt(_ fingerprint: String) -> CertificatePrompt {
+            CertificatePrompt(host: "nas", certificate: ServerCertificate(fingerprint: fingerprint, validUntil: nil, problems: [.selfSigned]))
+        }
+        let first = prompt("ab"), newer = prompt("cd")
+        async let answer = confirmation.ask(first)
+        while confirmation.prompt == nil { await Task.yield() }
+        let second = await confirmation.ask(newer)
+        XCTAssertFalse(second)
+        XCTAssertEqual(confirmation.prompt, first)
+        confirmation.answer(true, to: newer)
+        XCTAssertEqual(confirmation.prompt, first, "still open")
+        confirmation.answer(true, to: first)
+        let accepted = await answer
+        XCTAssertTrue(accepted)
     }
 
     func testUnreachableServerIsNoCertificateQuestion() async {
