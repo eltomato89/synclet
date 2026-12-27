@@ -1,5 +1,6 @@
-- Share links are no longer created without protection when the password is empty. Passwords need at least 6 characters.
-- Edits from other apps are kept when an upload fails: see More → Uploads.
-- One failed upload no longer blocks the others.
-- Sharing several files: the app names files it could not read.
-- Downloads are checked for completeness.
+- Servers with a self-signed certificate: the app shows the fingerprint and asks once.
+- "Sign in again" is always available and accepts a new server address. Waiting uploads are kept.
+- Files being downloaded no longer disappear from the cache.
+- Video and music also play with a certificate you accepted.
+- Very long PDF pages no longer crash the app.
+- Fewer needless requests to sign in again.
