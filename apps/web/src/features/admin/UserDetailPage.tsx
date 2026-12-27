@@ -66,7 +66,11 @@ export function UserDetailPage() {
     );
   }
   if (!user && users.error) {
-    return <StatusMessage title={t('admin.users.loadError')} body={t(adminErrorKey(users.error))} />;
+    return (
+      <StatusMessage title={t('admin.users.loadError')} body={t(adminErrorKey(users.error))}>
+        <Button variant="outline" onClick={() => void users.refetch()} disabled={users.isFetching}>{t('common.retry')}</Button>
+      </StatusMessage>
+    );
   }
 
   const self = id === me?.id;

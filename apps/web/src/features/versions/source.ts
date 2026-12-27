@@ -7,8 +7,11 @@ import { versionPreviewUrl } from './queries';
 export const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
 const created = new Set<string>();
-/** Frees the blob URLs made for PDF previews (call when the panel closes). */
+let loading = new AbortController();
+/** Frees the blob URLs made for PDF previews and stops PDFs still loading (call when the panel closes). */
 export function revokeVersionBlobs() {
+  loading.abort();
+  loading = new AbortController();
   for (const u of created) URL.revokeObjectURL(u);
   created.clear();
 }
@@ -28,6 +31,7 @@ export function canPreviewVersion(item: Pick<SyncItem, 'name' | 'preview'>): boo
  * so PDFs are fetched and framed from a blob URL; text is fetched and capped.
  */
 export async function versionPreviewSource(item: SyncItem, version: VersionWire): Promise<PreviewSource> {
+  const { signal } = loading;
   const url = await versionPreviewUrl(item.id, version.id);
   const kind = canPreviewVersion(item) ? item.preview?.kind ?? 'none' : 'none';
   const base: PreviewSource = {
@@ -37,9 +41,10 @@ export async function versionPreviewSource(item: SyncItem, version: VersionWire)
   };
   if (kind === 'pdf') {
     if (version.size > MAX_PDF_BYTES) return { ...base, kind: 'none' };
-    const res = await fetch(url);
+    const res = await fetch(url, { signal });
     if (!res.ok) throw new Error(`version content ${res.status}`);
     const blob = new Blob([await res.arrayBuffer()], { type: 'application/pdf' });
+    signal.throwIfAborted(); // closed meanwhile: nobody would free the URL
     const blobUrl = URL.createObjectURL(blob);
     created.add(blobUrl);
     return { ...base, contentUrl: blobUrl };

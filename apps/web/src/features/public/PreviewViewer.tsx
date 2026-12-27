@@ -80,6 +80,7 @@ function PdfViewer({ source }: ViewerProps) {
     <iframe
       src={source.contentUrl}
       title={source.name}
+      referrerPolicy="no-referrer"
       className="size-full rounded-md border bg-background"
     />
   );

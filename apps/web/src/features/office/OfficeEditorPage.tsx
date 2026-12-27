@@ -45,6 +45,11 @@ export function OfficeEditorPage() {
     let timer: number | undefined;
     const prevTitle = document.title;
     setPhase({ kind: 'loading' });
+    const destroy = () => {
+      try { editor?.destroyEditor?.(); } catch { /* already gone */ }
+      editor = null;
+      container.replaceChildren();
+    };
 
     (async () => {
       try {
@@ -63,7 +68,12 @@ export function OfficeEditorPage() {
           window.clearTimeout(timer);
           if (live) setPhase({ kind: 'ready' });
         };
-        timer = window.setTimeout(() => { if (live) setPhase({ kind: 'error', error: 'editorUnreachable' }); }, READY_TIMEOUT_MS);
+        timer = window.setTimeout(() => {
+          if (!live) return;
+          live = false; // a late "ready" must not bring the page back
+          destroy();
+          setPhase({ kind: 'error', error: 'editorUnreachable' });
+        }, READY_TIMEOUT_MS);
         editor = new DocsAPI.DocEditor(placeholder.id, {
           ...res.config,
           width: '100%',
@@ -79,8 +89,7 @@ export function OfficeEditorPage() {
     return () => {
       live = false;
       window.clearTimeout(timer);
-      try { editor?.destroyEditor?.(); } catch { /* already gone */ }
-      container.replaceChildren();
+      destroy();
       document.title = prevTitle;
     };
     // The language is read once per attempt: switching it mid-edit must not reload the document.

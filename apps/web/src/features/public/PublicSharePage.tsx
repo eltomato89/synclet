@@ -383,6 +383,10 @@ function FolderShare({ token, info, onShareError }: { token: string; info: Publi
  */
 export function PublicSharePage() {
   const { token = '' } = useParams();
+  return <SharePage key={token} token={token} />; // another link starts from the beginning
+}
+
+function SharePage({ token }: { token: string }) {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const [gate, dispatch] = useReducer(gateReducer, initialGate);
