@@ -18,7 +18,7 @@ import { PrismaService, TX_OPTS } from '../prisma/prisma.service';
 import { SpacesRepo } from '../spaces/spaces.repo';
 import { PreparedVersion, StaleVersionError, VersionContentReplacer, VersionsService } from '../versions/versions.service';
 import { rethrowStorageError } from '../common/storage-errors';
-import { copyNoReplace, copyTree, copyTreeTracked, linkNoReplace, moveAcrossFs, moveNoReplace, replaceAtomic, statEntry } from './fs-ops';
+import { copyNoReplace, copyTree, copyTreeTracked, linkNoReplace, mkdirSynced, moveAcrossFs, moveNoReplace, replaceAtomic, statEntry, syncDir } from './fs-ops';
 
 export type OnConflict = 'fail' | 'rename';
 
@@ -230,7 +230,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
       },
     });
     try {
-      // `flush` fsyncs before close, so a published file is durable.
+      // `flush` fsyncs before close; the publish step fsyncs the folder, so a published file is durable.
       await pipeline(body, meter, createWriteStream(tmp, { flags: 'wx', mode: 0o666, flush: true }));
       if (modifiedAt) await utimes(tmp, modifiedAt, modifiedAt);
     } catch (e) {
@@ -284,6 +284,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         const rel = joinRel(parentRel, name);
         const st = await statEntry(this.abs(space, rel));
         published = { abs: this.abs(space, rel), ino: st.ino };
+        await syncDir(this.abs(space, parentRel));
         const item = await tx.item.create({
           data: { spaceId: space.id, parentId, type: 'file', name, nameKey: nameKey(name), path: rel, size: st.size, mtime: st.mtime, ino: st.ino, dev: st.dev, contentHash: sha256 },
         });
@@ -427,6 +428,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
         if (opts.prepared) opts.prepared.replaced = false; // rename(2) failed: nothing was replaced
         throw e;
       }
+      await syncDir(path.dirname(target));
       // Some file systems (network/bind mounts) change mtime or inode on rename: re-stat the target so the
       // row describes the published file (If-Range resumes via onDiskMatchesRow at once, not after a reindex).
       const now = await statEntry(target).catch(() => null);
@@ -673,6 +675,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
           } else {
             await moveNoReplace(copy.tmp, to); // same file system: the temp copy lives in the target root
             published = { tmp: copy.tmp, to };
+            await syncDir(path.dirname(to)); // the source is removed after commit
             const at = path.join(src.rootPath, tempName(randomBytes(8).toString('hex')));
             await moveAcrossFs(from, at); // a rename; ignored by the indexer, removed at boot after a crash
             staged = { from, at };
@@ -786,6 +789,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
           try {
             await moveNoReplace(tmp, to); // same file system: the temp copy lives in the target root
             published = { tmp, to };
+            await syncDir(path.dirname(to));
             break;
           } catch (e) {
             if (!isEexist(e) || attempt > 100) throw mapMissing(e, 'target folder');
@@ -995,7 +999,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   private intentPath(trashId: string, ext: 'json' | 'purged' = 'json') { return path.join(this.config.metaRoot, 'staging', `${trashId}.${ext}`); }
 
   private async writeIntent(trashId: string, intent: TrashIntent): Promise<void> {
-    await mkdir(path.dirname(this.intentPath(trashId)), { recursive: true });
+    await mkdirSynced(path.dirname(this.intentPath(trashId)));
     const fh = await open(this.intentPath(trashId), 'wx', 0o600);
     try {
       await fh.writeFile(JSON.stringify(intent));
@@ -1003,6 +1007,7 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
     } finally {
       await fh.close();
     }
+    await syncDir(path.dirname(this.intentPath(trashId)));
   }
 
   private async readIntent(trashId: string, ext?: 'json' | 'purged'): Promise<TrashIntent | null> {
@@ -1077,10 +1082,11 @@ export class FilesService implements OnModuleDestroy, VersionContentReplacer {
   /** Moves a staged entry into its trash location; an existing storePath means a completed copy. */
   private async finishTrash(staging: string, storePath: string): Promise<void> {
     if (await lstat(storePath).then(() => true, () => false)) {
+      await syncDir(path.dirname(storePath));
       await rm(staging, { recursive: true, force: true });
       return;
     }
-    await mkdir(path.dirname(storePath), { recursive: true });
+    await mkdirSynced(path.dirname(storePath));
     await moveAcrossFs(staging, storePath);
   }
 

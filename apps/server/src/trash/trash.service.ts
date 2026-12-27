@@ -11,7 +11,7 @@ import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
 import { FilesService, TrashManifestEntry } from '../files/files.service';
 import { InsufficientStorageError, isStorageFull, rethrowStorageError } from '../common/storage-errors';
-import { copyTree, moveNoReplace, statEntry } from '../files/fs-ops';
+import { copyTree, moveNoReplace, statEntry, syncDir } from '../files/fs-ops';
 import { readDisk } from '../indexer/disk';
 import { ItemStore } from '../journal/item-store';
 import { JournalService, Tx } from '../journal/journal.service';
@@ -278,6 +278,7 @@ export class TrashService {
           try {
             await this.moveIn(src, to);
             published = { from: src, to };
+            await syncDir(path.dirname(to)); // the trashed content is removed after commit
             break;
           } catch (e) {
             if (errno(e) === 'EXDEV' && !copy) return { needCopy: target.dirRel };

@@ -4,6 +4,7 @@ import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createTestApp, createTestUser, personalSpace, TestContext } from '../../test/context';
+import { logFsOps } from '../../test/fs-log';
 import { trashStagingName } from '../common/names';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { FilesService } from '../files/files.service';
@@ -297,6 +298,24 @@ describe('TrashService', () => {
       expect(await liveIds()).toEqual(before);
       expect(await tree(root)).toEqual(['Docs', 'Docs/Projekt', 'Docs/Projekt/Sub', 'Docs/Projekt/Sub/b.txt', 'Docs/Projekt/a.txt']);
       expect(existsSync(path.join(ctx.config.metaRoot, 'trash', e.id))).toBe(false);
+    });
+
+    it('flushes the restored copy before the trashed content is removed', async () => {
+      const proto = TrashService.prototype as unknown as { moveIn(src: string, dst: string): Promise<void> };
+      jest.spyOn(proto, 'moveIn').mockImplementation(async (src: string, dst: string) => {
+        if (src.startsWith(ctx.config.metaRoot)) throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+        return moveNoReplace(src, dst);
+      });
+      const { proj } = await project();
+      await files.remove(space, proj.id);
+      const e = await trashOf(proj.id);
+      const log = logFsOps();
+      await trash.restore(space, e.id);
+      const published = log.indexOf(`rename ${path.join(root, 'Docs', 'Projekt')}`);
+      const removed = log.indexOf(`rm ${path.join(ctx.config.metaRoot, 'trash', e.id)}`);
+      const copied = log.slice(0, published).filter((l) => l.startsWith('sync ')).map((l) => l.replace(/.*\/payload/, 'payload'));
+      expect(copied.sort()).toEqual(['payload', 'payload/Sub', 'payload/Sub/b.txt', 'payload/a.txt']);
+      expect(log.slice(published, removed)).toContain(`sync ${path.join(root, 'Docs')}`);
     });
 
     it.each(['direct', 'copy'])('a failure before commit (%s) leaves the entry intact and no temp names behind', async (mode) => {

@@ -13,7 +13,7 @@ import { absPath, isRealDirChain, parentRel } from '../common/paths';
 import { SyncError } from '../common/sync-error';
 import type { IndexSpace } from '../common/types';
 import { rethrowStorageError } from '../common/storage-errors';
-import { NO_HARDLINK } from '../files/fs-ops';
+import { mkdirSynced, NO_HARDLINK, syncDir } from '../files/fs-ops';
 import { JournalService, Tx } from '../journal/journal.service';
 import { PrismaService, TX_OPTS } from '../prisma/prisma.service';
 import { UUID } from '../sync/sync-ids';
@@ -222,6 +222,7 @@ export class VersionsService {
       const dst = await this.freeStorePath(tx, item, dir);
       await this.publish(prep.tmp, dst, dir);
       prep.published = dst;
+      await syncDir(dir); // soon the only copy of this content
       const sha = prep.sha ?? item.contentHash ?? (await sha256File(dst));
       // `by` may come from outside (the office callback's editor id): unknown or malformed -> null.
       const createdBy = by && UUID.test(by) && (await tx.user.findUnique({ where: { id: by }, select: { id: true } })) ? by : null;
@@ -259,7 +260,7 @@ export class VersionsService {
   /** Renames the prepared temp into place; re-creates the item directory if a prune sweep removed it meanwhile. */
   private async publish(tmp: string, dst: string, dir: string): Promise<void> {
     for (let attempt = 0; ; attempt++) {
-      await mkdir(dir, { recursive: true });
+      await mkdirSynced(dir);
       try {
         await rename(tmp, dst);
         return;
