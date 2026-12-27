@@ -21,6 +21,7 @@ describe('SecretBox', () => {
     flipped[0] ^= 1;
     expect(() => box.open([iv, flipped.toString('base64url'), tag].join('.'), 'p')).toThrow();
     expect(() => box.open('garbage', 'p')).toThrow();
+    expect(() => box.open(`${a}.${tag}`, 'p')).toThrow('malformed');
   });
 
   it('opens share tokens sealed by the pre-extraction implementation', () => {

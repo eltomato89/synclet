@@ -57,7 +57,13 @@ export class AuthController {
   @Post('refresh')
   @HttpCode(200)
   async refresh(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    const { access, refreshToken } = await this.auth.refresh(req.cookies[REFRESH_COOKIE], req.headers['user-agent']);
+    const token = req.cookies[REFRESH_COOKIE];
+    if (!token) throw new SyncError('unauthorized');
+    const lookup = this.limits.sessionToken(ipKey(req.ip), reply);
+    const { access, refreshToken } = await this.auth.refresh(token, req.headers['user-agent']).catch((e) => {
+      if (e instanceof SyncError && e.code === 'unauthorized') lookup.unknown();
+      throw e;
+    });
     setRefreshCookie(reply, refreshToken, secureCookie(this.auth.config, req));
     return access;
   }
@@ -65,7 +71,11 @@ export class AuthController {
   @Post('logout')
   @HttpCode(204)
   async logout(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
-    await this.auth.logout(req.cookies[REFRESH_COOKIE]);
+    const token = req.cookies[REFRESH_COOKIE];
+    if (token) {
+      const lookup = this.limits.sessionToken(ipKey(req.ip), reply);
+      if (!(await this.auth.logout(token))) lookup.unknown();
+    }
     reply.clearCookie(REFRESH_COOKIE, { path: '/api/auth' });
   }
 

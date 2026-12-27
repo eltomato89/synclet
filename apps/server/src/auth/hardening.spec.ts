@@ -64,6 +64,48 @@ describe('auth hardening', () => {
     expect((await login('user99')).statusCode).toBe(401); // other IP unaffected
   });
 
+  describe('refresh and logout with unknown tokens', () => {
+    const send = (route: 'refresh' | 'logout', remoteAddress: string, token?: string) =>
+      ctx.app.inject({ method: 'POST', url: `/api/auth/${route}`, remoteAddress, ...(token ? { cookies: { synclet_refresh: token } } : {}) });
+    const cookieOf = (res: { cookies: { name: string; value: string }[] }) => res.cookies.find((c) => c.name === 'synclet_refresh')!.value;
+
+    it('are limited per IP before the database is asked; the session of others there survives', async () => {
+      const rt = cookieOf(await setup());
+      const ip = freshIp();
+      for (let i = 0; i < 60; i++) {
+        const res = await send(i % 2 ? 'refresh' : 'logout', ip, `syr_guess${i}`);
+        expect(res.statusCode).toBe(i % 2 ? 401 : 204);
+      }
+      const lookup = jest.spyOn(ctx.prisma.session, 'findUnique');
+      for (const route of ['refresh', 'logout'] as const) {
+        const res = await send(route, ip, 'syr_guess');
+        expect(res.statusCode).toBe(429);
+        expect(res.json().code).toBe('rate_limited');
+        expect(Number(res.headers['retry-after'])).toBeGreaterThan(0);
+      }
+      // A signed-in browser behind the same address has to wait, but keeps its cookie and session.
+      const waiting = await send('refresh', ip, rt);
+      expect(waiting.statusCode).toBe(429);
+      expect(waiting.cookies).toEqual([]);
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockRestore();
+      expect((await send('refresh', freshIp(), rt)).statusCode).toBe(200);
+    });
+
+    it('valid tokens and requests without a cookie are never counted', async () => {
+      const ip = freshIp();
+      let rt = cookieOf(await setup());
+      for (let i = 0; i < 70; i++) {
+        expect((await send('refresh', ip)).statusCode).toBe(401);
+        const res = await send('refresh', ip, rt);
+        expect(res.statusCode).toBe(200);
+        rt = cookieOf(res);
+      }
+      expect((await send('logout', ip, rt)).statusCode).toBe(204);
+      expect((await send('refresh', ip, rt)).statusCode).toBe(401);
+    });
+  });
+
   it('per-(ip+login) bucket: 10 failures block that pair only, before the password check; other IPs can still log in', async () => {
     await setup();
     const attacker = freshIp();

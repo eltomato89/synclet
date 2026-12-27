@@ -109,6 +109,26 @@ describe('admin backend', () => {
     expect((await call('PATCH', '/admin/users/not-a-uuid', adminToken, {})).statusCode).toBe(404);
   });
 
+  it('an email taken by a concurrent change answers 409, not 500', async () => {
+    const { user: anna } = await mkUser('anna');
+    const { user: bob } = await mkUser('bob');
+    let patch!: ReturnType<typeof call>;
+    await ctx.prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: bob.id }, data: { email: 'same@x.org' } });
+      // Does not see the uncommitted email and waits at the unique index until this commits.
+      patch = call('PATCH', `/admin/users/${anna.id}`, adminToken, { email: 'same@x.org' });
+      for (let i = 0; i < 100; i++) {
+        const [{ n }] = await ctx.prisma.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`;
+        if (n > 0) return;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      throw new Error('the PATCH never waited for the lock');
+    }, { timeout: 10_000 });
+    const res = await patch;
+    expect(res.statusCode).toBe(409);
+    expect(res.json().code).toBe('name_conflict');
+  });
+
   it('delete keeps the folder and revokes sessions, devices and shares', async () => {
     const { user, token } = await mkUser('anna');
     await writeFile(path.join(ctx.config.dataRoot, 'anna', 'keep.txt'), 'x');
@@ -369,9 +389,12 @@ describe('admin backend', () => {
       ctx = await createTestApp({ officeUrl: 'https://office.example.com', officeInternalUrl: 'http://office.internal' });
       const res = await ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery' } });
       adminToken = res.json().accessToken;
-      const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('true', { status: 200 }));
+      const cancelled = jest.fn();
+      const body = new ReadableStream({ start: (c) => c.enqueue(Buffer.from('true')), cancel: cancelled });
+      const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response(body, { status: 200 }));
       try {
         expect((await call('GET', '/admin/status')).json().office).toEqual({ enabled: true, reachable: true });
+        expect(cancelled).toHaveBeenCalledTimes(1); // the unread body does not keep the connection
         expect((await call('GET', '/admin/status')).json().office.reachable).toBe(true);
         expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(fetchMock.mock.calls[0][0]).toBe('http://office.internal/healthcheck');
