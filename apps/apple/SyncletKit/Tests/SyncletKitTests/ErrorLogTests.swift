@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import Synclet
+@testable import SyncletKit
 
 final class ErrorLogTests: XCTestCase {
     private var directory: URL!
@@ -34,6 +34,24 @@ final class ErrorLogTests: XCTestCase {
         XCTAssertEqual(log.entries(), [Self.entry(1), Self.entry(2, code: "conflict_copy")])
         XCTAssertTrue(log.entries()[1].isInfo)
         XCTAssertFalse(log.entries()[0].isInfo)
+    }
+
+    /// What the extension records is what the app reads.
+    func testRecordsAProblemOfADomain() throws {
+        let accounts = AccountStore(directory: directory)
+        let account = try accounts.upsert(StoredAccount(key: "srv1:u1", serverURL: Fixtures.server, userId: "u1", username: "jens",
+                                                        displayName: "Jens", spaces: [Fixtures.personal]))
+        let problem = SyncProblem(code: .conflictCopy, fileName: "a.txt", itemIdentifier: "f_2", detail: "a (Konflikt).txt")
+        let written = ErrorLog.record(problem, key16: account.key16, accounts: accounts,
+                                      date: Date(timeIntervalSince1970: 1_791_000_000), post: false)
+        let read = ErrorLog(container: accounts.directory).entries()
+        XCTAssertEqual(read, [try XCTUnwrap(written)])
+        XCTAssertEqual(read[0].accountKey, "srv1:u1")
+        XCTAssertEqual(read[0].localizedMessage, problem.message())
+        XCTAssertTrue(read[0].isInfo)
+
+        try accounts.remove(key: "srv1:u1")
+        XCTAssertNil(ErrorLog.record(problem, key16: account.key16, accounts: accounts, post: false))
     }
 
     func testKeepsTheLast20() {

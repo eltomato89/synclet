@@ -3,6 +3,7 @@ import FileProvider
 import Foundation
 import Observation
 import os
+import SyncletKit
 
 /// The menu's "Letzte Probleme": the shared ``ErrorLog``, re-read when the extension posts
 /// ``ErrorLog/notificationName``.

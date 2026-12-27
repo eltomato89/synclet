@@ -10,15 +10,16 @@ enum BrowserDestination: String, Hashable, Identifiable, CaseIterable {
     case recent
     case search
     case trash
+    case problems
 
     var id: String { rawValue }
 
     /// iPhone tabs (before "More").
     static let tabs: [BrowserDestination] = [.files, .recent, .search]
     /// iPhone "More" tab, above "Accounts".
-    static let more: [BrowserDestination] = [.trash, .uploads]
+    static let more: [BrowserDestination] = [.trash, .uploads, .problems]
     /// iPad sidebar, below each account.
-    static let sidebar: [BrowserDestination] = [.files, .recent, .search, .trash, .uploads]
+    static let sidebar: [BrowserDestination] = [.files, .recent, .search, .trash, .uploads, .problems]
 
     /// Tab title (iPhone).
     var tabTitle: LocalizedStringKey {
@@ -28,6 +29,7 @@ enum BrowserDestination: String, Hashable, Identifiable, CaseIterable {
         case .recent: return "Recent"
         case .search: return "Search"
         case .trash: return "Trash"
+        case .problems: return "Sync Problems"
         }
     }
 
@@ -39,6 +41,7 @@ enum BrowserDestination: String, Hashable, Identifiable, CaseIterable {
         case .recent: return "Recent"
         case .search: return "Search"
         case .trash: return "Trash"
+        case .problems: return "Sync Problems"
         }
     }
 
@@ -49,14 +52,16 @@ enum BrowserDestination: String, Hashable, Identifiable, CaseIterable {
         case .search: return "magnifyingglass"
         case .trash: return "trash"
         case .uploads: return "arrow.up.circle"
+        case .problems: return "exclamationmark.triangle"
         }
     }
 
-    /// Badge of the destination for an account (uploads: running and failed).
+    /// Badge of the destination for an account (uploads: running and failed; problems: new ones).
     @MainActor
     func badge(accountKey: String) -> Int {
         switch self {
         case .uploads: return UploadCenter.shared.badgeCount(accountKey: accountKey)
+        case .problems: return AppEnvironment.shared.problems.unseenCount(accountKey: accountKey)
         default: return 0
         }
     }
@@ -153,7 +158,7 @@ struct BrowserShell: View {
                     .navigationTitle("More")
                 }
             }
-            .badge(UploadCenter.shared.badgeCount())
+            .badge(UploadCenter.shared.badgeCount() + environment.problems.unseenCount())
         }
     }
 
@@ -270,6 +275,12 @@ struct DestinationView: View {
             SearchView(environment: environment, entry: entry, accountMenu: accountMenu, embedded: embedded)
         case .trash:
             TrashView(environment: environment, entry: entry, accountMenu: accountMenu, embedded: embedded)
+        case .problems:
+            if embedded {
+                ProblemsView(problems: environment.problems, accountKey: entry.id)
+            } else {
+                NavigationStack { ProblemsView(problems: environment.problems, accountKey: entry.id) }
+            }
         }
     }
 }

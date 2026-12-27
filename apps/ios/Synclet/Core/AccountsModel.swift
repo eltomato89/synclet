@@ -190,6 +190,7 @@ final class AccountsModel {
         }
         if folder.exists { savedChanges = folder.url }
         AuthFailureSignal.clear(container: container, key16: key16)
+        ErrorLog(container: container).remove(accountKey: key)
         await clearCaches()
         if wasSelected { selectedKey = nil }
         reload()

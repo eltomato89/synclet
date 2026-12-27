@@ -1,6 +1,7 @@
 import FileProvider
 import Foundation
 import SyncletKit
+import UserNotifications
 
 /// Principal class of the iOS File Provider extension (Files app).
 ///
@@ -8,7 +9,9 @@ import SyncletKit
 /// in ``SyncletReplicatedExtension`` from SyncletKit, which reads the account from the
 /// domain identifier (`key16`) and the device token from the shared keychain. This subclass
 /// only tells the app when the server rejects the sign-in (`.notAuthenticated` ⇒
-/// ``AuthFailureSignal``), so the account shows "Neu anmelden". The thumbnail override is
+/// ``AuthFailureSignal``), so the account shows "Neu anmelden", and records user-visible
+/// problems (413, 507, invalid name, permission, conflict copies) in the shared ``ErrorLog``
+/// for the app's "Sync Problems". The thumbnail override is
 /// kept because it reports auth failures of thumbnail requests too.
 final class FileProviderExtension: SyncletReplicatedExtension, @unchecked Sendable {
     private var key16: String { domain.identifier.rawValue }
@@ -24,6 +27,20 @@ final class FileProviderExtension: SyncletReplicatedExtension, @unchecked Sendab
     fileprivate func inspect(_ error: Error?, started: Date) {
         guard let error, AuthFailureSignal.isAuthenticationFailure(error), let container else { return }
         AuthFailureSignal.report(container: container, key16: key16, startedAt: started)
+    }
+
+    /// A problem of a create/modify or a conflict copy ⇒ the app's "Sync Problems". A conflict
+    /// copy is also announced: the file the user just saved shows the server's content again.
+    override func report(_ problem: SyncProblem) {
+        guard let appGroup = Self.sharedConfiguration.appGroup,
+              let entry = ErrorLog.record(problem, key16: key16, accounts: AccountStore(appGroup: appGroup)),
+              problem.code == .conflictCopy else { return }
+        let content = UNMutableNotificationContent()
+        content.title = entry.fileName
+        content.body = entry.message
+        content.threadIdentifier = "conflicts"
+        // Nothing happens without the permission the app asked for.
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: entry.id, content: content, trigger: nil))
     }
 
     override func fetchThumbnails(for itemIdentifiers: [NSFileProviderItemIdentifier], requestedSize size: CGSize,
