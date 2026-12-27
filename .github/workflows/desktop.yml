@@ -1,10 +1,11 @@
 name: Desktop
 
 # Pull requests and pushes touching apps/desktop: build and test the platform-neutral projects and the Linux
-# binding on Linux, and the whole solution on Windows. Tests that need /dev/fuse or the libfuse3 headers skip
-# themselves when those are missing. The real Cloud Files tests (Synclet.Sync.Windows.Tests) probe once for a working
-# Cloud Files filter (cldflt): on this hosted runner they skip with the reason when it is missing; on the build server
-# (no GITHUB_ACTIONS) a missing filter fails them instead.
+# binding on Linux, and the whole solution on Windows. Both hosted runners can run everything: ubuntu-24.04 has
+# /dev/fuse, and windows-2025 has a working Cloud Files filter (cldflt), so the real Cloud Files tests of
+# Synclet.Sync.Windows.Tests run there (checked in December 2026: 0 of 42 FUSE tests skipped on Linux; on Windows only the
+# live server tests, the FUSE tests and one explicit stress test). tools/check_skips.py keeps it that way: a job fails when a
+# test outside its allow-list is skipped.
 
 on:
   push:
@@ -39,10 +40,11 @@ jobs:
           dotnet-version: 10.0.x
       - name: Test platform-neutral projects
         run: |
-          dotnet test --project tests/Synclet.Sync.Core.Tests
-          dotnet test --project tests/Synclet.Sync.Linux.Tests
-          dotnet test --project tests/Synclet.Sync.Placeholders.Tests
-          dotnet test --project tests/Synclet.Desktop.UI.Tests
+          for project in Sync.Core Sync.Linux Sync.Placeholders Desktop.UI; do
+            dotnet test --project "tests/Synclet.$project.Tests" --report-xunit-trx --results-directory "$PWD/TestResults"
+          done
+      - name: Check that nothing was skipped unexpectedly
+        run: python3 tools/check_skips.py TestResults 4 Synclet.Sync.Core.Tests.LiveServerTests.
 
   windows:
     runs-on: windows-2025
@@ -54,7 +56,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test
+      - run: dotnet test --report-xunit-trx --results-directory "$PWD/TestResults"
+      - name: Check that nothing was skipped unexpectedly
+        run: >-
+          python tools/check_skips.py TestResults 5 Synclet.Sync.Core.Tests.LiveServerTests. Synclet.Sync.Linux.Tests.
+          Synclet.Sync.Windows.Tests.StressTests.Two_roots_cancel_waiting_reads_cleanly
       # The self-contained publish and the Inno Setup 6 installer. Inno Setup is not guaranteed on the runner image:
       # install it from Chocolatey (preinstalled) when ISCC cannot be found.
       - name: Install Inno Setup if missing
