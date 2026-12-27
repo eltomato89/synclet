@@ -170,6 +170,123 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Local_rename_and_move_reach_the_server_and_keep_the_item()
+    {
+        RequireWindows();
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Docs");
+        var file = _server.AddFile(SyncIds.PersonalRoot, "old.txt", "content");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Docs"));
+
+        Reader.Run($"Rename-Item -LiteralPath '{Local(Personal, "old.txt")}' -NewName 'new.txt'");
+        await Eventually(() => _api.Locked(() => _server[file.Id].Name) == "new.txt");
+        Reader.Run($"Move-Item -LiteralPath '{Local(Personal, "new.txt")}' -Destination '{Local(Personal, "Docs")}'");
+        await Eventually(() => _api.Locked(() => _server[file.Id].ParentId) == folder.Id);
+
+        Assert.Equal("content", _api.Locked(() => _server.ContentText(file.Id)));
+        Assert.Equal(0, _api.Count("upload")); // a move, not a new file
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("content")), Reader.Hash(Local(Personal, "Docs", "new.txt")));
+    }
+
+    [Fact]
+    public async Task Moved_folder_keeps_what_was_never_opened()
+    {
+        RequireWindows();
+        var target = _server.AddFolder(SyncIds.PersonalRoot, "Archive");
+        var folder = _server.AddFolder(SyncIds.PersonalRoot, "Project");
+        var file = _server.AddFile(_server.AddFolder(folder.Id, "Unopened").Id, "a.txt", "deep");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Reader.List(Local(Personal, "Project"));
+
+        Reader.Run($"Move-Item -LiteralPath '{Local(Personal, "Project")}' -Destination '{Local(Personal, "Archive")}'");
+        await Eventually(() => _api.Locked(() => _server.Exists(folder.Id) && _server[folder.Id].ParentId == target.Id));
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.Equal(0, _api.Count("delete"));
+        Assert.True(_api.Locked(() => _server.Exists(file.Id)));
+        Reader.List(Local(Personal, "Archive", "Project", "Unopened"));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("deep")), Reader.Hash(Local(Personal, "Archive", "Project", "Unopened", "a.txt")));
+    }
+
+    [Fact]
+    public async Task Edit_on_both_sides_keeps_both_versions()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "report.txt", "base");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        var path = Local(Personal, "report.txt");
+        Reader.Hash(path);
+        _api.Locked(() => _server.Write(file.Id, "from the server")); // no event: the client does not know yet
+
+        await File.WriteAllTextAsync(path, "edited here", Ct);
+
+        var copy = await Eventually(() => _api.Locked(() => _server.ListChildrenAsync(SyncIds.PersonalRoot, null).GetAwaiter()
+            .GetResult().Items.FirstOrDefault(i => i.Name.StartsWith("report (Konflikt", StringComparison.Ordinal))));
+        Assert.Equal("edited here", _api.Locked(() => _server.ContentText(copy.Id)));
+        Assert.Equal("from the server", _api.Locked(() => _server.ContentText(file.Id)));
+        await Eventually(() => _host!.State.GetByItem(file.Id)?.SyncedVersion == 2);
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("from the server")), Reader.Hash(path));
+        await Eventually(() => File.Exists(Local(Personal, copy.Name)));
+        Assert.Equal(Sha256(Encoding.UTF8.GetBytes("edited here")), Reader.Hash(Local(Personal, copy.Name)));
+    }
+
+    [Fact]
+    public async Task Changes_made_while_stopped_are_found_at_the_next_start()
+    {
+        RequireWindows();
+        var edited = _server.AddFile(SyncIds.PersonalRoot, "edited.txt", "before");
+        var renamed = _server.AddFile(SyncIds.PersonalRoot, "renamed.txt", "same");
+        var deleted = _server.AddFile(SyncIds.PersonalRoot, "deleted.txt", "bye");
+        var untouched = _server.AddFile(SyncIds.PersonalRoot, "untouched.txt", "stays");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        foreach (var name in new[] { "edited.txt", "renamed.txt", "deleted.txt" }) Reader.Hash(Local(Personal, name));
+        await _host!.StopAsync();
+
+        await File.WriteAllTextAsync(Local(Personal, "edited.txt"), "after", Ct);
+        await File.WriteAllTextAsync(Local(Personal, "created.txt"), "brand new", Ct);
+        File.Move(Local(Personal, "renamed.txt"), Local(Personal, "other name.txt"));
+        File.Delete(Local(Personal, "deleted.txt"));
+        await StartAsync();
+
+        await Eventually(() => _api.Locked(() => _server.ContentText(edited.Id)) == "after");
+        await Eventually(() => _api.Locked(() => _server[renamed.Id].Name) == "other name.txt");
+        await Eventually(() => !_api.Locked(() => _server.Exists(deleted.Id)));
+        var created = await Eventually(() => _api.Locked(() => _server.ListChildrenAsync(SyncIds.PersonalRoot, null).GetAwaiter()
+            .GetResult().Items.FirstOrDefault(i => i.Name == "created.txt")));
+        Assert.Equal("brand new", _api.Locked(() => _server.ContentText(created.Id)));
+        Assert.True(_api.Locked(() => _server.Exists(untouched.Id)));
+        Assert.Equal(1, _api.Locked(() => _server[untouched.Id].Version));
+    }
+
+    [Fact]
+    public async Task Missing_sync_folder_at_start_deletes_nothing_on_the_server()
+    {
+        RequireWindows();
+        var file = _server.AddFile(SyncIds.PersonalRoot, "a.txt", "on the server");
+        await StartAsync();
+        Reader.List(Local(Personal));
+        await _host!.StopAsync();
+        Directory.Move(Root, Path.Combine(_dir, "moved away"));
+
+        try
+        {
+            await StartAsync();
+        }
+        catch (Exception e)
+        {
+            _log.Error("The start without its folder failed", e); // not starting is fine, deleting is not
+        }
+        await Task.Delay(LocalChangeProcessor.DeleteGrace + TimeSpan.FromSeconds(4), Ct);
+
+        Assert.True(_api.Locked(() => _server.Exists(file.Id)));
+        Assert.Equal(0, _api.Count("delete"));
+    }
+
+    [Fact]
     public async Task Delete_space_folder_is_refused_by_notify_delete()
     {
         RequireWindows();

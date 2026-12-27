@@ -14,7 +14,8 @@ namespace Synclet.Sync.Placeholders;
 /// <list type="number">
 /// <item>Renames of tracked items whose source is gone (followed through later renames) → <c>MoveAsync</c>: only the
 /// parent changed = the server name stays; a new name is sent as <see cref="WindowsNames.ToServer"/>. A new target
-/// folder is created first.</item>
+/// folder is created first. A move to another folder arrives as a delete and a create, one made while the app was not
+/// running as no event at all: both are recognized by the server id in the placeholder.</item>
 /// <item>Tracked items missing on disk → <c>DeleteAsync</c>, once the path has been missing for
 /// <see cref="DeleteGrace"/>. A placeholder that never existed on disk (stored by <c>Populate</c>, not created yet,
 /// see <see cref="LocalState.IsUnconfirmed"/>) is not a delete, unless a delete event was seen for it.</item>
@@ -263,6 +264,7 @@ public sealed class LocalChangeProcessor : IDisposable
     /// <summary>Takes the missing items of spaces that miss too many of them out of <paramref name="scan"/> and restores them.</summary>
     private void RestoreMassDeletes(HashSet<string> scan)
     {
+        var moved = _engine.Locked(() => scan.Select(MovedFrom).OfType<string>().ToHashSet(StringComparer.Ordinal));
         var lost = _engine.Locked(() => _state.Children("")
             .Select(top => (top.Path, Missing: _state.Subtree(top.Path).Where(IsLost).ToList()))
             .Where(space => space.Missing.Count > MassDeleteLimit).ToList());
@@ -281,7 +283,7 @@ public sealed class LocalChangeProcessor : IDisposable
 
         bool IsLost(StateEntry e)
         {
-            if (e.ItemId is null || _fs.GetEntry(e.Path) is not null || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
+            if (e.ItemId is null || moved.Contains(e.Path) || _fs.GetEntry(e.Path) is not null || _fs.IsLink(e.Path) || _state.IsUnconfirmed(e.ItemId)) return false;
             for (var p = e.Path; p.Length > 0; p = RelPath.Parent(p))
                 if (Witnessed(p) is not null) return false; // deleted since the start, by the user
             return true;
@@ -380,6 +382,16 @@ public sealed class LocalChangeProcessor : IDisposable
             var at = i;
             await Guarded(renames[at].To, round, () => RenameAsync(renames, at, round)).ConfigureAwait(false);
         }
+        // Folders first: what is below a moved folder then has its new path already.
+        foreach (var path in round.Touched.OrderBy(Depth).ThenBy(p => p, StringComparer.Ordinal).ToList())
+        {
+            await Guarded(path, round, async () =>
+            {
+                if (_engine.Locked(() => MovedFrom(path)) is not { } from || IsHeld(from, round)) return;
+                renames.Add((from, path));
+                await RenameAsync(renames, renames.Count - 1, round).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        }
         await MissingAsync(round).ConfigureAwait(false);
         AdoptionsAgain(round);
         await CreatesAsync(round).ConfigureAwait(false);
@@ -394,6 +406,13 @@ public sealed class LocalChangeProcessor : IDisposable
     }
 
     // ----- 1. renames -----
+
+    /// <summary>The stored path of the item whose placeholder is now at the untracked <paramref name="path"/>; null when it did not move.</summary>
+    private string? MovedFrom(string path) =>
+        _state.Get(path) is not { ItemId: not null } && _fs.GetEntry(path) is not null
+        && _fs.GetItemId(path) is { } id && _state.GetByItem(id) is { } entry
+        && !string.Equals(entry.Path, path, StringComparison.OrdinalIgnoreCase) && _fs.GetEntry(entry.Path) is null
+            ? entry.Path : null;
 
     private async Task RenameAsync(List<(string From, string To)> renames, int index, Round round)
     {

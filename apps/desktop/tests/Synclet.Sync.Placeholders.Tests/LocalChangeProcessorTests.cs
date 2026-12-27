@@ -657,6 +657,70 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal($"{Top}/B/x：y.txt", _state.GetByItem("f1")!.Path);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Move_reported_as_delete_and_create_is_a_move(bool folder)
+    {
+        // Windows reports a move to another folder this way; only a rename within a folder is a rename event.
+        Add(Folder("a", Root, "A"));
+        Add(Folder("b", Root, "B"));
+        Add(folder ? Folder("x1", "a", "x") : File("x1", "a", "x"));
+        if (folder) Add(File("f1", "x1", "inhalt.txt"));
+        Start();
+        Open("a");
+        Open("b");
+        if (folder) Open("x1");
+
+        _fs.UserRename($"{Top}/A/x", $"{Top}/B/x");
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, $"{Top}/A/x"));
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/B/x"));
+        await Settle(20);
+
+        Assert.Equal(["Move x1 b -"], _actions.Calls);
+        Assert.Equal($"{Top}/B/x", _state.GetByItem("x1")!.Path);
+        if (folder) Assert.Equal($"{Top}/B/x/inhalt.txt", _state.GetByItem("f1")!.Path);
+    }
+
+    [Fact]
+    public async Task Move_and_rename_before_the_round_is_one_move()
+    {
+        Add(Folder("b", Root, "B"));
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        Open("b");
+
+        _fs.UserRename($"{Top}/a.txt", $"{Top}/B/a.txt");
+        _processor.Add(new LocalChange(LocalChangeKind.Deleted, $"{Top}/a.txt"));
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/B/a.txt"));
+        Rename($"{Top}/B/a.txt", $"{Top}/B/neu.txt");
+        await Settle(20);
+
+        Assert.Equal(["Move f1 b neu.txt"], _actions.Calls);
+    }
+
+    [Fact]
+    public async Task Moves_and_renames_made_while_stopped_are_found_by_the_scan()
+    {
+        Add(Folder("d1", Root, "Docs"));
+        Add(Folder("b", Root, "B"));
+        // More than the limit for deletes: moved items are not missing.
+        for (var i = 0; i <= LocalChangeProcessor.MassDeleteLimit; i++) Add(File($"f{i}", "d1", $"{i}.txt"));
+        Add(File("g1", Root, "alt.txt"));
+        Start();
+        Open("d1");
+        Open("b");
+        _fs.UserRename($"{Top}/Docs", $"{Top}/B/Docs");
+        _fs.UserRename($"{Top}/alt.txt", $"{Top}/neu.txt");
+
+        await _processor.ScanAsync();
+        await Settle(20);
+
+        Assert.Equal(["Move d1 b -", "Move g1 - neu.txt"], _actions.Calls.Order(StringComparer.Ordinal));
+        Assert.Equal($"{Top}/B/Docs/0.txt", _state.GetByItem("f0")!.Path);
+        Assert.Empty(_problems);
+    }
+
     [Fact]
     public async Task Move_into_new_folder_creates_it_and_moves()
     {

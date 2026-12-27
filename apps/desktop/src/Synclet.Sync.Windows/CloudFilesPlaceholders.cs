@@ -374,6 +374,28 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
         return IsPlaceholder(NativeMethods.ToHFile(handle));
     }
 
+    /// <summary>The server id in the placeholder at an OS path; null when it is a regular item.</summary>
+    internal static string? ReadIdentity(string full)
+    {
+        // CF_PLACEHOLDER_BASIC_INFO: pin state, in-sync state (4 bytes each), file id, sync root file id (8 bytes each),
+        // identity length (4 bytes), identity.
+        const int lengthOffset = 24, identityOffset = 28;
+        const int size = identityOffset + 4096; // CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH
+        using var handle = NativeMethods.OpenForPlaceholderUpdate(full);
+        var buffer = Marshal.AllocHGlobal(size);
+        try
+        {
+            if (CfGetPlaceholderInfo(NativeMethods.ToHFile(handle), CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_BASIC, buffer, size, out _).Failed)
+                return null;
+            var length = Marshal.ReadInt32(buffer, lengthOffset);
+            return length is > 0 and <= size - identityOffset ? Marshal.PtrToStringUTF8(buffer + identityOffset, length) : null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
     private static bool IsPlaceholder(HFILE h)
     {
         const int size = 1024;

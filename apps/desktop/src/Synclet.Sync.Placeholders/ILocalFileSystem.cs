@@ -21,6 +21,12 @@ public interface ILocalFileSystem
     /// <summary>Is <paramref name="path"/>, or a folder above it, a link?</summary>
     bool IsLink(string path);
 
+    /// <summary>
+    /// The server id stored in the placeholder at <paramref name="path"/> (it moves with the item); null for a regular
+    /// item or when nothing is there.
+    /// </summary>
+    string? GetItemId(string path);
+
     /// <summary>Does the folder directly hold a link (so it cannot be deleted as empty)?</summary>
     bool HasLinks(string folderPath);
 }
