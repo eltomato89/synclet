@@ -202,9 +202,12 @@ describe('ChangeNotifier', () => {
   });
 
   it('does not connect when disabled', async () => {
-    const off = new ChangeNotifier({ createClient: () => { throw new Error('must not connect'); }, enabled: false });
+    const createClient = jest.fn(() => new FakeClient());
+    const off = new ChangeNotifier({ createClient, enabled: false });
     off.onModuleInit();
     await tick();
+    expect(createClient).not.toHaveBeenCalled();
+    expect(jest.getTimerCount()).toBe(0); // no retry pending either
     await off.stop();
   });
 });
