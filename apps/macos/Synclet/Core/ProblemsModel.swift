@@ -34,7 +34,7 @@ final class ProblemsModel {
     static let expirySlack: TimeInterval = 0.5
 
     init(container: URL, clock: @escaping () -> Date = { Date() },
-         sleeper: @escaping (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+         sleeper: @escaping (Duration) async throws -> Void = Pause.sleep) {
         log = ErrorLog(container: container)
         self.clock = clock
         self.sleeper = sleeper

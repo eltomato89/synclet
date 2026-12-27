@@ -35,7 +35,7 @@ public final class TransferEngine: Sendable {
 
     public init(api: SyncAPIClient, tus: TusUploader, stateDir: URL, threshold: Int = TransferEngine.defaultThreshold,
                 now: @escaping @Sendable () -> Date = { Date() },
-                sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+                sleep: @escaping @Sendable (Duration) async throws -> Void = Pause.sleep) {
         self.api = api
         self.tus = tus
         self.stateStore = UploadStateStore(directory: stateDir, now: now)
