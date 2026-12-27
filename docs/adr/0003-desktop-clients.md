@@ -75,8 +75,9 @@ event stream, mirror, pins and upload queue together.
   uploaded), so a save made meanwhile is not overwritten. A local move of a file into a pinned folder still requests
   its content (it may be dehydrated).
 - **Structure changes with If-Match.** `MoveAsync` and `DeleteAsync` send the stored etag as `If-Match`. On `412` the
-  server's current item is applied to the mirror (a remote change, so the platform restores the placeholder) and the
-  error is rethrown.
+  server's current item is applied to the mirror (a remote change) and the error is rethrown. The Windows client then
+  keeps a rename or move and sends it again on that state; a delete is given up and the item restored, as it is when the
+  mirror already has a version that was never on this device.
 - **HTTP.** `HttpClient.Timeout` (100 s) would kill 16–32 MiB bodies on a slow uplink. `SyncHttp.CreateClient()` (or
   `SyncHttp.Shared`) has no overall timeout, a 30 s connect timeout, pooled connections renewed every 5 min and an
   inactivity limit of 120 s per request (no header, no byte sent or received; progress restarts it). Platforms compose
