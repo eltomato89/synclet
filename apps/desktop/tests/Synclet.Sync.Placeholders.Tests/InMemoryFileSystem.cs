@@ -63,6 +63,15 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         n.InSync = false;
     }
 
+    /// <summary>Changes the content but neither size nor time (Windows still marks the placeholder as not in sync).</summary>
+    public void UserWriteKeepingStamps(string path, string text)
+    {
+        var n = Find(path) ?? throw new FileNotFoundException(path);
+        n.Content = Encoding.UTF8.GetBytes(text);
+        if (n.Content.Length != n.Size) throw new ArgumentException("Another size.", nameof(text));
+        n.InSync = false;
+    }
+
     public void UserCreateFolder(string path)
     {
         path = RelPath.Normalize(path);
@@ -78,14 +87,21 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
         Find(path)!.IsLink = true;
     }
 
-    /// <summary>Renames on disk only (e.g. a case change not yet seen by the engine); times stay.</summary>
-    public void UserRename(string from, string to) => Move(from, to);
+    /// <summary>
+    /// Renames on disk only (e.g. a case change not yet seen by the engine); times stay. Like on Windows, the renamed
+    /// placeholder itself is no longer in sync.
+    /// </summary>
+    public void UserRename(string from, string to)
+    {
+        Move(from, to);
+        Find(to)!.InSync = false;
+    }
 
     /// <summary>Renames onto an existing file, replacing it (an atomic save: <c>rename(tmp, original)</c>).</summary>
     public void UserReplace(string from, string to)
     {
         if (Find(to) is { IsFolder: false } existing) _nodes.Remove(existing.Path);
-        Move(from, to);
+        UserRename(from, to);
     }
 
     /// <summary>Deletes a file or a folder with everything below it.</summary>
@@ -137,6 +153,8 @@ public sealed class InMemoryFileSystem : ILocalFileSystem
     }
 
     public string? GetItemId(string path) => Find(path)?.PlaceholderId;
+
+    public bool IsInSync(string path) => Find(path) is { PlaceholderId: not null, InSync: true };
 
     public bool IsOnlineOnly(string path) => Find(path) is { Hydrated: false };
 

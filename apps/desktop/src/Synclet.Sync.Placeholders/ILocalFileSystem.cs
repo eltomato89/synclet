@@ -29,6 +29,12 @@ public interface ILocalFileSystem
     /// </summary>
     string? GetItemId(string path);
 
+    /// <summary>
+    /// Is the item at <paramref name="path"/> a placeholder marked in sync? Windows clears the mark on every write of the
+    /// content, also one that keeps time and size, and when the user renames or moves the item.
+    /// </summary>
+    bool IsInSync(string path);
+
     /// <summary>Is the content of the file at <paramref name="path"/> (partly) on the server only?</summary>
     bool IsOnlineOnly(string path);
 

@@ -35,7 +35,8 @@ public static class UnsyncedFiles
                     // Also folders never opened (or whose listing was abandoned): a user may have written into them.
                     Walk(disk.Path);
                 }
-                else if (stored.ItemId is not null && (disk.Size != stored.LocalSize || disk.ModifiedTicksUtc != stored.LocalMtime))
+                else if (stored.ItemId is not null && (disk.Size != stored.LocalSize || disk.ModifiedTicksUtc != stored.LocalMtime
+                    || (!fs.IsInSync(disk.Path) && !fs.IsOnlineOnly(disk.Path))))
                 {
                     result.Add(disk.Path);
                 }

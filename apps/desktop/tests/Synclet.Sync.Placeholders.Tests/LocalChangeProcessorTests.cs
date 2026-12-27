@@ -663,6 +663,62 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Equal("f1", _fs.Find($"{Top}/b：c.txt")!.PlaceholderId);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Renamed_file_still_follows_the_server(bool downloaded)
+    {
+        var file = Add(File("f1", Root, "alt.txt"));
+        Start();
+        if (downloaded) _fs.ReadText($"{Top}/alt.txt");
+        Rename($"{Top}/alt.txt", $"{Top}/neu.txt");
+        await Settle(3);
+        Assert.Equal(["Move f1 - neu.txt"], _actions.Calls);
+
+        RemoteEdit("f1");
+
+        Assert.Equal(2, _state.GetByItem("f1")!.SyncedVersion);
+        Assert.Equal("f1 v2", _fs.ReadText($"{Top}/neu.txt"));
+        await Settle(20);
+        Assert.Single(_actions.Calls);
+    }
+
+    [Fact]
+    public async Task Online_only_file_not_marked_in_sync_is_marked_and_not_downloaded()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        _fs.Find($"{Top}/a.txt")!.InSync = false; // renamed under an earlier version
+
+        await _processor.ScanAsync();
+        await Settle(3);
+
+        Assert.Empty(_actions.Calls);
+        Assert.True(_fs.Find($"{Top}/a.txt")!.InSync);
+        Assert.False(_fs.Find($"{Top}/a.txt")!.Hydrated);
+    }
+
+    [Fact]
+    public async Task Edit_that_keeps_time_and_size_is_uploaded()
+    {
+        Add(File("f1", Root, "a.txt"));
+        Start();
+        var path = $"{Top}/a.txt";
+        _fs.ReadText(path);
+        _fs.UserWriteKeepingStamps(path, "local");
+        _processor.Add(new LocalChange(LocalChangeKind.Changed, path));
+        await Settle(3);
+
+        Assert.Equal([$"Upload {path} f1 v1"], _actions.Calls);
+        Assert.Equal([path], UnsyncedFiles.List(_fs, _state));
+        _actions.Complete(_actions.Uploads[0], _view.Items["f1"] with { Version = 2, ContentEtag = "v2" });
+        await Settle(20);
+        Assert.True(_fs.Find(path)!.InSync);
+        Assert.Equal("local", _fs.ReadText(path));
+        Assert.Single(_actions.Calls);
+        Assert.Empty(UnsyncedFiles.List(_fs, _state));
+    }
+
     [Fact]
     public async Task Move_keeps_server_name()
     {

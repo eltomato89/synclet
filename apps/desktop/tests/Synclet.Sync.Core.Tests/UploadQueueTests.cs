@@ -234,6 +234,22 @@ public sealed class UploadQueueTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Replace_with_the_unchanged_server_content_sends_nothing()
+    {
+        var item = _server.AddFile("root", "a.txt", "same");
+        _db.UpsertItems([item]);
+        var path = LocalFile("a.txt", "same");
+        File.SetLastWriteTimeUtc(path, item.ModifiedAt.UtcDateTime);
+        Queue.Enqueue(Replace("k1", item, path));
+
+        Run();
+        var result = await NextResultAsync();
+
+        Assert.Equal((item.Id, "v1"), (result.Item.Id, result.Item.ContentEtag));
+        Assert.Equal([$"item {item.Id}"], _server.Calls);
+    }
+
+    [Fact]
     public async Task Replace_of_deleted_file_uploads_as_new()
     {
         var folder = _server.AddFolder("root", "Akten");
