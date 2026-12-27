@@ -70,3 +70,20 @@ it('says so when cancelling fails, and keeps the row', async () => {
   await vi.waitFor(() => expect(toastError).toHaveBeenCalledWith("Couldn't cancel: No connection to the server.", expect.anything()));
   expect(screen.getByRole('button', { name: 'Cancel' })).toBeEnabled();
 });
+
+it('asks about every conflict afresh, also when two operations wait', () => {
+  const entry = { type: 'file' as const, size: 1, modifiedAt: base.createdAt };
+  const waiting = (id: string, sourceId: string) => ({
+    op: { ...base, id, status: 'waiting' as const, conflict: { sourceId, name: sourceId, canReplace: true, source: entry, existing: { id: 'f_x', ...entry } } },
+    visible: true, conflictOpen: true,
+  });
+  const boxes = () => screen.getAllByRole('checkbox', { hidden: true });
+  state.operations = [waiting('o1', 'f_a'), waiting('o2', 'f_b')];
+  const { rerender } = render(<OperationsPanel />);
+  expect(new Set(boxes().map((b) => b.id)).size).toBe(2);
+  fireEvent.click(boxes()[0]);
+  expect(boxes()[0]).toBeChecked();
+  state.operations = [waiting('o1', 'f_c'), waiting('o2', 'f_b')];
+  rerender(<OperationsPanel />);
+  for (const box of boxes()) expect(box).not.toBeChecked();
+});

@@ -3,6 +3,7 @@ import { createMemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Providers } from '@/app/providers';
 import { routes } from '@/app/router';
+import i18n from '@/lib/i18n';
 
 const TOKEN = 'lR9zzMewDYRVy0tlYwQ9158nOL8ut4E2BT4gU41Nyrg';
 const BASE = `/api/public/shares/${TOKEN}`;
@@ -175,6 +176,19 @@ describe('PublicSharePage', () => {
   it('frames a PDF without passing the address of the share on', async () => {
     showFile('plan.pdf', 'application/pdf', new Response(''));
     expect(await screen.findByTitle('plan.pdf')).toHaveAttribute('referrerpolicy', 'no-referrer');
+  });
+
+  it.each([[true, 1], [false, 0]])('offers the whole file below a text that is cut off, if downloads are allowed (%s)', async (allowDownload, buttons) => {
+    mockServer((url) => (url === BASE ? json(200, { ...viewOnly('big.txt', 'text/plain'), size: 5_000_000, allowDownload })
+      : url.startsWith(`${BASE}/items/f_t/content`) ? new Response('start of it', { status: 206, headers: { 'content-range': 'bytes 0-10/5000000' } }) : undefined));
+    renderAt(`/s/${TOKEN}`);
+    const note = (await screen.findByText(i18n.t('preview.truncated'))).parentElement!;
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    expect(within(note).queryAllByRole('button')).toHaveLength(buttons);
+    if (!buttons) return;
+    fireEvent.click(within(note).getByRole('button'));
+    await vi.waitFor(() => expect(click).toHaveBeenCalled());
+    expect((click.mock.contexts[0] as HTMLAnchorElement).getAttribute('href')).toBe(`${BASE}/items/f_t/content?download=1`);
   });
 
   it('leaves the session alone when the user signs in in another tab', async () => {

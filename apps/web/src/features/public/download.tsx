@@ -58,6 +58,14 @@ function useReportDownloadError() {
   }, [onShareError, t]);
 }
 
+/** Downloads a single file after probing it, like the links of `useProbedDownload`. */
+export function useFileDownload() {
+  const report = useReportDownloadError();
+  return useCallback((url: string) => {
+    void probeDownload(url).then((err) => { if (err) report(err); else startDownload(url); });
+  }, [report]);
+}
+
 /**
  * Click handlers for single-file download links (`<a href download>`): probes first and reports
  * 403 / 429 / 503 / network errors in the page instead of letting the browser save the JSON
@@ -66,15 +74,14 @@ function useReportDownloadError() {
  * Usage: `onClick={probed(size)}`; empty files skip the probe (nothing to range over).
  */
 export function useProbedDownload() {
-  const report = useReportDownloadError();
+  const download = useFileDownload();
   return useCallback((size: number) => (e: MouseEvent<HTMLAnchorElement>) => {
     e.stopPropagation();
     if (size === 0) return; // plain download
     if (keepsDefault(e)) return;
     e.preventDefault();
-    const url = e.currentTarget.href;
-    void probeDownload(url).then((err) => { if (err) report(err); else startDownload(url); });
-  }, [report]);
+    download(e.currentTarget.href);
+  }, [download]);
 }
 
 /** Click handler for ZIP links: downloads in a hidden frame, where an error response can be read and reported. */
