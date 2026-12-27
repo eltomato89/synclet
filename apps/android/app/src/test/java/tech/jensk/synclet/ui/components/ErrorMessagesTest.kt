@@ -41,6 +41,10 @@ class ErrorMessagesTest {
         assertEquals(context.getString(R.string.error_certificate), context.syncErrorMessage(SyncError.Transport(IOException(refusal))))
     }
 
+    @Test fun aRedirectNamesTheAddressAsTheProblem() {
+        assertEquals(context.getString(R.string.error_redirected), context.syncErrorMessage(http(308)))
+    }
+
     @Test fun offline() {
         val error = SyncError.Transport(IOException())
         assertTrue(isOffline(error))

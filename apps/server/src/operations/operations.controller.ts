@@ -3,6 +3,7 @@ import type { SyncOperation, ZipTicketResponse } from '@synclet/shared';
 import { z } from 'zod';
 import { AuthGuard } from '../auth/auth.guard';
 import { CurrentUser } from '../auth/current-user.decorator';
+import { boundedArray } from '../common/bounded-array';
 import { SyncError } from '../common/sync-error';
 import type { AuthUser } from '../common/types';
 import { ZodPipe } from '../common/zod.pipe';
@@ -11,7 +12,7 @@ import { CreateOperationBody, MAX_OPERATION_ITEMS, OperationsService, ResolveOpe
 import { withoutNested } from './operation-types';
 import { ZipTickets } from './zip-tickets';
 
-const ZipBody = z.object({ itemIds: z.array(z.string()).min(1).max(MAX_OPERATION_ITEMS) });
+const ZipBody = z.object({ itemIds: boundedArray(z.string(), MAX_OPERATION_ITEMS, 1) });
 
 /** Bulk copy / move / delete (SYNC_API §8.5). */
 @Controller('sync/v1')

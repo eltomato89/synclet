@@ -292,6 +292,7 @@ class UploaderTest {
         assertEquals(UploadFailure.INVALID_NAME, (run(400, "invalid_name") as UploadOutcome.Failed).failure)
         assertTrue(run(500, null) is UploadOutcome.Retry)
         assertTrue(run(429, "rate_limited") is UploadOutcome.Retry)
+        assertEquals(UploadOutcome.Retry("HTTP 307", accountWide = true), run(307, null))
 
         val closed = MockWebServer().apply { start() }
         val closedApi = closed.api()

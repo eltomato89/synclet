@@ -108,10 +108,6 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         super.init()
     }
 
-    /// The keychain could not be read (not "no token"): retry later, never "sign in again".
-    static let keychainUnavailableError = SyncAPIError.transport(
-        .resourceUnavailable, message: "The keychain is not available right now. It will be retried.")
-
     /// Reads the account (app group) and token (keychain group) of `domain` on every call.
     /// No account or no token ⇒ `nil` (sign-in required); a keychain read error ⇒ a
     /// transient error (`serverUnreachable`, no auth-failure marker).
@@ -120,20 +116,11 @@ open class SyncletReplicatedExtension: NSObject, NSFileProviderReplicatedExtensi
         let key16 = domain.identifier.rawValue
         return {
             guard let accounts, let account = accounts.account(key16: key16) else { return nil }
-            switch credentials.lookupToken(for: account.key) {
-            case .found: break
-            case .notFound: return nil
-            case .failed(let status):
-                Log.fileProvider.error("keychain read failed (\(status, privacy: .public)): retrying later")
-                throw keychainUnavailableError
-            }
-            let key = account.key
-            let client = SyncAPIClient(baseURL: account.serverURL, token: {
-                switch credentials.lookupToken(for: key) {
-                case .found(let token): return token
-                case .notFound: throw SyncAPIError.unauthorized(message: "no device token")
-                case .failed: throw keychainUnavailableError
-                }
+            let (key, server) = (account.key, account.serverURL)
+            if credentials.lookupToken(for: key, origin: server, in: accounts) == .notFound { return nil }
+            _ = try credentials.requestToken(for: key, origin: server, in: accounts)
+            let client = SyncAPIClient(baseURL: server, token: {
+                try credentials.requestToken(for: key, origin: server, in: accounts)
             }, session: AccountSessions.session(for: key, in: accounts))
             return Context(client: client, deviceName: account.deviceName ?? "Mac",
                            layout: SpaceLayout(spaces: account.spaces),

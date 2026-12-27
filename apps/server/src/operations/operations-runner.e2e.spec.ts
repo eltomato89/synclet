@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import { readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
@@ -216,8 +217,8 @@ describe('OperationsRunner', () => {
     jest.spyOn(files, 'copy').mockImplementation(async (s, d, i, p, o) => real(s, d, i, p, {
       ...o,
       onProgress: (n) => { o.onProgress?.(n); renamed ??= api('PATCH', `/items/${old.id}`, { payload: { name: 'kept.txt' } }); },
-      beforePublish: async () => { await renamed; await o.beforePublish?.(); },
     }));
+    files.moveOps.afterCopy = async () => { await renamed; };
     await api('POST', `/operations/${id}/resolve`, { payload: { action: 'replace', applyToAll: false } });
     await runner.idle();
     expect((await op(id)).status).toBe('done');
@@ -226,6 +227,37 @@ describe('OperationsRunner', () => {
     expect(await readFile(path.join(ctx.config.dataRoot, 'alice', 'T', 'a.txt'), 'utf8')).toBe('new-content');
     await files.pendingTrash();
     expect(await ctx.prisma.trashEntry.count()).toBe(0);
+  });
+
+  it.each(['source changed while it was copied', 'failure after the copy was published'])('copy+replace that fails leaves the existing item in place: %s', async (what) => {
+    const old = await upload(teamRoot(), 'a.txt', 'old');
+    const a = await upload('root', 'a.txt', 'new-content');
+    const { id } = await start({ kind: 'copy', itemIds: [a.id], targetId: teamRoot() });
+    await runner.idle();
+    expect((await op(id)).status).toBe('waiting');
+    if (what.startsWith('source')) {
+      const real = files.copy.bind(files);
+      jest.spyOn(files, 'copy').mockImplementation((s, d, i, p, o) => real(s, d, i, p, {
+        ...o, onProgress: (n) => { o.onProgress?.(n); writeFileSync(path.join(ctx.config.dataRoot, 'alice', 'a.txt'), 'edited on the host'); },
+      }));
+    } else {
+      const journal = ctx.app.get(JournalService);
+      const real = journal.record.bind(journal);
+      jest.spyOn(journal, 'record').mockImplementation(async (tx, space, items, kind) => {
+        if (kind === 'upsert' && items.length > 0) throw new Error('database gone');
+        return real(tx, space, items, kind);
+      });
+    }
+    await api('POST', `/operations/${id}/resolve`, { payload: { action: 'replace', applyToAll: false } });
+    await runner.idle();
+    jest.restoreAllMocks();
+    await files.pendingTrash();
+    expect((await op(id)).results[0]).toMatchObject({ outcome: 'failed' });
+    expect(await readFile(path.join(team.rootPath, 'a.txt'), 'utf8')).toBe('old');
+    expect((await ctx.prisma.item.findUniqueOrThrow({ where: { id: old.id.slice(2) } })).deletedAt).toBeNull();
+    expect(await ctx.prisma.trashEntry.count()).toBe(0);
+    expect((await readdir(team.rootPath)).filter((n) => n.startsWith('.synclet-'))).toEqual([]);
+    expect(await files.stagedIds()).toEqual(new Set());
   });
 
   describe('move+replace that fails leaves the existing item in place', () => {

@@ -88,6 +88,8 @@ describe('operations API', () => {
     expect((await post({ kind: 'delete', itemIds: [f.id], targetId: 'root' })).statusCode).toBe(400);
     expect((await post({ kind: 'delete', itemIds: ['root'] })).statusCode).toBe(400); // a root
     expect((await post({ kind: 'copy', itemIds: [f.id], targetId: f.id })).statusCode).toBe(400); // not a folder
+    const tooMany = await post({ kind: 'copy', itemIds: new Array(200_000).fill(0), targetId: 'root' });
+    expect(tooMany.json()).toMatchObject({ code: 'invalid_request', message: 'itemIds: Array must contain at most 10000 element(s)' });
     expect((await post({ kind: 'copy', itemIds: Array.from({ length: 10_001 }, (_, i) => `f_${i}`), targetId: 'root' })).statusCode).toBe(400);
     // Into itself or its own subfolder.
     for (const targetId of [docs.id, sub.id]) {

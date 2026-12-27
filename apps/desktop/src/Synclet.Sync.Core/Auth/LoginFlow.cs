@@ -12,6 +12,16 @@ namespace Synclet.Sync.Core.Auth;
 public sealed record LoginOptions(string ClientId, string Platform, string AppVersion, string DeviceName, string InstallationRawId);
 
 /// <summary>
+/// The account at the address just signed in to is already stored with another address (<see cref="Existing"/>), and the
+/// user did not choose to sign that account in again. Nothing was registered, stored or revoked.
+/// </summary>
+public sealed class AccountAtOtherAddressException(Account existing)
+    : Exception($"{existing.Slug} is already signed in at {existing.Origin.Authority}.")
+{
+    public Account Existing { get; } = existing;
+}
+
+/// <summary>
 /// Browser sign-in and sign-out of an account, in the order of SyncletKit's <c>AccountManager</c>: the device token
 /// is the only credential kept; the login session is ended right after the registration.
 /// </summary>
@@ -40,8 +50,10 @@ public sealed class LoginFlow
     }
 
     /// <summary>
-    /// PKCE → <paramref name="openBrowser"/> with the login page → code on the loopback redirect → tokens → device
-    /// registration → <c>GET /account</c> with the device token (fallback: the registration's account) → store the
+    /// PKCE → <paramref name="openBrowser"/> with the login page → code on the loopback redirect → tokens →
+    /// <c>GET /account</c> with the login session (an account stored with another address ends the sign-in here, see
+    /// <paramref name="signInAgainKey"/>; the registration would already revoke its device token when it is the same
+    /// server) → device registration → <c>GET /account</c> with the device token (fallback: the registration's account) → store the
     /// device token (on failure the device is unregistered again and the error rethrown) → sign the account's
     /// previous device token out (best effort, 3 s) → end the login session → store the account.
     /// </summary>
@@ -49,7 +61,9 @@ public sealed class LoginFlow
     /// The certificate the user accepted for <paramref name="origin"/> (<see cref="SyncHttp.CheckCertificateAsync"/>); stored
     /// with the account. Null: only what the system trusts. The browser does not know it and shows its own warning.
     /// </param>
-    /// <param name="signInAgainKey"><see cref="Account.Key"/> of the account the user signs in again; null adds one.</param>
+    /// <param name="signInAgainKey"><see cref="Account.Key"/> of the account the user signs in again; null adds one. Only this
+    /// account may move to another address.</param>
+    /// <exception cref="AccountAtOtherAddressException">The account is stored with another address.</exception>
     /// <exception cref="ArgumentException">Plain http to another device.</exception>
     /// <exception cref="LoginException">The browser's return carried a wrong state, an error or no code.</exception>
     /// <exception cref="SyncApiException">A server call failed.</exception>
@@ -88,9 +102,11 @@ public sealed class LoginFlow
         SyncAccount remote;
         try
         {
+            var signedIn = await new SyncApiClient(http, origin, tokens.AccessToken, _time).GetAccountAsync(ct).ConfigureAwait(false);
+            Stored(signedIn.OrganizationId, origin, signInAgainKey);
             registration = await auth.RegisterDeviceAsync(tokens.AccessToken, DeviceNameOrFallback(options), options.Platform,
                 options.AppVersion, InstallationId.From(options.InstallationRawId), ct).ConfigureAwait(false);
-            remote = await StoreDeviceTokenAsync(http, origin, registration, ct).ConfigureAwait(false);
+            remote = await StoreDeviceTokenAsync(http, origin, registration, signInAgainKey, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -106,20 +122,28 @@ public sealed class LoginFlow
             : registration.Device.Name;
         var account = new Account(remote.OrganizationId, AccountStore.Key16(remote.OrganizationId), origin, remote.UserId,
             remote.Slug, remote.DisplayName, deviceName, existing?.AddedAt ?? _time.GetUtcNow(),
-            certificateSha256, FolderOrigin(existing, origin, signInAgainKey));
+            certificateSha256, FolderOrigin(existing, origin));
         _accounts.Save(account);
         return account;
     }
 
     /// <summary>
-    /// The sync folder stays with another address only when the user signed exactly this account in again there. A server
-    /// that merely claims to be the account's does not get the folder of the existing one.
+    /// The stored account <paramref name="key"/>, or null. A server that merely claims to be the account's gets neither
+    /// its token, state nor folder: at another address it must be the account the user signs in again.
     /// </summary>
-    private static Uri? FolderOrigin(Account? existing, Uri origin, string? signInAgainKey)
+    private Account? Stored(string key, Uri origin, string? signInAgainKey)
+    {
+        var existing = _accounts.Load().FirstOrDefault(a => a.Key == key);
+        if (existing is not null && signInAgainKey != key && !ServerUrl.SameOrigin(existing.Origin, origin))
+            throw new AccountAtOtherAddressException(existing);
+        return existing;
+    }
+
+    /// <summary>The sync folder stays when the account moves to another address.</summary>
+    private static Uri? FolderOrigin(Account? existing, Uri origin)
     {
         if (existing is null) return null;
         if (ServerUrl.SameOrigin(existing.Origin, origin)) return existing.FolderOrigin;
-        if (signInAgainKey != existing.Key) return null;
         var first = existing.FolderOrigin ?? existing.Origin;
         return ServerUrl.SameOrigin(first, origin) ? null : first;
     }
@@ -150,7 +174,7 @@ public sealed class LoginFlow
     /// fails (also cancellation) before the token is stored unregisters the new device again, so no orphan stays.
     /// </summary>
     private async Task<SyncAccount> StoreDeviceTokenAsync(HttpClient http, Uri origin, DeviceRegistration registration,
-        CancellationToken ct)
+        string? signInAgainKey, CancellationToken ct)
     {
         string key;
         string? previousToken;
@@ -170,8 +194,8 @@ public sealed class LoginFlow
             }
 
             key = remote.OrganizationId;
+            previous = Stored(key, origin, signInAgainKey); // again: this answer may name another account
             previousToken = await _vault.GetAsync(key).ConfigureAwait(false);
-            previous = _accounts.Load().FirstOrDefault(a => a.Key == key);
             await _vault.SetAsync(key, registration.Token).ConfigureAwait(false);
         }
         catch

@@ -58,8 +58,7 @@ import tech.jensk.synclet.core.R as CoreR
 
 /**
  * One per process (SyncletApp.graph, lazy – the provider may need it before Application.onCreate).
- * The [clients] keep OkHttp's default redirect handling, which drops `Authorization` on a
- * cross-host redirect; SyncApi additionally refuses to sign requests for any other origin.
+ * The [clients] follow no redirects ([SyncHttp.client]); SyncApi additionally refuses to sign requests for any other origin.
  */
 class AppGraph(private val app: Application) : UploadEnvironment, ProviderEnvironment {
     val appVersion: String = BuildConfig.VERSION_NAME

@@ -67,6 +67,42 @@ final class RangeDownloaderTests: XCTestCase {
         XCTAssertEqual(sleeps.delays.count, 1)
     }
 
+    /// The task is cancelled after the last check, before the request starts: `URLSession` may report the
+    /// end before anyone waits for it.
+    func testCancellationJustBeforeTheRequestEnds() async throws {
+        _ = setHandler { _ in .response(.data(200, Data("x".utf8))) }
+        let destinations = (0..<200).map { dir.appending(path: "out-\($0)") }
+        let ended = expectation(description: "every download ended")
+        ended.expectedFulfillmentCount = destinations.count
+        for destination in destinations {
+            Task {
+                let api = SyncAPIClient(baseURL: Fixtures.server, token: {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return "syd_t"
+                }, session: FakeServerProtocol.client().session)
+                do {
+                    _ = try await RangeDownloader(api: api).download(itemID: "f_1", to: destination)
+                    XCTFail("cancelled")
+                } catch {
+                    XCTAssertTrue(error is CancellationError, "\(error)")
+                }
+                ended.fulfill()
+            }
+        }
+        await fulfillment(of: [ended], timeout: 20)
+    }
+
+    func testARefusedCertificateIsNotRetried() async throws {
+        let recorder = setHandler { _ in .partial(status: 200, headers: [:], body: Data(), then: .serverCertificateUntrusted) }
+        do {
+            _ = try await downloader().download(itemID: "f_1", to: dir.appending(path: "out"))
+            XCTFail("error expected")
+        } catch let error as SyncAPIError {
+            XCTAssertTrue(error.isCertificateFailure)
+        }
+        XCTAssertEqual(recorder.requests.count, 1)
+    }
+
     func test200InsteadOf206RestartsTheFile() async throws {
         let old = Data(repeating: 0xAA, count: 200_000)
         let new = Data(repeating: 0x55, count: 150_000)

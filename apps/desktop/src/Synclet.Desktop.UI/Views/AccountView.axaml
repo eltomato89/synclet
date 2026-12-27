@@ -17,7 +17,7 @@
         <TextBlock Classes="warning" Text="{l:Loc Account_Unencrypted}" IsVisible="{Binding IsUnencrypted}" />
         <WrapPanel Margin="0,12,0,0">
           <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_CheckCertificate}" Command="{Binding CheckCertificateCommand}" IsVisible="{Binding NeedsCertificateCheck}" />
-          <Button Classes="accent" Margin="0,0,8,8" Content="{l:Loc Account_SignInAgain}" Command="{Binding SignInAgainCommand}" IsVisible="{Binding OffersSignIn}" />
+          <Button Classes.accent="{Binding OffersSignIn}" Margin="0,0,8,8" Content="{l:Loc Account_SignInAgain}" Command="{Binding SignInAgainCommand}" />
           <Button Margin="0,0,8,8" Content="{l:Loc Account_OpenFolder}" Command="{Binding OpenFolderCommand}" ToolTip.Tip="{Binding RootPath}" />
           <Button Margin="0,0,8,8" Content="{l:Loc Account_SignOut}" Command="{Binding SignOutCommand}" />
         </WrapPanel>

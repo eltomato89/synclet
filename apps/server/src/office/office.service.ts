@@ -230,16 +230,23 @@ export class OfficeService {
   /**
    * Where a save of item `itemId` goes: the item's current space if it is live (it may have been
    * moved to another space while editing), else the token's space (a conflict copy is written
-   * there). `drop`: the space is gone or the session's user may no longer write there;
+   * there). `drop`: the space is gone or nobody known to have edited may write there any more;
    * `retry`: the space is temporarily missing.
+   *
+   * The token names only the user who opened the document first; `lastEditor` is the only other
+   * one the Document Server reports. Either of them with write access is enough: the document
+   * holds everybody's edits, and refusing it would lose those of a permitted editor. `by`: the
+   * one whose access allowed it, the last editor first.
    */
-  private async saveTarget(t: FileToken): Promise<{ space: IndexSpace } | { drop: string } | { retry: string }> {
+  private async saveTarget(t: FileToken, lastEditor: string | undefined): Promise<{ space: IndexSpace; by: string } | { drop: string } | { retry: string }> {
     const live = await this.prisma.item.findFirst({ where: { id: t.i, deletedAt: null }, select: { spaceId: true } });
     const row = await this.prisma.space.findUnique({ where: { id: live?.spaceId ?? tokenSpace(t) } });
     if (!row || row.status === 'ignored') return { drop: 'space gone' };
     if (row.status === 'missing') return { retry: 'space unavailable' };
-    if ((await this.access.roleFor({ id: t.u }, row)) !== 'write') return { drop: 'editor has no write access to the space' };
-    return { space: this.spaces.toIndexSpace(row) };
+    const canWrite = async (id: string) => (await this.access.roleFor({ id }, row)) === 'write';
+    const by = lastEditor && (await canWrite(lastEditor)) ? lastEditor : (await canWrite(t.u)) ? t.u : null;
+    if (!by) return { drop: 'editor has no write access to the space' };
+    return { space: this.spaces.toIndexSpace(row), by };
   }
 
   /**
@@ -272,10 +279,13 @@ export class OfficeService {
     const baseVersion = Number(m[2]);
     if (t.expired) this.log.warn(`office callback for ${syncId} with an expired callback token accepted (signed by the document server)`);
 
+    // `users` of a save holds one id: the user who changed the document last.
+    const users = Array.isArray(data.users) ? data.users : [];
+    const editor = typeof users[0] === 'string' && UUID.test(users[0]) ? users[0] : undefined;
     // Only a vanished space or a lost write access drops the save (otherwise the Document Server
     // retries forever). A trashed or deleted file still gets the edits, as a conflict copy (see
     // saveOfficeContent).
-    const target = await this.saveTarget(t);
+    const target = await this.saveTarget(t, editor);
     if ('drop' in target) {
       this.log.warn(`office save for ${syncId} discarded: ${target.drop}`);
       return { error: 0 };
@@ -291,8 +301,6 @@ export class OfficeService {
       this.log.warn(`office save for ${syncId}: download URL not on the document server, ignored`);
       return { error: 1 };
     }
-    const users = Array.isArray(data.users) ? data.users : [];
-    const editor = typeof users[0] === 'string' && UUID.test(users[0]) ? users[0] : undefined;
     try {
       const res = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(OfficeService.downloadTimeoutMs) });
       if (!res.ok || !res.body) {
@@ -307,7 +315,7 @@ export class OfficeService {
       const stream = Readable.fromWeb(res.body as unknown as WebReadableStream<Uint8Array>);
       const ext = typeof data.filetype === 'string' && /^[a-z0-9]{1,8}$/i.test(data.filetype) ? `.${data.filetype.toLowerCase()}` : '';
       const result = await this.files.saveOfficeContent(space, t.i, stream, {
-        key, baseVersion, by: editor, conflictName: (name) => conflictName(name, new Date()), fallbackName: `Office${ext}`,
+        key, baseVersion, by: target.by, conflictName: (name) => conflictName(name, new Date()), fallbackName: `Office${ext}`,
       });
       if (result.outcome === 'retry') {
         this.log.warn(`office save for ${syncId}: file missing on disk right now, asking the document server to retry`);

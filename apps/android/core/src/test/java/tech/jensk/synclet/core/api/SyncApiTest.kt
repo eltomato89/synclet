@@ -33,6 +33,27 @@ class SyncApiTest {
         assertEquals("p2", page.nextPageToken)
     }
 
+    /** What the app is built with: neither content nor requests go anywhere but to the account's address. */
+    @Test fun redirectsAreNotFollowed() = runBlocking {
+        val other = MockWebServer().apply { start() }
+        try {
+            val api = server.api(tokens, SyncHttp.client("test"))
+            val file = Files.createTempFile("up", null).toFile().apply { writeText("hello"); deleteOnExit() }
+            for (target in listOf(other.url("/x"), server.url("/x"))) {
+                val calls = listOf<suspend () -> Unit>({ api.account() }, { api.download(F1, File(file.path + ".down")) },
+                    { api.replaceContent(F1, file, "v1") }, { api.uploadNew("root", "a.txt", file) })
+                for (call in calls) {
+                    server.enqueue(MockResponse().setResponseCode(307).setHeader("Location", target.toString()))
+                    try { call(); fail() } catch (e: SyncError.Http) { assertEquals(307, e.status) }
+                }
+            }
+            assertEquals(0, other.requestCount)
+            assertEquals(8, server.requestCount)
+        } finally {
+            other.shutdown()
+        }
+    }
+
     @Test fun allChildrenFollowsNextPageToken() = runBlocking {
         server.json("""{"items":[${itemJson(D1, "A")}],"nextPageToken":"n1","cursor":"1"}""")
         server.json("""{"items":[${itemJson(F1, "b.txt")}],"nextPageToken":null,"cursor":"1"}""")

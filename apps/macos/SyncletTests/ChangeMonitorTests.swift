@@ -628,6 +628,29 @@ final class AccountsMonitoringTests: XCTestCase {
         XCTAssertNotNil(harness.accounts.monitor(key: "srvB:u1"))
     }
 
+    func testAnotherAddressGetsAnotherMonitor() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["nas.local": server, "files.example.test": server])
+        let stored = try await harness.accounts.add(server: URL(string: "https://nas.local")!, tokens: harness.tokens(server))
+        startMonitoring()
+        let monitor = try XCTUnwrap(harness.accounts.monitor(key: stored.key))
+        _ = await eventually { self.world.streamCount == 1 }
+
+        // Also when a notification reloads the list before the sign-in has returned.
+        var moved = stored
+        moved.serverURL = URL(string: "https://files.example.test")!
+        try harness.manager.accounts.upsert(moved)
+        harness.accounts.processAuthFailures()
+        let replacement = try XCTUnwrap(harness.accounts.monitor(key: stored.key))
+        XCTAssertFalse(replacement === monitor)
+        let ended = await eventually { self.world.terminatedStreams == [0] }
+        XCTAssertTrue(ended, "\(world.terminatedStreams)")
+
+        try await harness.accounts.add(server: moved.serverURL, tokens: harness.tokens(server))
+        XCTAssertTrue(harness.accounts.monitor(key: stored.key) === replacement)
+        XCTAssertNotEqual(replacement.state, .authFailed)
+    }
+
     func testNeedsLoginSuspendsAndReLoginRestarts() async throws {
         let server = FakeSynclet(serverId: "srv1")
         Harness.serve(["files.example.test": server])
