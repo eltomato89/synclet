@@ -1,0 +1,39 @@
+name: Desktop live
+
+# The desktop sync core against a real server: scripts/desktop-live-tests.sh builds the images from the checkout,
+# starts a throwaway stack and runs LiveServerTests, which skip in the Desktop workflow. Nightly as well, because a
+# change of the server alone does not start it.
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - apps/desktop/src/Synclet.Sync.Core/**
+      - apps/desktop/tests/Synclet.Sync.Core.Tests/**
+      - scripts/desktop-live-tests.sh
+      - .github/workflows/desktop-live.yml
+  pull_request:
+    paths: *paths
+  schedule:
+    - cron: '47 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: bash scripts/desktop-live-tests.sh
+        env:
+          DESKTOPLIVE_LOGS: '1'
