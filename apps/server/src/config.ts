@@ -19,6 +19,8 @@ export interface AppConfig {
   publicUrl: string | null;
   /** Required by POST /api/setup; null = generated at start and logged. */
   setupToken: string | null;
+  /** Encrypts the signing secret in the database; null = the key file in metaRoot. */
+  secretKey: string | null;
   /** Secure flag of cookies; null = decided per request (see common/secure-cookie.ts). */
   secureCookies: boolean | null;
   /** Trust X-Forwarded-For (client IP for rate limiting). Only behind a reverse proxy that sets it. */
@@ -93,10 +95,10 @@ const repoSlug = (v: string | undefined) => {
   return v;
 };
 
-/** Users receive tokens signed with it, so a short secret could be guessed offline. */
-const officeSecret = (raw: string | undefined): string | null => {
+/** A secret set by the admin; a short one could be guessed offline. */
+const longSecret = (name: string, raw: string | undefined): string | null => {
   if (!raw) return null;
-  if (raw.length < 32) throw new Error('OFFICE_JWT_SECRET must have at least 32 characters (openssl rand -hex 32)');
+  if (raw.length < 32) throw new Error(`${name} must have at least 32 characters (openssl rand -hex 32)`);
   return raw;
 };
 
@@ -134,6 +136,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     massDeleteThreshold: int(env.SYNCLET_MASS_DELETE_THRESHOLD, 25),
     maxUploadBytes: byteCount('SYNCLET_MAX_UPLOAD_BYTES', env.SYNCLET_MAX_UPLOAD_BYTES, 50 * 1024 ** 3),
     publicUrl,
+    secretKey: longSecret('SYNCLET_SECRET_KEY', env.SYNCLET_SECRET_KEY),
     setupToken: env.SYNCLET_SETUP_TOKEN?.trim() || null,
     secureCookies: env.SYNCLET_SECURE_COOKIES ? bool(env.SYNCLET_SECURE_COOKIES, false) : publicUrl?.startsWith('https://') ? true : null,
     trustProxy: bool(env.SYNCLET_TRUST_PROXY, false),
@@ -144,7 +147,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     versions: bool(env.SYNCLET_VERSIONS, false),
     versionsMaxBytes: int(env.SYNCLET_VERSIONS_MAX_BYTES, 0),
     officeUrl: officeUrl(env.OFFICE_URL, env.OFFICE_JWT_SECRET),
-    officeJwtSecret: officeSecret(env.OFFICE_JWT_SECRET),
+    officeJwtSecret: longSecret('OFFICE_JWT_SECRET', env.OFFICE_JWT_SECRET),
     officeApiUrl: env.OFFICE_API_URL || 'http://server:3000/api',
     officeInternalUrl: env.OFFICE_INTERNAL_URL || 'http://office',
     ssoEmergency: bool(env.SYNCLET_SSO_EMERGENCY, false),

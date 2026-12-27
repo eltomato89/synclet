@@ -1,6 +1,7 @@
 import { readdir, stat } from 'node:fs/promises';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
+import { ServerConfigService } from '../auth/server-config.service';
 import { createTestApp, TestContext } from '../../test/context';
 import { FakeIdp, startFakeIdp } from '../../test/fake-idp';
 import { SecretBox } from '../common/secret-box';
@@ -156,7 +157,7 @@ describe('SSO', () => {
       const row = await ctx.prisma.authSettings.findUniqueOrThrow({ where: { id: 1 } });
       expect(row.oidcClientSecretEnc).toBeTruthy();
       expect(row.oidcClientSecretEnc).not.toContain(idp.clientSecret);
-      const { jwtSecret } = await ctx.prisma.serverConfig.findUniqueOrThrow({ where: { id: 1 } });
+      const { jwtSecret } = await ctx.app.get(ServerConfigService).get();
       expect(new SecretBox(jwtSecret).open(row.oidcClientSecretEnc!, OIDC_SECRET_PURPOSE)).toBe(idp.clientSecret);
 
       // Omitted keeps it, null clears it.
