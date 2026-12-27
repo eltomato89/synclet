@@ -731,6 +731,31 @@ public sealed class PlaceholderEngineTests : IDisposable
         Assert.Equal($"{Top}/{new string('X', 241)} (abcdef).TXT", _state.GetByItem("zz-abcdef")!.Path);
     }
 
+    [Theory]
+    [InlineData("../evil.txt")]
+    [InlineData("..\\..\\evil.txt")]
+    [InlineData("..")]
+    [InlineData("C:\\Windows\\evil.txt")]
+    [InlineData("/etc/evil.txt")]
+    public void Hostile_server_names_stay_inside_their_folder(string name)
+    {
+        Start();
+        var file = Add(File("f1", Root, "ok.txt"));
+
+        _engine.OnRemoteChanged([new ItemChange(null, file)]);
+        _engine.OnRemoteChanged([new ItemChange(file, Add(file with { Name = name }))]); // renamed to it
+        _engine.OnRemoteChanged([new ItemChange(null, Add(File("f2-abcdef", Root, name)))]); // and created with it
+
+        foreach (var id in new[] { "f1", "f2-abcdef" })
+        {
+            var entry = _state.GetByItem(id)!;
+            Assert.Equal($"{Top}/{entry.LocalName}", entry.Path);
+            Assert.DoesNotContain(entry.LocalName, c => c is '/' or '\\' or ':');
+            Assert.False(entry.LocalName is "." or "..");
+            Assert.Equal(id, _fs.Find(entry.Path)!.PlaceholderId);
+        }
+    }
+
     [Fact]
     public void Suffixed_name_with_a_long_extension_stays_within_the_limit()
     {

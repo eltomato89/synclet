@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using Synclet.Sync.Core.Api;
 using Synclet.Sync.Core.Naming;
 
@@ -10,7 +11,8 @@ namespace Synclet.Sync.Core.Tests.Fakes;
 /// <summary>
 /// In-memory Sync API v1 (SYNC_API.md) with several spaces, each with its own journal and cursor: keyset-paged
 /// <c>children</c>, coalesced <c>changes</c>, <c>410 cursor_expired</c>, <c>503 space_unavailable</c> for missing
-/// spaces, <c>404</c> for removed ones, If-Match/412, <c>onConflict</c> fail/rename and moves between spaces.
+/// spaces, <c>404</c> for removed ones, If-Match/412, <c>onConflict</c> fail/rename, <c>400 invalid_name</c> by the
+/// server's name rules and moves between spaces. <see cref="FakeServerHttp"/> serves it over HTTP.
 /// Thread-safe: every action and call runs atomically under one lock (a test may change the server while the
 /// runtime reads it), so a <c>changes</c> page and its cursor always match. <see cref="BeforeCall"/> and
 /// <see cref="BeforeCallAsync"/> run before the call takes the lock.
@@ -57,6 +59,9 @@ public sealed class FakeSyncServer : ISyncApi
     public Func<string, Task>? BeforeCallAsync { get; set; }
 
     public bool Unregistered { get; private set; }
+
+    /// <summary>A new journal entry (space, its cursor); raised under the lock, so a handler must not wait.</summary>
+    public event Action<string, string>? Journaled;
 
     public SyncItem this[string id] => Locked(() => _nodes[id].Item);
     public bool Exists(string id) => Locked(() => _nodes.ContainsKey(id));
@@ -174,7 +179,7 @@ public sealed class FakeSyncServer : ISyncApi
             var target = _nodes[parentId].Item;
             var newSpace = SpaceById(target.SpaceOrPersonal);
             var subtree = Subtree(id).ToList();
-            foreach (var d in subtree) _journal.Add((++_seq, _nodes[d].Item.SpaceOrPersonal, d));
+            foreach (var d in subtree) Journal(_nodes[d].Item.SpaceOrPersonal, d);
             foreach (var d in subtree)
             {
                 var n = _nodes[d];
@@ -200,7 +205,7 @@ public sealed class FakeSyncServer : ISyncApi
             {
                 var space = _nodes[d].Item.SpaceOrPersonal;
                 _nodes.Remove(d);
-                _journal.Add((++_seq, space, d));
+                Journal(space, d);
             }
         }
     }
@@ -334,6 +339,7 @@ public sealed class FakeSyncServer : ISyncApi
         await CallAsync($"upload {parentId}/{name} {onConflict}");
         lock (_lock)
         {
+            CheckName(name);
             WritableFolder(parentId);
             ResolveName(parentId, name, onConflict, folder: false); // fails before the body is read
         }
@@ -351,6 +357,7 @@ public sealed class FakeSyncServer : ISyncApi
         await CallAsync($"mkdir {parentId}/{name} {onConflict}");
         lock (_lock)
         {
+            CheckName(name);
             WritableFolder(parentId);
             return AddFolder(parentId, ResolveName(parentId, name, onConflict, folder: true));
         }
@@ -361,6 +368,7 @@ public sealed class FakeSyncServer : ISyncApi
         await CallAsync($"patch {id} name={name ?? "-"} parent={parentId ?? "-"}");
         lock (_lock)
         {
+            if (name is not null) CheckName(name);
             var n = Writable(id);
             if (n.Item.ParentId is null) throw Error(HttpStatusCode.Forbidden, SyncErrorCodes.Forbidden);
             CheckIfMatch(n, ifMatch);
@@ -451,7 +459,25 @@ public sealed class FakeSyncServer : ISyncApi
         return n.Item;
     }
 
-    private void Journal(SyncItem item) => _journal.Add((++_seq, item.SpaceOrPersonal, item.Id));
+    private void Journal(SyncItem item) => Journal(item.SpaceOrPersonal, item.Id);
+
+    private void Journal(string space, string id)
+    {
+        _journal.Add((++_seq, space, id));
+        Journaled?.Invoke(space, _seq.ToString(CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>The server's rules for names in write requests (<c>validateName</c> in apps/server/src/common/names.ts).</summary>
+    private static void CheckName(string name)
+    {
+        if (name is "" or "." or ".." || Regex.IsMatch(name, @"[<>:""/\\|?*\u0000-\u001f]|[ .]$")
+            || Regex.IsMatch(name, @"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(name, @"^(\.DS_Store|\.Spotlight-V100|\.Trashes|\.fseventsd|\.TemporaryItems|\.localized|Thumbs\.db|desktop\.ini"
+                + @"|\$RECYCLE\.BIN|@eaDir|#recycle|lost\+found|\._.*|~\$.*|\.~lock\..*#|\.synclet-tmp-[A-Za-z0-9]+|\.synclet-trash-[A-Za-z0-9-]+)$")
+            || Regex.IsMatch(name, @"^~WRL.*\.tmp$", RegexOptions.IgnoreCase)
+            || Encoding.UTF8.GetByteCount(name.Normalize(NormalizationForm.FormC)) > 255)
+            throw Error(HttpStatusCode.BadRequest, SyncErrorCodes.InvalidName);
+    }
 
     private Space SpaceById(string spaceId) => _spaces.Single(s => s.Info.Id == spaceId);
 

@@ -1,0 +1,213 @@
+using System.Globalization;
+using System.Net;
+using System.Security.Cryptography;
+using Synclet.Sync.Core.Accounts;
+using Synclet.Sync.Core.Api;
+using Synclet.Sync.Core.Engine;
+using Synclet.Sync.Core.Hosting;
+using Synclet.Sync.Core.State;
+using Synclet.Sync.Core.Tests.Fakes;
+
+namespace Synclet.Sync.Core.Tests;
+
+/// <summary>
+/// The whole account runtime as the platforms compose it (<see cref="SyncAccountRuntime.Create"/>: API client, tus,
+/// event stream, database file) against the in-memory server behind its HTTP routes, on the real clock.
+/// </summary>
+public sealed class HttpEndToEndTests : IAsyncLifetime
+{
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(30);
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
+    private readonly string _dir = Directory.CreateTempSubdirectory("synclet-http-").FullName;
+    private readonly FakeSyncServer _server = new();
+    private readonly FakeServerHttp _http;
+    private readonly HttpClient _client;
+    private readonly RecordingHost _host = new();
+    private SyncStateDb _db = null!;
+    private SyncAccountRuntime _runtime = null!;
+
+    public HttpEndToEndTests()
+    {
+        _http = new FakeServerHttp(_server);
+        _client = new HttpClient(_http) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    public ValueTask InitializeAsync()
+    {
+        _db = SyncStateDb.Open(Path.Combine(_dir, "sync.db"));
+        var account = new Account("srv1:u1", "0123456789abcdef", new Uri("https://sync.example"), "u1", "anna", "Anna", "Annas PC",
+            DateTimeOffset.UtcNow);
+        _runtime = SyncAccountRuntime.Create(account, FakeServerHttp.Token, _db, _host, new CultureInfo("de-DE"), "Windows", _client);
+        return ValueTask.CompletedTask;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _runtime.DisposeAsync();
+        _db.Dispose();
+        _client.Dispose();
+        Directory.Delete(_dir, recursive: true);
+    }
+
+    private async Task StartAsync()
+    {
+        await _runtime.StartAsync(Ct);
+        await _runtime.ListChildrenAsync(SyncIds.PersonalRoot, Ct);
+    }
+
+    private static async Task Eventually(Func<bool> condition)
+    {
+        var until = DateTime.UtcNow + Wait;
+        while (!condition())
+        {
+            if (DateTime.UtcNow > until) throw new TimeoutException("condition not met in time");
+            await Task.Delay(20, Ct);
+        }
+    }
+
+    private string LocalFile(string name, byte[] content)
+    {
+        var path = Path.Combine(_dir, name);
+        File.WriteAllBytes(path, content);
+        return path;
+    }
+
+    private async Task<UploadResult> UploadAsync(UploadRequest request)
+    {
+        var done = new TaskCompletionSource<UploadResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void Completed(UploadResult r) => done.TrySetResult(r);
+        _runtime.UploadCompleted += Completed;
+        try
+        {
+            _runtime.EnqueueUpload(request);
+            return await done.Task.WaitAsync(Wait, Ct);
+        }
+        finally
+        {
+            _runtime.UploadCompleted -= Completed;
+        }
+    }
+
+    private async Task<string> DownloadAsync(string id, long offset = 0, long? length = null)
+    {
+        using var content = new MemoryStream();
+        await _runtime.DownloadAsync(id, content, offset, length, Ct);
+        return System.Text.Encoding.UTF8.GetString(content.ToArray());
+    }
+
+    [Fact]
+    public async Task Files_travel_both_ways()
+    {
+        const string awkward = "Übersicht 100% + #1 & é.txt";
+        var team = _server.AddSpace("Familie");
+        var remote = _server.AddFile("root", "plan.txt", "0123456789");
+        await StartAsync();
+        Assert.Equal(["Meine Dateien", "Familie"], _runtime.GetSpaceViews().Select(v => v.DisplayName));
+        Assert.Equal("0123456789", await DownloadAsync(remote.Id));
+        Assert.Equal("345", await DownloadAsync(remote.Id, 3, 3));
+
+        // Remote changes come through the event stream.
+        await Eventually(() => _runtime.Status.State == SyncState.Idle);
+        _server.Rename(remote.Id, awkward);
+        await Eventually(() => _runtime.GetItem(remote.Id)?.Name == awkward);
+        await Eventually(() => _host.Changes.Any(c => c.New?.Name == awkward && !c.Local));
+
+        var folder = await _runtime.CreateFolderAsync("root", "Neu & schön", Ct);
+        await _runtime.ListChildrenAsync(folder.Id, Ct);
+        var uploaded = (await UploadAsync(new UploadRequest("k1", null, folder.Id, awkward, LocalFile("a", "lokal"u8.ToArray()), null))).Item;
+        Assert.Equal((awkward, folder.Id, "lokal"), (uploaded.Name, uploaded.ParentId, _server.ContentText(uploaded.Id)));
+        var moved = await _runtime.MoveAsync(uploaded.Id, _server.RootOf(team), "Umgezogen.txt", Ct);
+        Assert.Equal((team, "Umgezogen.txt"), (_server[moved.Id].SpaceId, _server[moved.Id].Name));
+        await _runtime.DeleteAsync(remote.Id, Ct);
+        Assert.False(_server.Exists(remote.Id));
+        Assert.Null(_runtime.GetItem(remote.Id));
+    }
+
+    [Fact]
+    public async Task Edit_on_both_sides_keeps_the_local_version_as_conflict_copy()
+    {
+        var file = _server.AddFile("root", "Bericht.docx", "alt");
+        await StartAsync();
+        _server.Write(file.Id, "vom Server");
+
+        var result = await UploadAsync(new UploadRequest("k1", file.Id, "root", "Bericht.docx", LocalFile("b", "lokal"u8.ToArray()), "v1"));
+
+        Assert.Equal(file.Id, result.ServerVersionOf);
+        Assert.Equal("vom Server", _server.ContentText(file.Id));
+        Assert.StartsWith("Bericht (Konflikt Annas PC", result.ConflictCopy!.Name);
+        Assert.Equal("lokal", _server.ContentText(result.ConflictCopy.Id));
+        await Eventually(() => _host.Changes.Any(c => c.New is { Version: 2 } n && n.Id == file.Id && !c.Local));
+    }
+
+    [Fact]
+    public async Task Large_files_go_through_tus_and_resume_after_a_broken_connection()
+    {
+        await StartAsync();
+        var content = RandomNumberGenerator.GetBytes((int)SyncApiClient.DirectUploadLimit + 5);
+        var path = LocalFile("gross", content);
+        var patches = 0;
+        _http.Intercept = request => request.StartsWith("PATCH uploads/", StringComparison.Ordinal) && ++patches == 2
+            ? throw new HttpRequestException("connection reset") : null;
+
+        var created = (await UploadAsync(new UploadRequest("k1", null, "root", "groß & schön.bin", path, null))).Item;
+
+        Assert.Equal("groß & schön.bin", created.Name);
+        Assert.True(content.AsSpan().SequenceEqual(_server.Content(created.Id)));
+        Assert.Equal(4, patches); // 3 blocks and the broken request: the first block was not sent again
+
+        content[0] ^= 1;
+        File.WriteAllBytes(path, content);
+        var replaced = (await UploadAsync(new UploadRequest("k1", created.Id, "root", created.Name, path, created.ContentEtag))).Item;
+        Assert.Equal((created.Id, 2L), (replaced.Id, replaced.Version));
+        Assert.True(content.AsSpan().SequenceEqual(_server.Content(created.Id)));
+    }
+
+    [Fact]
+    public async Task Refused_name_is_reported_and_not_retried()
+    {
+        await StartAsync();
+        var failed = new TaskCompletionSource<SyncApiException>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _runtime.UploadFailed += (_, e) => failed.TrySetResult(e);
+
+        _runtime.EnqueueUpload(new UploadRequest("k1", null, "root", "a:b.txt", LocalFile("c", [1]), null));
+
+        var error = await failed.Task.WaitAsync(Wait, Ct);
+        Assert.Equal((HttpStatusCode.BadRequest, SyncErrorCodes.InvalidName), (error.Status, error.Code));
+        await Eventually(() => _runtime.Status.PendingUploads == 0);
+    }
+
+    [Fact]
+    public async Task Expired_cursor_lists_again_and_a_missing_space_is_skipped()
+    {
+        var team = _server.AddSpace("Familie");
+        var gone = _server.AddFile("root", "weg.txt");
+        await StartAsync();
+        await _runtime.ListChildrenAsync(_server.RootOf(team), Ct);
+        await Eventually(() => _runtime.Status.State == SyncState.Idle);
+
+        _server.SetMissing(team);
+        _http.Intercept = request => request == "GET changes" ? throw new HttpRequestException("offline") : null;
+        _server.Delete(gone.Id);
+        var added = _server.AddFile("root", "neu.txt");
+        await Eventually(() => _runtime.Status.State == SyncState.Offline);
+        _server.ExpireCursors(SyncIds.PersonalSpace);
+        _http.Intercept = null;
+        _runtime.RequestSync();
+
+        await Eventually(() => _runtime.GetItem(added.Id) is not null && _runtime.GetItem(gone.Id) is null);
+        await Eventually(() => _runtime.Status.State == SyncState.Idle);
+        Assert.False(_runtime.GetSpaceViews().Single(v => v.Space.Id == team).Space.IsAvailable);
+    }
+
+    [Fact]
+    public async Task Revoked_device_signs_out()
+    {
+        await StartAsync();
+
+        _http.Revoke();
+        _runtime.RequestSync();
+
+        await Eventually(() => _runtime.Status.State == SyncState.SignedOut);
+    }
+}
