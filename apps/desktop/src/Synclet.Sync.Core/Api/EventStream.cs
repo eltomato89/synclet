@@ -33,7 +33,7 @@ public sealed record SseEvent(string Name, string Data);
 /// <summary>
 /// Incremental parser of the SSE wire format (UTF-8; LF, CR or CRLF line ends). Comment lines, <c>id:</c> and
 /// unknown fields are ignored, <c>retry:</c> is kept in <see cref="RetryMilliseconds"/>. A line above
-/// <see cref="MaxLineBytes"/> sets <see cref="LineTooLong"/>; the caller drops the connection.
+/// <see cref="MaxLineBytes"/>, or an event whose data lines add up to more, sets <see cref="LineTooLong"/>; the caller drops the connection.
 /// </summary>
 public sealed class SseParser
 {
@@ -66,6 +66,7 @@ public sealed class SseParser
             {
                 _skipLf = b == (byte)'\r';
                 if (EndLine() is { } e) events.Add(e);
+                else if (_data.Length > MaxLineBytes) LineTooLong = true;
             }
             else if (_line.Count >= MaxLineBytes)
             {

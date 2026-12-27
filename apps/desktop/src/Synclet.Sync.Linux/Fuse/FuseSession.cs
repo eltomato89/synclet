@@ -56,7 +56,8 @@ public sealed unsafe class FuseSession : IDisposable
         var dispatcher = new FuseDispatcher(fs, options);
         var handle = GCHandle.Alloc(dispatcher);
 
-        string[] argv = ["synclet", "-o", $"fsname={options.FsName},subtype={options.FsName}"];
+        var name = options.FsName.Replace(@"\", @"\\").Replace(",", @"\,"); // a comma would start another option
+        string[] argv = ["synclet", "-o", $"fsname={name},subtype={name}"];
         var strings = argv.Select(a => Marshal.StringToCoTaskMemUTF8(a)).ToArray();
         var argvPtr = (nint*)NativeMemory.Alloc((nuint)(sizeof(nint) * (argv.Length + 1)));
         try
