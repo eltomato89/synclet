@@ -239,7 +239,7 @@ paths:
     post:
       tags: [devices]
       operationId: registerDevice
-      summary: Register this installation and receive a device token (shown once)
+      summary: Register this installation and receive a device token (shown once). Needs an access token.
       requestBody:
         required: true
         content:
@@ -253,6 +253,11 @@ paths:
               schema: { $ref: '#/components/schemas/DeviceRegistration' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: '`forbidden`: the request was made with a device token.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
     get:
       tags: [devices]
       operationId: listDevices

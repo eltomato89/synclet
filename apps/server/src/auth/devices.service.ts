@@ -39,9 +39,23 @@ export class DevicesService {
     return this.prisma.syncDevice.findMany({ where: { userId, revokedAt: null }, orderBy: { createdAt: 'asc' } });
   }
 
-  async revoke(userId: string, deviceId: string): Promise<void> {
+  /** The device signs itself out: everything it did stays. */
+  async signOut(userId: string, deviceId: string): Promise<void> {
     const res = await this.prisma.syncDevice.updateMany({ where: { id: deviceId, userId, revokedAt: null }, data: { revokedAt: new Date() } });
     if (res.count === 0) throw new SyncError('not_found');
+  }
+
+  /**
+   * Revokes a device from outside (lost or stolen): also ends the share links created or rotated with
+   * its token, which would otherwise keep giving access to whoever had the device.
+   */
+  async revoke(userId: string, deviceId: string): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      const now = new Date();
+      const res = await tx.syncDevice.updateMany({ where: { id: deviceId, userId, revokedAt: null }, data: { revokedAt: now } });
+      if (res.count === 0) throw new SyncError('not_found');
+      await tx.shareLink.updateMany({ where: { deviceId, ownerId: userId, revokedAt: null }, data: { revokedAt: now } });
+    });
   }
 
   /** Returns the device for a raw token, or 'revoked'/null. Touches lastSeenAt at most once per minute. */

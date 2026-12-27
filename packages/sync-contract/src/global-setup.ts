@@ -65,22 +65,25 @@ export default async function setup(project: TestProject) {
   const folderName = `contract-${randomSuffix()}`;
   try {
     // The suite works with its own device token, like a native client. A unique installationId
-    // keeps the registration from revoking any real device of this user.
-    reg = expectStatus(await primary.post('/sync/v1/devices', {
+    // keeps the registration from revoking any real device of this user. Registering needs an access
+    // token; a device token given as SYNCLET_TOKEN is used as it is.
+    if (auth.webToken) reg = expectStatus(await primary.post('/sync/v1/devices', {
       name: `sync-contract ${randomSuffix()}`, platform: 'linux', appVersion: '0.0.0-contract', installationId: `contract-${randomBytes(16).toString('hex')}`,
     }), 201, 'POST /sync/v1/devices').json<{ token: string; device: { id: string } }>();
-    folder = expectStatus(await anon.withToken(reg.token).mkdir('root', folderName), 201, 'create contract folder').json<{ id: string }>();
+    folder = expectStatus(await anon.withToken(reg?.token ?? auth.token).mkdir('root', folderName), 201, 'create contract folder').json<{ id: string }>();
   } catch (e) {
     // Setup failed half-way: no teardown will run, so undo what exists already.
     if (reg) await anon.withToken(reg.token).del('/sync/v1/devices/current').catch(() => undefined);
     if (auth.refresh) await revokeRefresh(anon, auth.refresh).catch(() => undefined);
     throw e;
   }
-  const device = reg;
-  const api = anon.withToken(device.token);
+  const token = reg?.token ?? auth.token;
+  const api = anon.withToken(token);
+  const deviceId = reg?.device.id
+    ?? expectStatus(await api.get('/sync/v1/devices'), 200, 'GET /sync/v1/devices').json<{ id: string; current?: boolean }[]>().find((d) => d.current)!.id;
 
   const context: ContractContext = {
-    baseUrl, token: device.token, deviceId: device.device.id, webToken: auth.webToken, login: auth.login,
+    baseUrl, token, deviceId, webToken: auth.webToken, login: auth.login,
     folderId: folder.id, folderName,
     skipThumbnails: env('SYNCLET_SKIP_THUMBNAILS') === '1' ? 'SYNCLET_SKIP_THUMBNAILS=1 (no derivatives worker running)' : null,
     thumbnailTimeoutMs: Number(env('SYNCLET_THUMBNAIL_TIMEOUT_MS') ?? 60_000),
@@ -111,8 +114,10 @@ export default async function setup(project: TestProject) {
     }
     // End the web session the suite's own login opened (the access token simply expires).
     if (auth.refresh) await revokeRefresh(anon, auth.refresh);
-    const revoke = await api.del('/sync/v1/devices/current');
-    if (revoke.status !== 204) problems.push(`revoke suite device: ${revoke.status} ${revoke.text()}`);
+    if (reg) {
+      const revoke = await api.del('/sync/v1/devices/current');
+      if (revoke.status !== 204) problems.push(`revoke suite device: ${revoke.status} ${revoke.text()}`);
+    }
     if (problems.length) throw new Error(`contract cleanup incomplete:\n${problems.join('\n')}`);
   };
 }

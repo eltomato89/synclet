@@ -141,7 +141,7 @@ handle `403 password_login_disabled` by switching to the browser login.
 
 ### 2.2 Device registration
 
-`POST /sync/v1/devices` (any valid token)
+`POST /sync/v1/devices` (access token; `403 forbidden` with a device token)
 Body `{ "name": "Jens's MacBook", "platform": "ios"|"android"|"macos"|"windows"|"linux"|"web", "appVersion": "1.0.0", "installationId"?: "<string ≤ 128>" }`
 (`name` 1–100, `appVersion` 1–40 characters) → `201 { device: SyncDevice, token: "syd_…", account: SyncAccount }`.
 
@@ -161,7 +161,8 @@ SyncDevice = { id: string /* uuid */, name, platform, appVersion, createdAt: str
 
 - `GET /sync/v1/devices` → `SyncDevice[]` (own, not revoked, oldest first).
 - `DELETE /sync/v1/devices/current` (device token only, else `400 invalid_request`) → `204`. Sign-out.
-- `DELETE /sync/v1/devices/:id` → `204`; `404 not_found` for unknown, revoked, foreign or
+- `DELETE /sync/v1/devices/:id` → `204`, also revokes the share links created or rotated with that
+  device's token (signing out with `current` does not); `404 not_found` for unknown, revoked, foreign or
   malformed ids.
 - `PUT /sync/v1/devices/current/push` `{ "token": "<hex>", "environment": "sandbox"|"production" }`
   → `204`. Accepted and ignored until APNs support arrives (Phase 3); clients may already send it.

@@ -898,7 +898,7 @@
         },
         "device": {
           "title": "{{device}} widerrufen?",
-          "body": "{{device}} synchronisiert nicht mehr mit dem Konto von {{name}}. Dateien, die schon auf dem Gerät liegen, bleiben dort.",
+          "body": "{{device}} synchronisiert nicht mehr mit dem Konto von {{name}}. Auf ihm erstellte Freigabelinks funktionieren nicht mehr. Dateien, die schon auf dem Gerät liegen, bleiben dort.",
           "submit": "Gerät widerrufen",
           "done": "Gerät widerrufen"
         }

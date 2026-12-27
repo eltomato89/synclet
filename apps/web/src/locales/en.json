@@ -898,7 +898,7 @@
         },
         "device": {
           "title": "Revoke {{device}}?",
-          "body": "{{device}} stops syncing with {{name}}'s account. Files already on the device stay there.",
+          "body": "{{device}} stops syncing with {{name}}'s account. Share links created on it stop working. Files already on the device stay there.",
           "submit": "Revoke device",
           "done": "Device revoked"
         }

@@ -24,6 +24,8 @@ export class DevicesController {
   @Post()
   @HttpCode(201)
   async register(@CurrentUser() user: AuthUser, @Body(new ZodPipe(RegisterBody)) body: z.infer<typeof RegisterBody>) {
+    // Otherwise a stolen device token could mint tokens that survive the revocation of its device.
+    if (user.deviceId) throw new SyncError('forbidden', 'device tokens cannot register devices');
     const { device, token } = await this.devices.register(user, body);
     return { device: this.devices.toWire(device), token, account: await this.sync.account(user) };
   }
@@ -37,7 +39,7 @@ export class DevicesController {
   @HttpCode(204)
   async revokeCurrent(@CurrentUser() user: AuthUser) {
     if (!user.deviceId) throw new SyncError('invalid_request', 'not a device token');
-    await this.devices.revoke(user.id, user.deviceId);
+    await this.devices.signOut(user.id, user.deviceId);
   }
 
   @Put('current/push')

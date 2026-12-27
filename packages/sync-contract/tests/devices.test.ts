@@ -8,8 +8,11 @@ const { ctx, api } = contract();
 
 /** Devices registered by this file; whatever a failing test left active is revoked afterwards. */
 const registered: string[] = [];
+const NO_WEB_TOKEN = 'no web access token (SYNCLET_TOKEN is a device token)';
+/** Registering needs an access token. */
+const web = api.withToken(ctx.webToken);
 const register = async (name: string, installationId?: string) => {
-  const res = await api.post('/sync/v1/devices', { name, platform: 'linux', appVersion: '1.2.3', ...(installationId ? { installationId } : {}) });
+  const res = await web.post('/sync/v1/devices', { name, platform: 'linux', appVersion: '1.2.3', ...(installationId ? { installationId } : {}) });
   if (res.status === 201) registered.push(res.json().device.id);
   return res;
 };
@@ -32,7 +35,8 @@ describe('authentication', () => {
 });
 
 describe('devices', () => {
-  it('registers a device: 201 with device, one-time token and account', async () => {
+  it('registers a device: 201 with device, one-time token and account', async (t) => {
+    if (!ctx.webToken) t.skip(NO_WEB_TOKEN);
     const res = await register(`contract ${randomSuffix()}`, `contract-${randomBytes(8).toString('hex')}`);
     expect(res.status).toBe(201);
     const body = res.json();
@@ -51,13 +55,21 @@ describe('devices', () => {
     expect(after.json().code).toBe('device_revoked');
   });
 
-  it('validates the registration body: 400 invalid_request', async () => {
-    const res = await api.post('/sync/v1/devices', { name: 'x', platform: 'amiga', appVersion: '1' });
+  it('refuses a registration with a device token: 403 forbidden', async () => {
+    const res = await api.post('/sync/v1/devices', { name: 'x', platform: 'linux', appVersion: '1' });
+    expect(res.status).toBe(403);
+    expect(res.json().code).toBe('forbidden');
+  });
+
+  it('validates the registration body: 400 invalid_request', async (t) => {
+    if (!ctx.webToken) t.skip(NO_WEB_TOKEN);
+    const res = await web.post('/sync/v1/devices', { name: 'x', platform: 'amiga', appVersion: '1' });
     expect(res.status).toBe(400);
     expect(res.json().code).toBe('invalid_request');
   });
 
-  it('re-registration with the same installationId revokes the older device', async () => {
+  it('re-registration with the same installationId revokes the older device', async (t) => {
+    if (!ctx.webToken) t.skip(NO_WEB_TOKEN);
     const installationId = `contract-${randomBytes(8).toString('hex')}`;
     const first = (await register(`contract ${randomSuffix()}`, installationId)).json();
     const second = (await register(`contract ${randomSuffix()}`, installationId)).json();
@@ -85,7 +97,7 @@ describe('devices', () => {
   });
 
   it('DELETE /devices/current needs a device token (400 with a web token)', async (t) => {
-    if (!ctx.webToken) t.skip('no web access token (SYNCLET_TOKEN is a device token)');
+    if (!ctx.webToken) t.skip(NO_WEB_TOKEN);
     const res = await api.del('/sync/v1/devices/current', { token: ctx.webToken });
     expect(res.status).toBe(400);
     expect(res.json().code).toBe('invalid_request');
