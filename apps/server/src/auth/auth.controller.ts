@@ -28,7 +28,8 @@ export async function replaceRefreshCookie(auth: AuthService, req: FastifyReques
   setRefreshCookie(reply, token, auth.config.secureCookies);
 }
 
-const LoginBody = z.object({ login: z.string().min(1), password: z.string().min(1) });
+// Same bounds as the app login: the login becomes a limiter key and a query parameter, the password argon2 input.
+const LoginBody = z.object({ login: z.string().min(1).max(320), password: z.string().min(1).max(1024) });
 
 @Controller('auth')
 export class AuthController {

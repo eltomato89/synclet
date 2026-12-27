@@ -1,6 +1,8 @@
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
+import { AuthService } from './auth.service';
+import { RateLimits } from './rate-limit';
 
 describe('auth', () => {
   let ctx: TestContext;
@@ -50,6 +52,20 @@ describe('auth', () => {
     // Reusing the rotated token revokes every session of the user.
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt1 } })).statusCode).toBe(401);
     expect((await ctx.app.inject({ method: 'POST', url: '/api/auth/refresh', cookies: { synclet_refresh: rt2 } })).statusCode).toBe(401);
+  });
+
+  it('refuses an oversized login or password before any lookup or limiter entry', async () => {
+    await setup();
+    const verify = jest.spyOn(ctx.app.get(AuthService), 'login');
+    const take = jest.spyOn(ctx.app.get(RateLimits).login, 'take');
+    const big = 'x'.repeat(500_000);
+    for (const payload of [{ login: big, password: 'nope' }, { login: 'jens', password: big }]) {
+      const res = await ctx.app.inject({ method: 'POST', url: '/api/auth/login', payload });
+      expect(res.statusCode).toBe(400);
+      expect(res.json().code).toBe('invalid_request');
+    }
+    expect(verify).not.toHaveBeenCalled();
+    expect(take).not.toHaveBeenCalled();
   });
 
   it('a new login ends the session of the refresh cookie the browser still sent', async () => {

@@ -26,6 +26,21 @@ describe('RateLimiter', () => {
   });
 });
 
+describe('RateLimiter keys', () => {
+  it('stores long keys at a fixed size and still tells them apart', () => {
+    const rl = new RateLimiter({ capacity: 1, refillPerSec: 0.001 });
+    const long = 'x'.repeat(500_000);
+    expect(rl.take(`${long}a`)).toBe(true);
+    expect(rl.take(`${long}a`)).toBe(false);
+    expect(rl.take(`${long}b`)).toBe(true);
+    expect(rl.retryAfterSec(`${long}a`)).toBeGreaterThan(0);
+    const keys = [...(rl as unknown as { buckets: Map<string, unknown> }).buckets.keys()];
+    expect(Math.max(...keys.map((k) => k.length))).toBeLessThanOrEqual(128);
+    rl.reset(`${long}a`);
+    expect(rl.take(`${long}a`)).toBe(true);
+  });
+});
+
 describe('auth hardening', () => {
   let ctx: TestContext;
   let ipSeq = 0;
