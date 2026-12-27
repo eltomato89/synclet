@@ -55,6 +55,8 @@ describe('admin errors', () => {
     expect(userErrorField(lastAdmin)).toBe('role');
     expect(userErrorField(new ApiError(409, 'name_conflict', 'email already in use'))).toBe('email');
     expect(userErrorField(new ApiError(409, 'name_conflict', 'folder is already assigned to a user'))).toBe('username');
+    const exists = new ApiError(409, 'name_conflict', 'folder already exists and was not selected to be adopted');
+    expect([userErrorField(exists), adminErrorKey(exists)]).toEqual(['username', 'admin.errors.folderExists']);
     expect(userErrorField(new ApiError(409, 'name_conflict', 'username or email already in use'))).toBeUndefined();
   });
 });

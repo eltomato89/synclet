@@ -753,6 +753,8 @@
       "userTaken": "Dieser Benutzername oder diese E-Mail-Adresse wird schon verwendet.",
       "folderTaken": "Dieser Ordner gehört bereits einem Benutzer.",
       "folderMissing": "Diesen Ordner gibt es im Datenverzeichnis nicht mehr. Lade die Liste neu und wähle einen anderen.",
+      "folderExists": "Im Datenverzeichnis gibt es bereits einen Ordner mit diesem Namen. Aktiviere „Bestehenden Ordner übernehmen“, um ihn zu verwenden.",
+      "folderNotReal": "Der Eintrag mit diesem Namen im Datenverzeichnis ist kein echter Ordner (sondern eine Datei oder ein Symlink).",
       "usernameInvalid": "Dieser Name ist als Ordnername nicht erlaubt. Er darf nicht mit einem Punkt beginnen und keine Zeichen wie / \\ : * ? @ enthalten.",
       "dataNotWritable": "Der Server kann nicht ins Datenverzeichnis schreiben. Prüfe die Berechtigungen des /data-Volumes.",
       "invalid": "Der Server hat diese Angaben nicht akzeptiert. Prüfe die Felder und versuche es erneut.",

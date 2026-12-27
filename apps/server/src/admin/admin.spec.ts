@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
@@ -152,6 +152,33 @@ describe('admin backend', () => {
     } finally {
       await rm(outside, { recursive: true, force: true });
     }
+  });
+
+  it('never takes over an existing folder without being asked, and never a symlink', async () => {
+    const data = ctx.config.dataRoot;
+    const outside = await mkdtemp(path.join(os.tmpdir(), 'synclet-outside-'));
+    await symlink(outside, path.join(data, 'bob'));
+    await mkdir(path.join(data, 'photos'));
+    await writeFile(path.join(data, 'photos', 'keep.txt'), 'x');
+    await writeFile(path.join(data, 'afile'), 'x');
+    const create = (username: string, extra: object = {}) => call('POST', '/admin/users', adminToken, { username, displayName: username, password: 'another long password', ...extra });
+    try {
+      expect((await create('bob')).statusCode).toBe(400);
+      expect((await create('afile')).statusCode).toBe(400);
+      const existing = await create('photos');
+      expect([existing.statusCode, existing.json().code]).toEqual([409, 'name_conflict']);
+      expect(await ctx.prisma.user.count()).toBe(1);
+      expect((await create('photos', { adoptExistingFolder: true })).statusCode).toBe(201);
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves no folder behind when the user cannot be created', async () => {
+    await mkUser('anna', { email: 'anna@example.com' });
+    const res = await call('POST', '/admin/users', adminToken, { username: 'berta', displayName: 'B', password: 'another long password', email: 'anna@example.com' });
+    expect(res.statusCode).toBe(409);
+    expect(await readdir(ctx.config.dataRoot)).not.toContain('berta');
   });
 
   it('lists and revokes sessions and devices of another user', async () => {

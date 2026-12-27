@@ -1,4 +1,4 @@
-import { stat } from 'node:fs/promises';
+import { mkdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { createTestApp, TestContext } from '../../test/context';
 import { AuthService } from './auth.service';
@@ -25,6 +25,15 @@ describe('auth', () => {
   it('creates (or adopts) the user folder', async () => {
     await setup();
     expect((await stat(path.join(ctx.config.dataRoot, 'jens'))).isDirectory()).toBe(true);
+  });
+
+  it('setup takes over an existing folder but refuses a symlink', async () => {
+    const outside = path.join(ctx.config.metaRoot, 'outside');
+    await mkdir(outside);
+    await symlink(outside, path.join(ctx.config.dataRoot, 'linked'));
+    await mkdir(path.join(ctx.config.dataRoot, 'jens'));
+    expect((await setup({ username: 'linked' })).statusCode).toBe(400);
+    expect((await setup()).statusCode).toBe(201);
   });
 
   it('rejects unsafe usernames', async () => {

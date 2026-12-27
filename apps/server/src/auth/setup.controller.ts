@@ -31,7 +31,7 @@ export class SetupController {
   async setup(@Body(new ZodPipe(SetupBody)) body: z.infer<typeof SetupBody>, @Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply) {
     this.limits.takeIp(ipKey(req.ip), reply);
     if ((await this.prisma.user.count()) > 0) throw new SyncError('setup_done', 'setup already completed');
-    const user = await this.users.create({ ...body, role: 'admin' });
+    const user = await this.users.create({ ...body, role: 'admin', adoptExistingFolder: 'if-present' });
     const { access, refreshToken } = await this.auth.issueLogin(user, req.headers['user-agent']);
     await replaceRefreshCookie(this.auth, req, reply, refreshToken);
     return access;

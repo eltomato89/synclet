@@ -2,7 +2,7 @@ import { HttpException, Inject, Injectable } from '@nestjs/common';
 import type { Prisma, User } from '@prisma/client';
 import type { PublicUser } from '@synclet/shared';
 import * as argon2 from 'argon2';
-import { access, constants, lstat, mkdir, readdir } from 'node:fs/promises';
+import { access, constants, lstat, mkdir, readdir, rmdir } from 'node:fs/promises';
 import { APP_CONFIG, AppConfig } from '../config';
 import { AppEvents } from '../common/events';
 import { isIgnored, validateName } from '../common/names';
@@ -17,8 +17,12 @@ export interface CreateUserInput {
   email?: string | null;
   password: string;
   role: 'admin' | 'user';
-  /** Require the folder to exist already (a real directory, not a symlink) and take it over as the user's root. */
-  adoptExistingFolder?: boolean;
+  /**
+   * true: require the folder to exist already (a real directory, not a symlink) and take it over as
+   * the user's root. 'if-present': take it over or create it (first-run setup). Otherwise the folder
+   * must not exist yet.
+   */
+  adoptExistingFolder?: boolean | 'if-present';
 }
 
 export interface AdminLock { id: string; hasPassword: boolean }
@@ -44,7 +48,7 @@ export class UsersService {
 
   async create(input: CreateUserInput): Promise<User> {
     this.validateUsername(input.username);
-    if (input.adoptExistingFolder) await this.assertAdoptable(input.username);
+    if (input.adoptExistingFolder === true) await this.assertAdoptable(input.username);
     const passwordHash = await argon2.hash(input.password, { type: argon2.argon2id });
     return this.insert(input, { provider: 'local', subject: input.username.toLowerCase(), passwordHash });
   }
@@ -62,22 +66,34 @@ export class UsersService {
     input: Omit<CreateUserInput, 'password'>,
     identity: { provider: string; subject: string; passwordHash: string | null },
   ): Promise<User> {
-    await this.ensureUserRoot(input.username); // before the DB write: a failure must not leave a user without a folder
-    const user = await this.prisma.$transaction(async (tx) => {
-      const exists = await tx.user.findFirst({
-        where: { OR: [{ username: { equals: input.username, mode: 'insensitive' } }, ...(input.email ? [{ email: input.email.toLowerCase() }] : [])] },
+    await this.assertUnused(this.prisma, input); // a clear answer before the folder is looked at
+    // Before the DB write: a failure must not leave a user without a folder.
+    const createdRoot = await this.ensureUserRoot(input.username, !!input.adoptExistingFolder);
+    let user: User;
+    try {
+      user = await this.prisma.$transaction(async (tx) => {
+        await this.assertUnused(tx, input);
+        const created = await tx.user.create({
+          data: { username: input.username, displayName: input.displayName, email: input.email?.toLowerCase() ?? null, role: input.role },
+        });
+        await tx.identity.create({ data: { userId: created.id, ...identity } });
+        await this.spaces.createPersonal(tx, created);
+        await tx.syncScope.create({ data: { spaceId: created.id } });
+        return created;
       });
-      if (exists) throw new SyncError('name_conflict', 'username or email already in use');
-      const created = await tx.user.create({
-        data: { username: input.username, displayName: input.displayName, email: input.email?.toLowerCase() ?? null, role: input.role },
-      });
-      await tx.identity.create({ data: { userId: created.id, ...identity } });
-      await this.spaces.createPersonal(tx, created);
-      await tx.syncScope.create({ data: { spaceId: created.id } });
-      return created;
-    });
+    } catch (e) {
+      if (createdRoot) await this.removeUnusedRoot(input.username);
+      throw e;
+    }
     this.events.emit('user.created', { id: user.id, username: user.username });
     return user;
+  }
+
+  private async assertUnused(db: Prisma.TransactionClient, input: Pick<CreateUserInput, 'username' | 'email'>): Promise<void> {
+    const exists = await db.user.findFirst({
+      where: { OR: [{ username: { equals: input.username, mode: 'insensitive' } }, ...(input.email ? [{ email: input.email.toLowerCase() }] : [])] },
+    });
+    if (exists) throw new SyncError('name_conflict', 'username or email already in use');
   }
 
   /** Top-level directories of the data root that no user owns (candidates for `adoptExistingFolder`). */
@@ -110,17 +126,39 @@ export class UsersService {
     if (taken) throw new SyncError('name_conflict', 'folder is already assigned to a user');
   }
 
-  /** Creates (or adopts) the user's folder and verifies that the data root and the folder are writable. */
-  private async ensureUserRoot(username: string): Promise<void> {
+  /**
+   * Creates the user's folder, or takes over an existing one with `adopt`, and verifies that the data
+   * root and the folder are writable. An existing entry must be a real directory: a symlink would put
+   * the user's whole space outside the data root. Returns true when the folder was created here.
+   */
+  private async ensureUserRoot(username: string, adopt: boolean): Promise<boolean> {
     const root = userRoot(this.config.dataRoot, username);
+    let created = true;
     try {
       await access(this.config.dataRoot, constants.W_OK);
-      await mkdir(root, { recursive: true }); // adopts an existing folder
+      try {
+        await mkdir(root);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+        created = false;
+        if (!(await lstat(root)).isDirectory()) throw new SyncError('invalid_request', 'the entry with this name in the data folder is not a real folder');
+        if (!adopt) throw new SyncError('name_conflict', 'folder already exists and was not selected to be adopted');
+      }
       await access(root, constants.W_OK);
     } catch (e) {
+      if (e instanceof SyncError) throw e;
       const message = `data folder not writable: ${(e as Error).message}`;
       throw new HttpException({ statusCode: 500, message, code: 'invalid_request' }, 500);
     }
+    return created;
+  }
+
+  /** Undo of a folder created for a user that could not be stored (only while empty and unowned). */
+  private async removeUnusedRoot(username: string): Promise<void> {
+    try {
+      const owner = await this.prisma.user.findFirst({ where: { username: { equals: username, mode: 'insensitive' } }, select: { id: true } });
+      if (!owner) await rmdir(userRoot(this.config.dataRoot, username));
+    } catch { /* not empty or database unreachable: an unassigned folder stays */ }
   }
 
   /**
