@@ -10,13 +10,13 @@ A 64-bit Linux machine or NAS (amd64 or arm64) with Docker and Docker Compose. T
 |---|---|---|---|
 | **Processor** | 2 cores | 4 cores | 4 cores |
 | **Memory** | 2 GB | 4 GB | 8 GB |
-| **Disk space**, besides your files | 10 GB | 20 GB | 30 GB |
+| **Disk space** for Synclet itself | about 2.5 GB | about 2.5 GB | about 7 GB |
 
 These are guide values, not hard limits. What they depend on:
 
 - **Memory:** idle, Synclet without Office takes about 250 MB. Creating previews takes the most: with 4K videos and 48-megapixel photos we measured about 1 GB for the whole stack. [`SYNCLET_WORKER_CONCURRENCY=1`](configuration.md) lowers that on small machines.
 - **Office** needs about 4 GB of free memory on top; see [Office](office.md#office-euro-office-editing). Without Office you do not need to plan for it.
-- **Disk space:** the images take about 2.5 GB, with Office about 5 GB more, and during an update the old and new ones exist side by side. The database takes 1 to 2 GB for 500,000 files. Previews, the trash and file versions are in `SYNCLET_META` and grow with your files; if you delete or change many large files, plan more.
+- **Disk space:** the table shows what the installed images take. Your files come on top, and a little for what Synclet keeps about them: previews, the trash, optional file versions (all in `SYNCLET_META`) and the database (1 to 2 GB for 500,000 files). During an update the old and new images exist side by side; `docker image prune -a` removes all images that no container uses, also those of other apps.
 
 ## Updating
 
