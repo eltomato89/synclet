@@ -101,11 +101,14 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
 
     /// <summary>
     /// Finishes <paramref name="request"/> as <paramref name="item"/> (stored in the mirror and reported to the host
-    /// first, as the runtime does), optionally with a conflict copy that is reported as a new remote item.
+    /// first, as the runtime does), optionally with a conflict copy that is reported as a new remote item. With
+    /// <paramref name="superseded"/> a newer request of the key is queued: no reload is asked for after a conflict, and
+    /// the key stays queued. <paramref name="uploadedMtime"/>: the file's time (UTC ticks) when it was uploaded.
     /// </summary>
-    public void Complete(UploadRequest request, ItemRecord item, ItemRecord? conflictCopy = null)
+    public void Complete(UploadRequest request, ItemRecord item, ItemRecord? conflictCopy = null, bool superseded = false,
+        long? uploadedMtime = null)
     {
-        Queued.Remove(request.Key);
+        if (!superseded) Queued.Remove(request.Key);
         var changes = new List<ItemChange>();
         changes.Add(new ItemChange(view.Items.GetValueOrDefault(item.Id), item));
         view.Items[item.Id] = item;
@@ -116,7 +119,10 @@ public sealed class FakeAccountActions(FakeAccountView view) : IAccountActions
         }
         Host?.OnRemoteChanged(changes);
         UploadCompleted?.Invoke(new UploadResult(request, ToSync(item), conflictCopy is null ? null : ToSync(conflictCopy),
-            conflictCopy is null ? null : item.Id));
+            conflictCopy is null || superseded ? null : item.Id)
+        {
+            LocalModifiedAt = uploadedMtime is { } ticks ? new DateTimeOffset(ticks, TimeSpan.Zero) : null,
+        });
     }
 
     /// <summary>The queue gives <paramref name="request"/> up (synchronously, as the runtime does) and drops its key.</summary>

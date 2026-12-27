@@ -27,7 +27,14 @@ public sealed record UploadRequest(string Key, string? ItemId, string? ParentId,
 /// must still check that the local file is unchanged (mtime and size against what was uploaded): a save after this
 /// result was built is not covered by that check.
 /// </summary>
-public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem? ConflictCopy, string? ServerVersionOf);
+public sealed record UploadResult(UploadRequest Request, SyncItem Item, SyncItem? ConflictCopy, string? ServerVersionOf)
+{
+    /// <summary>
+    /// The local file's modification time when the attempt read it: tells which save was uploaded when several of the
+    /// same key are known. Null: not known.
+    /// </summary>
+    public DateTimeOffset? LocalModifiedAt { get; init; }
+}
 
 /// <summary>
 /// A running upload attempt: <see cref="BytesSent"/> of <see cref="BytesTotal"/> sent by the current request (a
@@ -477,14 +484,18 @@ public sealed class UploadQueue
         // one is only hashed when its content must be compared.
         if (length <= SyncApiClient.DirectUploadLimit) await local.HashAsync(ct).ConfigureAwait(false);
         tracker.Begin(length);
+        return await SendAsync(row, request, local, ct).ConfigureAwait(false) with { LocalModifiedAt = mtime };
+    }
 
+    private async Task<UploadResult> SendAsync(UploadRow row, UploadRequest request, Local local, CancellationToken ct)
+    {
         if (row.ItemId is null)
             return new UploadResult(request, await UploadNewAsync(local, row.ParentId!, row.Name!, row, ct)
                 .ConfigureAwait(false), null, null);
 
         // Touched, but the same content, time and base as the server's version (e.g. Windows only lost its in-sync mark).
         if (_db.GetItem(row.ItemId) is { } known && known.ContentEtag == row.BaseEtag
-            && known.ModifiedAt.ToUnixTimeMilliseconds() == mtime.ToUnixTimeMilliseconds()
+            && known.ModifiedAt.ToUnixTimeMilliseconds() == local.ModifiedAt.ToUnixTimeMilliseconds()
             && await local.MatchesAsync(known, ct).ConfigureAwait(false)
             && await GetOrNullAsync(row.ItemId, ct).ConfigureAwait(false) is { } same && same.ContentEtag == row.BaseEtag)
             return new UploadResult(request, same, null, null);
@@ -492,7 +503,7 @@ public sealed class UploadQueue
         SyncItem? server;
         try
         {
-            var item = await _api.ReplaceContentAsync(row.ItemId, row.BaseEtag!, local.Rewound(), length, mtime, local.Progress, ct)
+            var item = await _api.ReplaceContentAsync(row.ItemId, row.BaseEtag!, local.Rewound(), local.Length, local.ModifiedAt, local.Progress, ct)
                 .ConfigureAwait(false);
             return new UploadResult(request, item, null, null);
         }
