@@ -1669,6 +1669,60 @@ public sealed class LocalChangeProcessorTests : IDisposable
             UnsyncedFiles.List(_fs, _state));
     }
 
+    // ----- names that differ from the stored ones in case (NTFS does not tell them apart) -----
+
+    [Fact]
+    public void Policy_protects_items_whose_name_differs_in_case()
+    {
+        _view.Spaces.Add(Space("team", TeamRoot, "Übersicht", canWrite: false));
+        Add(Folder("d1", TeamRoot, "Pläne") with { SpaceId = "team" });
+        Add(File("f1", "d1", "a.txt") with { SpaceId = "team" });
+        Add(File("f2", Root, "b.txt"));
+        Start();
+        Open(TeamRoot);
+        Open("d1");
+        var policy = new LocalPolicy(_state, _view);
+
+        Assert.Equal(LocalProblemCodes.SpaceFolder, policy.CanDelete("übersicht").Reason);
+        Assert.Equal(LocalProblemCodes.SpaceFolder, policy.CanRename("ÜBERSICHT", "Übersicht/x").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanDelete("übersicht/PLÄNE/A.txt").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanRename("Übersicht/pläne/a.txt", $"{Top}/a.txt").Reason);
+        Assert.Equal(LocalProblemCodes.ReadOnly, policy.CanWrite("übersicht/neu.txt").Reason);
+        Assert.True(policy.CanWrite($"{Top.ToUpperInvariant()}/neu.txt").Allowed);
+        Assert.True(policy.CanDelete($"{Top.ToUpperInvariant()}/B.TXT").Allowed);
+        Assert.True(policy.CanDelete("Übersicht/Pläne/c.txt").Allowed); // not tracked
+    }
+
+    [Fact]
+    public void Entry_with_exactly_the_path_wins_over_one_that_differs_in_case()
+    {
+        var a = new StateEntry("Docs/a.txt", "f1", "a.txt", "a.txt", false, 1, 1, 1, false);
+        _state.Upsert(a);
+        _state.Upsert(a with { Path = "Docs/A.txt", ItemId = "f2", LocalName = "A.txt" });
+
+        Assert.Equal("f1", _state.Find("Docs/a.txt")!.ItemId);
+        Assert.Equal("f2", _state.Find("Docs/A.txt")!.ItemId);
+        Assert.Null(_state.Get("docs/a.txt")); // stored paths stay case-sensitive
+        Assert.NotNull(_state.Find("docs/a.txt"));
+        Assert.Null(_state.Find("docs/b.txt"));
+        Assert.Null(_state.Find("docs"));
+    }
+
+    [Fact]
+    public void Synced_file_whose_name_differs_in_case_is_not_unsynced()
+    {
+        Add(File("f1", Root, "Straße.txt"));
+        Start();
+        _fs.ReadText($"{Top}/Straße.txt"); // downloaded
+        _fs.UserRename($"{Top}/Straße.txt", $"{Top}/STRAßE.txt");
+        var node = _fs.Find($"{Top}/STRAßE.txt")!;
+        node.InSync = true;
+
+        Assert.Empty(UnsyncedFiles.List(_fs, _state));
+        node.InSync = false;
+        Assert.Equal([$"{Top}/STRAßE.txt"], UnsyncedFiles.List(_fs, _state));
+    }
+
     // ----- conflicts -----
 
     [Fact]

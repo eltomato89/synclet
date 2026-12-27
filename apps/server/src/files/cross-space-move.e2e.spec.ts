@@ -1,9 +1,10 @@
 import { mkdir, readdir, readFile, rename, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { createTestApp, createTestSpace, createTestUser, TestContext } from '../../test/context';
+import { createTestApp, createTestSpace, createTestUser, personalSpace, TestContext } from '../../test/context';
 import type { IndexSpace, IndexUser } from '../common/types';
 import { AuthService } from '../auth/auth.service';
 import { IndexerService } from '../indexer/indexer.service';
+import { ItemStore } from '../journal/item-store';
 import { FilesService } from './files.service';
 import * as fsOps from './fs-ops';
 
@@ -58,6 +59,29 @@ describe('moving items between spaces (PATCH parentId in another space)', () => 
     expect(await readFile(path.join(home(), 'Docs2', 'a.txt'), 'utf8')).toBe('aaa');
     expect(await exists(path.join(team.rootPath, 'Docs'))).toBe(false);
     expect((await api('GET', `/items/r_${team.id}/children`)).json().items).toEqual([]);
+  });
+
+  it.each(['same file system', 'other file system'])('moves a folder with many files without a query per file (%s)', async (how) => {
+    const files = ctx.app.get(FilesService);
+    const store = ctx.app.get(ItemStore);
+    await mkdir(path.join(home(), 'Big', 'Sub'), { recursive: true });
+    for (let i = 0; i < 1200; i++) await writeFile(path.join(home(), 'Big', i % 2 ? 'Sub' : '', `f${i}.txt`), String(i));
+    await ctx.app.get(IndexerService).fullScan(personalSpace(ctx, alice));
+    const big = await ctx.prisma.item.findFirstOrThrow({ where: { path: 'Big' } });
+    if (how === 'other file system') files.moveOps.moveNoReplace = async () => { throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' }); };
+    const siblings = jest.spyOn(store, 'sameKeySiblings');
+
+    const moved = await api('PATCH', `/items/d_${big.id}`, { payload: { parentId: `r_${team.id}` } });
+    expect(moved.statusCode).toBe(200);
+    expect(siblings.mock.calls.length).toBeLessThan(5);
+    const rows = await ctx.prisma.item.findMany({ where: { spaceId: team.id, deletedAt: null } });
+    expect(rows).toHaveLength(1202);
+    for (const r of rows) {
+      const st = await fsOps.statEntry(path.join(team.rootPath, r.path));
+      expect([r.ino, r.dev, r.mtime.getTime()]).toEqual([st.ino, st.dev, st.mtime.getTime()]);
+    }
+    expect(await ctx.prisma.fileChange.count({ where: { scopeId: team.id, op: 'upsert' } })).toBe(1202);
+    expect((await api('GET', `/items/d_${big.id}`)).json()).toEqual(moved.json()); // the answer is what was stored
   });
 
   it('a file moved across spaces keeps its versions', async () => {

@@ -65,8 +65,9 @@ actor ThumbnailCache {
         return data.flatMap { remember($0, as: state) }
     }
 
-    /// Removes every stored thumbnail (settings "Clear Cache").
+    /// Removes every stored thumbnail (settings "Clear Cache", sign-out); what is still loading is not stored.
     func clear() {
+        for task in inFlight.values { task.cancel() }
         memory.removeAllObjects()
         validated.removeAll()
         missing.removeAll()
@@ -79,7 +80,9 @@ actor ThumbnailCache {
         let storedData = stored(key)
         let etag = storedData == nil ? nil : storedETag(key)
         do {
-            if let thumbnail = try await api.thumbnail(itemID: item.id, size: Self.size, ifNoneMatch: etag) {
+            let answer = try await api.thumbnail(itemID: item.id, size: Self.size, ifNoneMatch: etag)
+            guard !Task.isCancelled else { return nil }
+            if let thumbnail = answer {
                 write(thumbnail, key: key)
                 validated.insert(state)
                 missing[state] = nil
@@ -92,6 +95,7 @@ actor ThumbnailCache {
             touch(key)
             return storedData
         } catch {
+            guard !Task.isCancelled else { return nil }
             Self.log.debug("thumbnail \(item.id, privacy: .public) failed: \(String(describing: error), privacy: .public)")
             if storedData != nil { touch(key) }
             return storedData
