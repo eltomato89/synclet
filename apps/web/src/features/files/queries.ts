@@ -65,6 +65,7 @@ export function useSubfolders(folderId: string, enabled: boolean) {
     queryFn: async () => (await fetchAllChildren(folderId)).filter((i) => i.type === 'folder'),
     enabled,
     staleTime: 0,
+    retry,
   });
 }
 

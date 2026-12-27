@@ -47,3 +47,20 @@ it('with several items: title with the count, selected folders are no targets', 
   expect(await screen.findByRole('treeitem', { name: 'Docs' })).toBeDisabled();
   expect(screen.getByRole('treeitem', { name: 'Other' })).toBeEnabled();
 });
+
+it('says that the subfolders could not be loaded, and loads them on retry', async () => {
+  let down = true;
+  vi.mocked(apiMod.api).mockImplementation(async (path: string) => {
+    if (path === '/sync/v1/account') return { canWrite: true, spaces: SPACES };
+    if (down) throw new apiMod.ApiError(503, 'space_unavailable', 'x');
+    return { items: [syncItem({ id: 'd_1', name: 'Docs', type: 'folder', kind: 'folder' })], nextPageToken: null, cursor: '1' };
+  });
+  const { wrapper: W } = testQueryClient();
+  render(<W><MoveDialog open onOpenChange={() => {}} items={[syncItem({ id: 'f_1', name: 'a.txt' })]} expandedIds={[]} onMove={vi.fn(async () => {})} /></W>);
+  const retry = await screen.findByRole('button', { name: 'Try again' });
+  expect(screen.getByText("Couldn't load the subfolders.")).toBeInTheDocument();
+  expect(screen.queryByText('No subfolders')).toBeNull();
+  down = false;
+  fireEvent.click(retry);
+  expect(await screen.findByRole('treeitem', { name: 'Docs' })).toBeInTheDocument();
+});

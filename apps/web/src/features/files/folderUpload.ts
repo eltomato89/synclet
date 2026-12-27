@@ -45,45 +45,56 @@ export async function readAllEntries(reader: FileSystemDirectoryReader): Promise
 const isDir = (e: FileSystemEntry): e is FileSystemDirectoryEntry => e.isDirectory;
 const isFile = (e: FileSystemEntry): e is FileSystemFileEntry => e.isFile;
 
-/** Walks dropped entries (from `DataTransferItem.webkitGetAsEntry`) recursively. */
+/** Directories and files read from the drop at once, over the whole tree. */
 const READ_PARALLEL = 8;
+
+/** A dropped entry; `children` / `file` are filled in when it has been read. */
+interface ReadNode { entry: FileSystemEntry; path: string; children?: ReadNode[]; file?: File }
 
 /**
  * Walks dropped entries (from `DataTransferItem.webkitGetAsEntry`) recursively, reading up to
- * {@link READ_PARALLEL} siblings at a time; the result keeps the drop's order. A file or folder
+ * {@link READ_PARALLEL} of them at a time; the result keeps the drop's order. A file or folder
  * that cannot be read (permissions, vanished) is counted in `unreadable` and left out.
+ * `walk: false` lists the dropped folders without reading them.
  */
-export async function pickedFromEntries(entries: FileSystemEntry[]): Promise<Picked> {
+export async function pickedFromEntries(entries: FileSystemEntry[], { walk = true }: { walk?: boolean } = {}): Promise<Picked> {
+  const nodes = (list: FileSystemEntry[], prefix: string): ReadNode[] => list.map((entry) => ({ entry, path: prefix + entry.name }));
+  const roots = nodes(entries, '');
   let unreadable = 0;
-  async function walk(entry: FileSystemEntry, prefix: string): Promise<Picked> {
-    const path = prefix + entry.name;
-    try {
-      if (isDir(entry)) {
-        const children = await readAllEntries(entry.createReader());
-        return merge([{ files: [], folders: [path] }, ...await walkAll(children, `${path}/`)]);
-      }
-      if (isFile(entry)) {
-        const file = await new Promise<File>((ok, fail) => entry.file(ok, fail));
-        return { files: [{ path, file }], folders: [] };
-      }
-    } catch {
-      unreadable++;
-    }
-    return { files: [], folders: [] };
-  }
-  async function walkAll(list: FileSystemEntry[], prefix: string): Promise<Picked[]> {
-    const out: Picked[] = [];
-    for (let i = 0; i < list.length; i += READ_PARALLEL) {
-      out.push(...await Promise.all(list.slice(i, i + READ_PARALLEL).map((e) => walk(e, prefix))));
-    }
-    return out;
-  }
-  const picked = merge(await walkAll(entries, ''));
-  return { ...picked, unreadable };
-}
 
-function merge(parts: Picked[]): Picked {
-  return { files: parts.flatMap((p) => p.files), folders: parts.flatMap((p) => p.folders) };
+  async function read(node: ReadNode): Promise<ReadNode[]> {
+    const { entry } = node;
+    if (isDir(entry)) node.children = walk ? nodes(await readAllEntries(entry.createReader()), `${node.path}/`) : [];
+    else if (isFile(entry)) node.file = await new Promise<File>((ok, fail) => entry.file(ok, fail));
+    return node.children ?? [];
+  }
+
+  // One queue for the whole tree, so the limit does not multiply with every level.
+  const queue = [...roots];
+  await new Promise<void>((done) => {
+    let next = 0;
+    let active = 0;
+    const pump = () => {
+      while (active < READ_PARALLEL && next < queue.length) {
+        active++;
+        void read(queue[next++])
+          .then((children) => { for (const c of children) queue.push(c); }, () => { unreadable++; })
+          .then(() => { active--; pump(); });
+      }
+      if (active === 0) done();
+    };
+    pump();
+  });
+
+  const picked = { files: [] as Picked['files'], folders: [] as string[], unreadable };
+  const collect = (list: ReadNode[]) => {
+    for (const { path, file, children } of list) {
+      if (file) picked.files.push({ path, file });
+      if (children) { picked.folders.push(path); collect(children); }
+    }
+  };
+  collect(roots);
+  return picked;
 }
 
 /**
@@ -102,13 +113,7 @@ export function pickedFromDataTransfer(dt: DataTransfer, { walk = true }: { walk
       if (entry) entries.push(entry);
       else { const f = it.getAsFile(); if (f) loose.push(f); }
     }
-    if (!walk) {
-      return Promise.all(entries.filter(isFile).map((e) => new Promise<File>((ok, fail) => e.file(ok, fail)))).then((files) => ({
-        files: [...files, ...loose].map((file) => ({ path: file.name, file })),
-        folders: entries.filter(isDir).map((e) => e.name),
-      }));
-    }
-    return pickedFromEntries(entries).then((p) => ({ ...p, files: [...p.files, ...loose.map((file) => ({ path: file.name, file }))] }));
+    return pickedFromEntries(entries, { walk }).then((p) => ({ ...p, files: [...p.files, ...loose.map((file) => ({ path: file.name, file }))] }));
   }
   return Promise.resolve({ files: Array.from(dt.files).map((file) => ({ path: file.name, file })), folders: [] });
 }
