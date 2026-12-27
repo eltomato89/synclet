@@ -1,6 +1,7 @@
-import { copyFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, open, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import sharp from 'sharp';
 import { itIfTool } from '../../test/tools';
 import { AppConfig, loadConfig } from '../config';
@@ -78,6 +79,27 @@ describe('Thumbnailer', () => {
   it('an SVG disguised as .png is still rasterized from memory', async () => {
     const r = await run('script.svg', 'disguised.png');
     expect(r).toMatchObject({ status: 'done', meta: { format: 'svg' } });
+  });
+
+  it('a gzipped SVG disguised as .png is refused before libvips sees it', async () => {
+    const abs = path.join(data, 'zipped.png');
+    await writeFile(abs, gzipSync(await readFile(path.join(FIXTURES, 'script.svg'))));
+    await expect(thumbs.generateThumb({ sha: SHA }, { abs, name: 'zipped.png', size: 0n })).rejects.toThrow(new BadInputError('gzip data is not an image'));
+  });
+
+  it('reads the whole SVG when the file system returns it in pieces', async () => {
+    const fh = await open(path.join(FIXTURES, 'script.svg'));
+    const proto = Object.getPrototypeOf(fh) as { read(...a: unknown[]): Promise<unknown> };
+    await fh.close();
+    const real = proto.read;
+    const read = jest.spyOn(proto, 'read').mockImplementation(function (this: unknown, buf: unknown, off: unknown, len: unknown, pos: unknown) {
+      return real.call(this, buf, off, Math.min(len as number, 16), pos);
+    });
+    try {
+      expect(await run('script.svg', 'disguised.png')).toMatchObject({ status: 'done', meta: { format: 'svg' } });
+    } finally {
+      read.mockRestore();
+    }
   });
 
   itIfTool('heif-convert', 'heic via heif-convert', async () => {

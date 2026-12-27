@@ -51,6 +51,7 @@ export class ShareQuotas {
   private window(shareId: string, now: number) {
     let w = this.uploads.get(shareId);
     if (!w || now - w.since >= DAY_MS) {
+      for (const [id, old] of this.uploads) if (now - old.since >= DAY_MS) this.uploads.delete(id);
       w = { since: now, bytes: 0 };
       this.uploads.set(shareId, w);
     }

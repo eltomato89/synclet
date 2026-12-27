@@ -144,6 +144,16 @@ describe('ShareQuotas', () => {
     expect(new ShareBusyError().status).toBe(503);
   });
 
+  it('forgets the upload counters of past days', () => {
+    const q = new ShareQuotas();
+    const counters = (q as unknown as { uploads: Map<string, unknown> }).uploads;
+    const now = Date.now();
+    q.uploadRemaining('a', now);
+    q.uploadRemaining('b', now + 20 * 3600 * 1000);
+    q.uploadRemaining('c', now + 25 * 3600 * 1000);
+    expect([...counters.keys()]).toEqual(['b', 'c']);
+  });
+
   it('meters upload bytes per share within 24 h', async () => {
     const q = new ShareQuotas();
     q.uploadBytesPerDay = 5;
