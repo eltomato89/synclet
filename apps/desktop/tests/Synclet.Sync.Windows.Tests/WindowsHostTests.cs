@@ -463,6 +463,23 @@ public sealed class WindowsHostTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Sign_out_rescues_files_with_scratch_names()
+    {
+        RequireWindows();
+        await StartAsync();
+        Reader.List(Local(Personal));
+        Directory.CreateDirectory(Local(Personal, "backup~"));
+        string[] names = ["20261130", "notes~", "DEADBEEF.tmp", Path.Combine("backup~", "a.txt")];
+        foreach (var name in names) await File.WriteAllTextAsync(Local(Personal, name), "mine", Ct);
+        var rescue = Path.Combine(_dir, "rescue");
+
+        var outcome = await _host!.SignOutAsync(rescue);
+
+        Assert.True(outcome.RootDeleted, outcome.Reason);
+        foreach (var name in names) Assert.Equal("mine", await File.ReadAllTextAsync(Path.Combine(rescue, Personal, name), Ct));
+    }
+
+    [Fact]
     public async Task Sign_out_without_rescue_folder_keeps_unsynced_files()
     {
         RequireWindows();

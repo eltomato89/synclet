@@ -24,7 +24,8 @@ namespace Synclet.Sync.Placeholders;
 /// New folders → <c>CreateFolderAsync</c>, then their content (recursively).</item>
 /// <item>Tracked files whose mtime or size differ → upload with <c>BaseEtag = "v&lt;synced version&gt;"</c>.</item>
 /// </list>
-/// <see cref="IgnoreRules"/> names are never uploaded. What <see cref="Policy"/> forbids is undone (renames moved
+/// <see cref="IgnoreRules"/> names are never uploaded, except scratch names a user may give
+/// (<see cref="IgnoreRules.IsScratchName"/>) once the item stayed unchanged for <see cref="ScratchLimit"/>. What <see cref="Policy"/> forbids is undone (renames moved
 /// back, deleted items restored) or stays local; both are reported through <see cref="Problem"/>. Events for paths
 /// the sync itself changed (<see cref="PlaceholderEngine.Echoes"/>) are dropped. An upload that ended in a conflict
 /// (its content became a conflict copy, which arrives as a remote change) reloads the server version into the file.
@@ -72,6 +73,12 @@ public sealed class LocalChangeProcessor : IDisposable
     public static readonly TimeSpan QueuedPoll = TimeSpan.FromSeconds(5);
     public static readonly TimeSpan QueuedPollMax = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// How long a new item with a scratch name (<see cref="IgnoreRules.IsScratchName"/>) must stay unchanged before it
+    /// counts as the user's and is uploaded.
+    /// </summary>
+    public static readonly TimeSpan ScratchLimit = TimeSpan.FromSeconds(60);
+
     private const int Key = 0; // one debounce key: a round evaluates every pending path together
 
     private readonly ILocalFileSystem _fs;
@@ -102,6 +109,8 @@ public sealed class LocalChangeProcessor : IDisposable
     /// <summary>Tracked paths renamed to a scratch name → when that was first seen (bounded by <see cref="PendingReplaceLimit"/>).</summary>
     private readonly Dictionary<string, DateTimeOffset> _pendingReplace = new(StringComparer.Ordinal);
     private readonly HashSet<string> _reportedHolds = new(StringComparer.Ordinal);
+    /// <summary>New items with a scratch name → their last state and since when they have it (<see cref="ScratchLimit"/>).</summary>
+    private readonly Dictionary<string, (long Mtime, long Size, DateTimeOffset Since, bool Settled)> _scratch = new(StringComparer.Ordinal);
     /// <summary>Keys of new-file requests no longer in the queue whose completion may still be on its way (one round).</summary>
     private readonly HashSet<string> _suspect = new(StringComparer.Ordinal);
     /// <summary>Keys of requests forgotten because their file moved where it may not sync → where it went.</summary>
@@ -538,6 +547,14 @@ public sealed class LocalChangeProcessor : IDisposable
     /// </summary>
     private void Requeue(string from, string to, Round round)
     {
+        // So do new items waiting to prove they are no scratch items.
+        foreach (var path in _scratch.Keys.Where(p => RelPath.IsSameOrDescendant(p, from)).ToList())
+        {
+            var now = RelPath.Rebase(path, from, to);
+            _scratch.Remove(path, out var known);
+            _scratch[now] = known;
+            round.Touched.Add(now);
+        }
         // Failed adoptions follow their file; a renamed or moved file itself keeps its new name and place.
         foreach (var a in _adoptions.Values.Where(a => RelPath.IsSameOrDescendant(a.Path, from)).ToList())
         {
@@ -737,7 +754,7 @@ public sealed class LocalChangeProcessor : IDisposable
     private async Task CreatesAsync(Round round)
     {
         var initial = _engine.Locked(() => round.Touched
-            .Where(p => p.Length > 0 && !IsHeld(p, round) && NewLocal(p) is not null)
+            .Where(p => p.Length > 0 && !IsHeld(p, round) && NewLocal(p, round) is not null)
             .OrderBy(Depth).ThenBy(p => p, StringComparer.Ordinal).ToList());
         foreach (var path in initial) round.Creates.Enqueue(path);
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -749,7 +766,7 @@ public sealed class LocalChangeProcessor : IDisposable
     private async Task CreateAsync(string path, Round round)
     {
         if (IsHeld(path, round) || _adoptions.ContainsKey(path)) return; // uploaded already, its adoption is retried
-        var local = _engine.Locked(() => NewLocal(path));
+        var local = _engine.Locked(() => NewLocal(path, round));
         if (local is null) return;
         var decision = Policy.CanWrite(path);
         if (!decision.Allowed)
@@ -785,7 +802,8 @@ public sealed class LocalChangeProcessor : IDisposable
         var (entry, local) = _engine.Locked(() => (_state.Get(path), _fs.GetEntry(path)));
         if (entry is { ItemId: { } id }) return entry.IsFolder ? (id, false) : (null, false);
         if (_adoptions.ContainsKey(path)) return (null, true); // created already; its content follows its adoption
-        if (local is not { IsFolder: true } || IsExcluded(path, isFolder: true)) return (null, false);
+        if (local is not { IsFolder: true } || (IsExcluded(path, isFolder: true) && !IsSettledScratch(path, local, round)))
+            return (null, false);
         var decision = Policy.CanWrite(path);
         if (!decision.Allowed)
         {
@@ -822,16 +840,37 @@ public sealed class LocalChangeProcessor : IDisposable
     }
 
     /// <summary>The disk entry of <paramref name="path"/> when it is a new local item to upload (call under the engine lock).</summary>
-    private FileEntry? NewLocal(string path)
+    private FileEntry? NewLocal(string path, Round round)
     {
-        if (_state.Get(path) is { ItemId: not null }) return null;
-        if (_fs.GetEntry(path) is not { } local || IsExcluded(path, local.IsFolder)) return null;
+        if (_state.Get(path) is { ItemId: not null } || _fs.GetEntry(path) is not { } local)
+        {
+            _scratch.Remove(path);
+            return null;
+        }
+        if (IsExcluded(path, local.IsFolder) && !IsSettledScratch(path, local, round)) return null;
         // The same item under a name that differs in case (the file system does not tell them apart).
         var name = RelPath.Name(path);
         if (_state.Get(path) is null && _state.Children(RelPath.Parent(path)).Any(e =>
                 e.ItemId is not null && e.Path != path && string.Equals(e.LocalName, name, StringComparison.OrdinalIgnoreCase)))
             return null;
         return local;
+    }
+
+    /// <summary>
+    /// A new item with a scratch name a user may give: a program's scratch file goes away within a save, what stays
+    /// unchanged for <see cref="ScratchLimit"/> is the user's. Until then it is checked again later.
+    /// </summary>
+    private bool IsSettledScratch(string path, FileEntry local, Round round)
+    {
+        if (!IgnoreRules.IsScratchName(RelPath.Name(path), local.IsFolder) || path.Split('/').Any(IgnoreRules.IsIgnored)) return false;
+        if (!_scratch.TryGetValue(path, out var known) || known.Mtime != local.ModifiedTicksUtc || known.Size != local.Size)
+            known = (local.ModifiedTicksUtc, local.Size, round.Now, false);
+        known.Settled = round.Now - known.Since >= ScratchLimit;
+        _scratch[path] = known;
+        if (known.Settled) return true;
+        _recheck.Add(path);
+        round.Wake(known.Since + ScratchLimit);
+        return false;
     }
 
     // ----- 4. changed files -----
@@ -872,7 +911,8 @@ public sealed class LocalChangeProcessor : IDisposable
 
     private void Upload(string path, FileEntry local, string? itemId, string? parentId, string? baseEtag, Round round)
     {
-        if (itemId is null && IsExcluded(path, isFolder: false)) return; // scratch files never become items
+        if (itemId is null && IsExcluded(path, isFolder: false)
+            && !(_scratch.TryGetValue(path, out var scratch) && scratch.Settled)) return; // scratch files never become items
         if (itemId is null && _adoptions.ContainsKey(path)) return; // uploaded already, its adoption is retried
         var latest = _uploads.LastOrDefault(u => u.CurrentPath == path);
         var key = latest?.Request.Key ?? path; // a file keeps its key while it waits (see Requeue)

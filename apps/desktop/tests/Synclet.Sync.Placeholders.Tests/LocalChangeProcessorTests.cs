@@ -1344,6 +1344,99 @@ public sealed class LocalChangeProcessorTests : IDisposable
         Assert.Empty(_problems);
     }
 
+    [Theory]
+    [InlineData("20261130")]
+    [InlineData("DEADBEEF.tmp")]
+    [InlineData("notes~")]
+    [InlineData("lu12ab.tmp")]
+    public async Task New_file_with_a_scratch_name_is_uploaded_once_it_stays_unchanged_for_60s(string name)
+    {
+        Start();
+        var path = $"{Top}/{name}";
+        Write(path, "Notiz");
+        await Settle(50);
+        Assert.Empty(_actions.Calls); // could be a save in progress
+        Write(path, "Notiz, länger", LocalChangeKind.Changed);
+        await Settle(50);
+        Assert.Empty(_actions.Calls); // written meanwhile: waits anew
+
+        await Settle(20);
+        Assert.Equal([$"Upload {path}"], _actions.Calls);
+        _actions.Complete(_actions.Uploads.Single(), File("u1", Root, name, size: _fs.Find(path)!.Size));
+        await Settle(130);
+
+        Assert.Equal("u1", _fs.Find(path)!.PlaceholderId);
+        Assert.Single(_actions.Calls);
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Scratch_file_that_goes_away_is_never_uploaded()
+    {
+        Start();
+        Write($"{Top}/A1B2C3D4", "halb");
+        await Settle(10);
+        Delete($"{Top}/A1B2C3D4");
+        await Settle(120);
+
+        Assert.Empty(_actions.Calls);
+        Assert.Empty(_problems);
+    }
+
+    [Fact]
+    public async Task Files_that_only_programs_name_are_never_uploaded()
+    {
+        Start();
+        foreach (var name in new[] { "~WRD0000.tmp", ".goutputstream-XY12", "~$a.docx", "Thumbs.db" }) Write($"{Top}/{name}", "x");
+        await Settle(120);
+
+        Assert.Empty(_actions.Calls);
+    }
+
+    [Fact]
+    public async Task Folder_with_a_backup_name_is_uploaded_with_its_content()
+    {
+        Start();
+        _fs.UserCreateFolder($"{Top}/backup~");
+        _processor.Add(new LocalChange(LocalChangeKind.Created, $"{Top}/backup~"));
+        Write($"{Top}/backup~/a.txt", "x");
+        await Settle(70);
+
+        Assert.Equal([$"CreateFolder {Root} backup~", $"Upload {Top}/backup~/a.txt"], _actions.Calls);
+    }
+
+    [Fact]
+    public async Task Scratch_name_in_a_renamed_folder_is_uploaded_from_its_new_place()
+    {
+        Add(Folder("d1", Root, "A"));
+        Start();
+        Open("d1");
+        Write($"{Top}/A/20261130", "Notiz");
+        await Settle(10);
+
+        Rename($"{Top}/A", $"{Top}/B");
+        await Settle(70);
+
+        Assert.Equal($"C:/sync/{Top}/B/20261130", Assert.Single(_actions.Uploads).LocalPath);
+    }
+
+    [Fact]
+    public async Task Unsynced_files_include_every_file_the_server_does_not_have()
+    {
+        Add(File("f1", Root, "gleich.txt"));
+        Add(File("f2", Root, "geändert.txt"));
+        Start();
+        Write($"{Top}/geändert.txt", "neu", LocalChangeKind.Changed);
+        _fs.UserCreateFolder($"{Top}/backup~");
+        foreach (var name in new[] { "20261130", "DEADBEEF.tmp", "notes~", "lu12ab.tmp", "~WRD0000.tmp", "backup~/a.txt", "Thumbs.db", "~$a.docx" })
+            Write($"{Top}/{name}", "x");
+        await _processor.WhenIdleAsync(); // nothing evaluated yet
+
+        Assert.Equal(
+            new[] { "20261130", "DEADBEEF.tmp", "backup~/a.txt", "geändert.txt", "lu12ab.tmp", "notes~", "~WRD0000.tmp" }.Select(n => $"{Top}/{n}"),
+            UnsyncedFiles.List(_fs, _state));
+    }
+
     // ----- conflicts -----
 
     [Fact]

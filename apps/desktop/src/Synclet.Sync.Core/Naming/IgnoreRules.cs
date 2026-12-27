@@ -37,6 +37,15 @@ public static class IgnoreRules
     /// <summary><see cref="IsTemporary(string, bool)"/> for a file.</summary>
     public static bool IsTemporary(string name) => IsTemporary(name, isFolder: false);
 
+    /// <summary>
+    /// A temporary name (<see cref="IsTemporary(string, bool)"/>) that a user may just as well give: a trailing <c>~</c>,
+    /// 8 hex digits (<c>20261130</c>), LibreOffice's <c>lu….tmp</c>. Such an item is a scratch item only while it is new
+    /// or still changing.
+    /// </summary>
+    public static bool IsScratchName(string name, bool isFolder) =>
+        !IsIgnored(name) && !IsWordTemp(name)
+        && ((name.EndsWith('~') && name.Length > 1) || IsLibreOfficeTemp(name) || (!isFolder && IsExcelTemp(name)));
+
     private static bool IsTemporaryName(string name)
     {
         if (name.StartsWith(".goutputstream-", StringComparison.Ordinal)) return true;
