@@ -402,11 +402,16 @@ class ProviderWriteTest : ProviderTestBase() {
     private fun read(id: String) =
         ParcelFileDescriptor.AutoCloseInputStream(provider.openDocument(id, "r", null)).use { it.readBytes().decodeToString() }
 
-    /** Writes [text], or appends [append] so that the content becomes [text]. */
+    /**
+     * Writes [text], or appends [append] so that the content becomes [text], and waits until the close listener is done.
+     * The queue has the edit before the upload is scheduled; notifying the parent folder is the listener's last step.
+     */
     private fun write(id: String, mode: String, text: String, append: String? = null) {
+        val notified = env.notifier.children.size
         ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, mode, null)).use { it.write((append ?: text).toByteArray()) }
         waitUntil {
-            runBlocking { env.uploadQueue.pendingReplace("srv:u1", F1) }?.let { env.uploadQueue.copyFile(it.id).readText() == text } == true
+            env.notifier.children.size > notified &&
+                runBlocking { env.uploadQueue.pendingReplace("srv:u1", F1) }?.let { env.uploadQueue.copyFile(it.id).readText() == text } == true
         }
     }
 }
