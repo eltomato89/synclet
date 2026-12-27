@@ -13,6 +13,8 @@ on:
       - packages/**
       - e2e/**
       - scripts/server-tests-linux.sh
+      - deploy/compose.yml # compared with the server's variables in config.spec.ts
+      - docs/configuration.md # likewise
       - package.json
       - pnpm-lock.yaml
       - pnpm-workspace.yaml
