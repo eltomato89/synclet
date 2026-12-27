@@ -71,6 +71,20 @@ public class NamingTests
         Assert.False(IgnoreRules.IsTemporary(name, isFolder: true));
     }
 
+    [Theory]
+    [InlineData("20261130", false, true)]
+    [InlineData("20261130", true, false)] // a normal folder anyway
+    [InlineData("A1B2C3D4.tmp", false, true)]
+    [InlineData("notes~", false, true)]
+    [InlineData("backup~", true, true)]
+    [InlineData("lu12ab.tmp", false, true)]
+    [InlineData("~WRD0000.tmp", false, false)]
+    [InlineData(".goutputstream-XY12", false, false)]
+    [InlineData("~$a~", false, false)]
+    [InlineData("a.txt", false, false)]
+    public void IsScratchName_is_a_temporary_name_a_user_may_give(string name, bool isFolder, bool expected) =>
+        Assert.Equal(expected, IgnoreRules.IsScratchName(name, isFolder));
+
     private static readonly DateTime Stamp = new(2026, 11, 29, 14, 5, 0);
 
     [Theory]

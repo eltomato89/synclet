@@ -572,60 +572,10 @@ public sealed class WindowsAccountHost : IAsyncDisposable
     // ------------------------------------------------------------ unsynced files
 
     /// <summary>
-    /// Local files whose content is not on the server yet: local-only items, files waiting for their upload, tracked
-    /// files changed since their last sync and new files nobody saw yet (not ignored, not temporary), in every folder
-    /// on disk. Sync-root relative <see cref="RelPath"/> paths, ordered. Throws when a folder cannot be read (the caller
-    /// must then assume unsynced files exist).
+    /// Local files whose content is not on the server yet (<see cref="UnsyncedFiles"/>). Throws when a folder cannot be
+    /// read (the caller must then assume unsynced files exist).
     /// </summary>
-    public IReadOnlyList<string> UnsyncedLocalPaths()
-    {
-        var result = new SortedSet<string>(StringComparer.Ordinal);
-        foreach (var path in Engine.UnsyncedLocalPaths()) AddFiles(path, result);
-        foreach (var upload in State.Uploads()) AddFiles(upload.CurrentPath, result);
-        Walk("", result);
-        return [.. result];
-    }
-
-    private void Walk(string folder, SortedSet<string> result)
-    {
-        foreach (var disk in FileSystem.GetChildren(folder))
-        {
-            var stored = State.Get(disk.Path);
-            if (stored is null)
-            {
-                // Also at the account level (next to the space folders): it never syncs, so it is unsynced.
-                if (!Excluded(disk)) AddFiles(disk.Path, result);
-                continue;
-            }
-            if (disk.IsFolder)
-            {
-                // Also folders never opened (or whose listing was abandoned): a user may have written into them.
-                Walk(disk.Path, result);
-            }
-            else if (stored.ItemId is not null && (disk.Size != stored.LocalSize || disk.ModifiedTicksUtc != stored.LocalMtime))
-            {
-                result.Add(disk.Path);
-            }
-        }
-    }
-
-    private static bool Excluded(FileEntry e)
-    {
-        var name = RelPath.Name(e.Path);
-        return IgnoreRules.IsIgnored(name) || IgnoreRules.IsTemporary(name, e.IsFolder);
-    }
-
-    /// <summary>A file, or every file below a folder.</summary>
-    private void AddFiles(string path, SortedSet<string> result)
-    {
-        if (FileSystem.GetEntry(path) is not { } e || Excluded(e)) return;
-        if (!e.IsFolder)
-        {
-            result.Add(e.Path);
-            return;
-        }
-        foreach (var child in FileSystem.GetChildren(path)) AddFiles(child.Path, result);
-    }
+    public IReadOnlyList<string> UnsyncedLocalPaths() => UnsyncedFiles.List(FileSystem, State);
 
     // ------------------------------------------------------------ downloads
 
