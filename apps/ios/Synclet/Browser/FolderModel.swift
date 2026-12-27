@@ -15,8 +15,7 @@ enum BrowserLayout: String {
 
 /// The contents of one folder and the changes made from the browser (spec §2.3, §2.8).
 ///
-/// Every mutation sends `If-Match` with the item's `etag` (PATCH; DELETE has no precondition in
-/// the Sync API). A success signals the account's working set once and reloads. Errors become a
+/// Every mutation of an item (PATCH, DELETE) sends `If-Match` with its `etag`. A success signals the account's working set once and reloads. Errors become a
 /// ``MutationOutcome``: conflicts and vanished items set ``notice`` and reload (never retried),
 /// name errors set ``fieldError`` for the open name sheet.
 @MainActor
@@ -173,10 +172,10 @@ final class FolderModel {
         }
     }
 
-    /// Moves the items to the trash (`DELETE /items/:id`).
+    /// Moves the items to the trash (`DELETE /items/:id`, `If-Match`).
     func delete(_ items: [SyncItem]) async {
         await runBatch(items) { api, item in
-            try await api.deleteItem(id: item.id)
+            try await api.deleteItem(id: item.id, ifMatch: item.etag)
         }
     }
 

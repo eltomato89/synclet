@@ -196,12 +196,26 @@ final class FolderModelTests: XCTestCase {
         XCTAssertEqual(requests.map(\.method), ["DELETE", "GET"])
     }
 
+    func testDeleteOfAChangedItemReloads() async {
+        let model = makeModel()
+        await model.load()
+        let item = model.items.first { $0.name == "a.txt" }!
+        server.override = { $0.method == "DELETE" ? Items.error(412, "conflict") : nil }
+        MockURLProtocol.reset { [server] in server!.respond($0) }
+        await model.delete([item])
+        XCTAssertEqual(model.lastOutcome, .conflictReloaded)
+        XCTAssertNotNil(model.notice)
+        XCTAssertEqual(requests.map(\.method), ["DELETE", "GET"])
+    }
+
     func testDeleteMultipleSignalsOnce() async {
         let model = makeModel()
         await model.load()
         MockURLProtocol.reset { [server] in server!.respond($0) }
-        await model.delete(model.items.filter { !$0.isFolder })
-        XCTAssertEqual(requests.filter { $0.method == "DELETE" }.count, 2)
+        let files = model.items.filter { !$0.isFolder }
+        await model.delete(files)
+        XCTAssertEqual(requests.filter { $0.method == "DELETE" }.map { $0.request.value(forHTTPHeaderField: "If-Match") },
+                       files.map { "\"\($0.etag)\"" })
         XCTAssertEqual(signals.keys, ["acc"])
         XCTAssertEqual(childrenGETs(), 1)
         XCTAssertEqual(model.lastOutcome, .ok)

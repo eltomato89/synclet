@@ -572,9 +572,46 @@ final class ExtensionTests: XCTestCase {
 
     // MARK: deleteItem / fetchContents / item
 
+    private func base(_ etag: String) -> NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data(etag.utf8), metadataVersion: Data("m".utf8))
+    }
+
+    /// Another device uploaded v5 while this one still knows v3: nothing is deleted and the
+    /// system gets the server's state back.
+    func testDeleteFromAnOldVersionIsRejectedWithTheCurrentItem() async throws {
+        for itemInError in [true, false] {
+            let current = Fixtures.itemJSON(id: "f_1", parentId: "d_5", name: "Angebot.pdf", version: 5, contentEtag: "v5", etag: "v5")
+            var exists = true
+            MockURLProtocol.reset { request in
+                switch request.method {
+                case "GET": return .json(200, current)
+                case "DELETE" where ["\"v5\"", nil].contains(request.header("If-Match")):
+                    exists = false
+                    return .empty(204)
+                default: return .error(412, "conflict", item: itemInError ? current : nil)
+                }
+            }
+            do {
+                try await makeExtension().delete(NSFileProviderItemIdentifier("f_1"), baseVersion: base("v3"), recursive: true, context: context)
+                XCTFail("error expected")
+            } catch {
+                let mapped = ErrorMapping.fileProviderError(error) as NSError
+                XCTAssertEqual(mapped.domain, NSFileProviderErrorDomain)
+                XCTAssertEqual(mapped.code, NSFileProviderError.Code.deletionRejected.rawValue)
+                let item = mapped.userInfo[NSFileProviderErrorItemKey] as? FileProviderItem
+                XCTAssertEqual(item?.itemIdentifier.rawValue, "f_1")
+                XCTAssertEqual(item?.itemVersion.contentVersion, Data("v5".utf8))
+            }
+            XCTAssertTrue(exists)
+
+            try await makeExtension().delete(NSFileProviderItemIdentifier("f_1"), baseVersion: base("v5"), recursive: true, context: context)
+            XCTAssertFalse(exists)
+        }
+    }
+
     func testDeleteTreatsNotFoundAsSuccess() async throws {
         MockURLProtocol.reset { _ in .error(404, "not_found") }
-        try await makeExtension().delete(NSFileProviderItemIdentifier("f_1"), recursive: true, context: context)
+        try await makeExtension().delete(NSFileProviderItemIdentifier("f_1"), baseVersion: base("v3"), recursive: true, context: context)
         XCTAssertEqual(MockURLProtocol.requests.map(\.method), ["DELETE"])
         XCTAssertEqual(MockURLProtocol.requests.map(\.path), ["/api/sync/v1/items/f_1"])
     }
@@ -583,7 +620,7 @@ final class ExtensionTests: XCTestCase {
         assertNoRequests()
         for identifier in [personal, .rootContainer] {
             do {
-                try await makeExtension().delete(identifier, recursive: true, context: context)
+                try await makeExtension().delete(identifier, baseVersion: base("v3"), recursive: true, context: context)
                 XCTFail("error expected")
             } catch {
                 XCTAssertEqual((error as NSError).domain, NSCocoaErrorDomain)
@@ -600,7 +637,7 @@ final class ExtensionTests: XCTestCase {
             return .json(200, Fixtures.folderJSON(id: "d_1", name: "A"))
         }
         do {
-            try await makeExtension().delete(NSFileProviderItemIdentifier("d_1"), recursive: false, context: context)
+            try await makeExtension().delete(NSFileProviderItemIdentifier("d_1"), baseVersion: base("t1"), recursive: false, context: context)
             XCTFail("error expected")
         } catch {
             XCTAssertEqual((error as NSError).code, NSFileProviderError.Code.directoryNotEmpty.rawValue)
