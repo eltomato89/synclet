@@ -24,6 +24,7 @@ import { errorKey } from '@/features/files/errors';
 import { BrowserContextMenu, canShare, type ItemActions } from '@/features/files/FileActions';
 import { FileGrid } from '@/features/files/FileGrid';
 import { FileList, type MultiSelect } from '@/features/files/FileList';
+import type { FolderData } from '@/features/files/folderChanges';
 import { FolderConflictDialog } from '@/features/files/FolderConflictDialog';
 import { pickedFromInputFiles } from '@/features/files/folderUpload';
 import {
@@ -201,7 +202,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
 
   // ---- cache helpers: instant feedback, the invalidation refetch confirms ----------------------
   const patchItems = (fn: (list: SyncItem[]) => SyncItem[]) =>
-    qc.setQueryData<{ folder: SyncItem; items: SyncItem[] }>(['folder', folderId], (d) => (d ? { ...d, items: fn(d.items) } : d));
+    qc.setQueryData<FolderData>(['folder', folderId], (d) => (d ? { ...d, items: fn(d.items) } : d));
   const neighborOf = (item: SyncItem) => {
     const i = items.findIndex((x) => x.id === item.id);
     return (items[i + 1] ?? items[i - 1])?.id ?? null;

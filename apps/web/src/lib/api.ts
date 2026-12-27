@@ -138,7 +138,11 @@ export async function forwardLogin(): Promise<boolean> {
   });
 }
 
-export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}, retried = false): Promise<T> {
+/**
+ * Sends an API request with the session's access token, renewing an expired one once.
+ * Resolves for successful responses only; everything else rejects with ApiError (or AbortError).
+ */
+export async function apiFetch(path: string, init: RequestInit & { json?: unknown } = {}, retried = false): Promise<Response> {
   const { json, headers, ...rest } = init;
   let res: Response;
   try {
@@ -157,13 +161,18 @@ export async function api<T>(path: string, init: RequestInit & { json?: unknown 
     throw new ApiError(0, 'network', e instanceof Error ? e.message : 'network error');
   }
   if (res.status === 401 && !retried && !path.startsWith('/auth/')) {
-    if (await refresh()) return api<T>(path, init, true);
+    if (await refresh()) return apiFetch(path, init, true);
   }
   if (!res.ok) {
     const body = (await res.json().catch(() => ({}))) as Partial<SyncErrorBody>;
     const fallbackCode = res.status >= 500 ? 'server_error' : 'unknown';
     throw new ApiError(res.status, body.code ?? fallbackCode, body.message ?? res.statusText, body.item);
   }
+  return res;
+}
+
+export async function api<T>(path: string, init: RequestInit & { json?: unknown } = {}): Promise<T> {
+  const res = await apiFetch(path, init);
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;
 }

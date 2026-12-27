@@ -1,7 +1,11 @@
 import type { SyncChildrenPage, SyncItem } from '@synclet/shared';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useSyncExternalStore } from 'react';
+import { useLiveChanges } from '@/features/live/LiveProvider';
+import { spaceOfItem } from '@/features/spaces/useSpaces';
 import { ApiError, api } from '@/lib/api';
 import { type DownloadFailure, downloads } from '@/lib/download';
+import { type FolderData, useFolderChanges } from './folderChanges';
 
 export const ROOT_ID = 'root';
 
@@ -17,20 +21,32 @@ export function folderPath(folderId: string): string {
   return folderId === ROOT_ID ? '/files' : `/files/${folderId}`;
 }
 
+/** Reload of an open folder while the server does not announce its changes (no event stream). */
+export const FALLBACK_POLL_MS = 60_000;
+/** Next try after a folder could not be loaded. */
+const ERROR_POLL_MS = 15_000;
+
 /**
  * All children of a folder. `folderThumbnails`: folders carry their mosaic thumbnail info
  * (`preview.thumbnailKey`) – only for the folder view, where the grid shows them.
  */
 export async function fetchAllChildren(folderId: string, opts: { folderThumbnails?: boolean } = {}): Promise<SyncItem[]> {
-  const out: SyncItem[] = [];
+  return (await fetchListing(folderId, opts)).items;
+}
+
+/** All children, and the change cursor from before the first page: `/changes` from there misses nothing. */
+async function fetchListing(folderId: string, opts: { folderThumbnails?: boolean }): Promise<{ items: SyncItem[]; cursor: string }> {
+  const items: SyncItem[] = [];
+  let cursor: string | undefined;
   let token: string | null = null;
   do {
     const qs: string = `limit=1000${opts.folderThumbnails ? '&folderThumbnails=1' : ''}${token ? `&pageToken=${encodeURIComponent(token)}` : ''}`;
     const page: SyncChildrenPage = await api<SyncChildrenPage>(`/sync/v1/items/${folderId}/children?${qs}`);
-    out.push(...page.items);
+    items.push(...page.items);
+    cursor ??= page.cursor;
     token = page.nextPageToken;
   } while (token);
-  return out;
+  return { items, cursor: cursor! };
 }
 
 export type SortKey = 'name' | 'modifiedAt' | 'size';
@@ -47,16 +63,29 @@ export function sortItems(items: SyncItem[], key: SortKey, dir: SortDir, locale:
   });
 }
 
+/**
+ * An open folder. Kept up to date by the server's change notifications (LiveProvider): it is loaded
+ * again only when something in it changed. Without the event stream it is polled slowly.
+ */
 export function useFolder(folderId: string) {
-  return useQuery({
+  const live = useLiveChanges();
+  const q = useQuery({
     queryKey: ['folder', folderId],
-    queryFn: async () => {
-      const [folder, items] = await Promise.all([api<SyncItem>(`/sync/v1/items/${folderId}`), fetchAllChildren(folderId, { folderThumbnails: true })]);
-      return { folder, items };
+    queryFn: async (): Promise<FolderData> => {
+      const [folder, listing] = await Promise.all([api<SyncItem>(`/sync/v1/items/${folderId}`), fetchListing(folderId, { folderThumbnails: true })]);
+      return { folder, ...listing };
     },
-    refetchInterval: 15_000,
+    refetchInterval: ({ state }) => {
+      if (state.status === 'error') return ERROR_POLL_MS;
+      return state.data && live.head(spaceOfItem(state.data.folder)) !== null ? false : FALLBACK_POLL_MS;
+    },
     retry,
   });
+  const space = q.data && spaceOfItem(q.data.folder);
+  // Renders when the stream connects or breaks: the interval above depends on it.
+  useSyncExternalStore(live.subscribe, () => !!space && live.head(space) !== null);
+  useFolderChanges(folderId, q.data, q.dataUpdatedAt);
+  return q;
 }
 
 /** Sub-folders of a folder, for the move dialog's tree (no polling). */
