@@ -16,7 +16,7 @@ import { cn } from '@/lib/utils';
 
 const MIN_PASSWORD = 10;
 
-interface FieldErrors { username?: string; password?: string }
+interface FieldErrors { setupToken?: string; username?: string; password?: string }
 
 export function SetupPage() {
   const { t } = useTranslation();
@@ -46,6 +46,7 @@ export function SetupPage() {
     setPending(true);
     try {
       await completeSetup({
+        setupToken: String(form.get('setupToken') ?? '').trim(),
         username: username.trim(),
         displayName: String(form.get('displayName') ?? '').trim(),
         ...(email ? { email } : {}),
@@ -59,6 +60,8 @@ export function SetupPage() {
         toast.info(t('auth.setupDone'));
         retry(); // re-probe: status leaves 'needs-setup', so /login no longer redirects back here
         navigate('/login', { replace: true });
+      } else if (err.code === 'forbidden') {
+        setFieldErrors({ setupToken: t('auth.setupTokenInvalid') });
       } else if (err.code === 'invalid_request') {
         setFieldErrors({ username: t('auth.usernameInvalid') });
       } else if (err.code === 'name_conflict') {
@@ -75,9 +78,18 @@ export function SetupPage() {
     <AuthLayout title={t('auth.setupTitle')} description={t('auth.setupHint')}>
       <form onSubmit={onSubmit} className="flex flex-col gap-5">
         <div className="flex flex-col gap-2">
+          <Label htmlFor="setupToken">{t('auth.setupToken')}</Label>
+          <Input id="setupToken" name="setupToken" autoComplete="off" autoCapitalize="none" spellCheck={false} required autoFocus maxLength={200}
+            onChange={() => { if (fieldErrors.setupToken) setFieldErrors((f) => ({ ...f, setupToken: undefined })); }}
+            aria-invalid={fieldErrors.setupToken ? true : undefined} aria-describedby="setupToken-hint" />
+          <p id="setupToken-hint" className={cn('text-xs', fieldErrors.setupToken ? 'text-destructive' : 'text-muted-foreground')}>
+            {fieldErrors.setupToken ?? t('auth.setupTokenHint')}
+          </p>
+        </div>
+        <div className="flex flex-col gap-2">
           <Label htmlFor="username">{t('auth.username')}</Label>
           <Input id="username" name="username" value={username} onChange={(e) => { setUsername(e.target.value); if (fieldErrors.username) setFieldErrors((f) => ({ ...f, username: undefined })); }}
-            autoComplete="username" autoCapitalize="none" spellCheck={false} required autoFocus maxLength={64}
+            autoComplete="username" autoCapitalize="none" spellCheck={false} required maxLength={64}
             aria-invalid={fieldErrors.username ? true : undefined} aria-describedby="username-hint" />
           <p id="username-hint" className={cn('text-xs', fieldErrors.username ? 'text-destructive' : 'text-muted-foreground')}>
             {fieldErrors.username ?? t('auth.folderHint', { username: folder })}

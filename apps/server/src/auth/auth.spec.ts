@@ -1,9 +1,43 @@
-import { mkdir, stat, symlink } from 'node:fs/promises';
+import { mkdir, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
-import { createTestApp, TestContext } from '../../test/context';
+import { createTestApp, TEST_SETUP_TOKEN, TestContext } from '../../test/context';
 import type { AppConfig } from '../config';
 import { AuthService } from './auth.service';
 import { RateLimits } from './rate-limit';
+import { SetupToken } from './setup-token';
+
+describe('first-run setup', () => {
+  let ctx: TestContext;
+  const post = (body: object) => ctx.app.inject({ method: 'POST', url: '/api/setup', payload: { username: 'jens', displayName: 'Jens', password: 'correct horse battery', ...body } });
+  afterEach(() => ctx.close());
+
+  it('needs the setup token', async () => {
+    ctx = await createTestApp();
+    for (const setupToken of ['', 'wrong', null]) {
+      const res = await post({ setupToken });
+      expect(res.statusCode).toBe(403);
+    }
+    expect(await ctx.prisma.user.count()).toBe(0);
+    expect((await post({ setupToken: ` ${TEST_SETUP_TOKEN}\n` })).statusCode).toBe(201); // copied with blanks
+    expect((await post({ setupToken: 'wrong' })).json().code).toBe('setup_done');
+  });
+
+  it('without a configured token, a generated one is needed', async () => {
+    ctx = await createTestApp({ setupToken: null });
+    expect((await post({})).statusCode).toBe(403);
+    const generated = ctx.app.get(SetupToken).value;
+    expect(generated.length).toBeGreaterThanOrEqual(20);
+    expect((await post({ setupToken: generated })).statusCode).toBe(201);
+  });
+
+  it('two concurrent setups: exactly one administrator', async () => {
+    ctx = await createTestApp();
+    const codes = await Promise.all(['anna', 'bert', 'carl'].map((username) => post({ username }).then((r) => r.statusCode)));
+    expect(codes.sort()).toEqual([201, 409, 409]);
+    expect((await ctx.prisma.user.findMany()).length).toBe(1);
+    expect(await readdir(ctx.config.dataRoot)).toHaveLength(1);
+  });
+});
 
 describe('Secure flag of the session cookie', () => {
   const cookie = async (config: Partial<AppConfig>, headers: Record<string, string>) => {

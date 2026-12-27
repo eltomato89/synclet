@@ -30,7 +30,7 @@ async function authenticate(anon: SyncletClient): Promise<{ token: string; webTo
     if (status.needsSetup) {
       user ??= 'contract';
       password ??= randomBytes(18).toString('base64url');
-      const res = expectStatus(await anon.post('/setup', { username: user, displayName: 'Contract Admin', password }), 201, 'POST /setup');
+      const res = expectStatus(await anon.post('/setup', { setupToken: env('SYNCLET_SETUP_TOKEN'), username: user, displayName: 'Contract Admin', password }), 201, 'POST /setup');
       return { token: res.json().accessToken, webToken: res.json().accessToken, login: { login: user, password }, refresh: refreshCookie(res) };
     }
     if (!user || !password) throw new Error('SYNCLET_SETUP=1 but the instance is already set up: also pass SYNCLET_USER and SYNCLET_PASSWORD (or SYNCLET_TOKEN)');

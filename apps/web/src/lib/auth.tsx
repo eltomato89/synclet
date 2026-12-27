@@ -12,7 +12,7 @@ interface AuthCtx {
   status: Status;
   login(login: string, password: string): Promise<void>;
   logout(): Promise<void>;
-  completeSetup(input: { username: string; displayName: string; email?: string; password: string }): Promise<void>;
+  completeSetup(input: { setupToken: string; username: string; displayName: string; email?: string; password: string }): Promise<void>;
   /** Re-runs the initial session check (after `error`, or when setup turned out to be done already). */
   retry(): void;
 }

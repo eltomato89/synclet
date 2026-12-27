@@ -24,6 +24,8 @@ export interface CreateUserInput {
    * must not exist yet.
    */
   adoptExistingFolder?: boolean | 'if-present';
+  /** First-run setup: fails with `setup_done` when any user exists, also one being created right now. */
+  firstUserOnly?: boolean;
 }
 
 export interface AdminLock { id: string; hasPassword: boolean }
@@ -73,6 +75,10 @@ export class UsersService {
     let user: User;
     try {
       user = await this.prisma.$transaction(async (tx) => {
+        if (input.firstUserOnly) {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('synclet:first-run-setup'))`;
+          if ((await tx.user.count()) > 0) throw new SyncError('setup_done', 'setup already completed');
+        }
         await this.assertUnused(tx, input);
         const created = await tx.user.create({
           data: { username: input.username, displayName: input.displayName, email: input.email?.toLowerCase() ?? null, role: input.role },

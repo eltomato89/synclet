@@ -66,7 +66,7 @@ Then check `SYNCLET_DATA` and `SYNCLET_META` in `.env`, and set `SYNCLET_VERSION
 docker compose up -d
 ```
 
-Open `http://localhost:8080` and create your account. Your username becomes your folder in `/srv/files`. If a folder with that name already exists, its files show up right away.
+Open `http://localhost:8080` and create your account. The setup code it asks for is in the server log: `docker compose logs server | grep 'Setup code'`. Your username becomes your folder in `/srv/files`. If a folder with that name already exists, its files show up right away.
 
 Next steps: [put it behind your reverse proxy](docs/configuration.md#behind-another-reverse-proxy), [add shared folders and NAS shares](deploy/README.md#team-folders-and-external-storage), [install the apps](docs/apps.md).
 

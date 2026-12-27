@@ -22,6 +22,7 @@ ENV="$WORK/.env"
 # Low scan interval: on macOS Docker Desktop host FS events may reach the container late or not
 # at all, so the periodic scan is the fallback that makes the external move visible.
 cat > "$ENV" <<EOF
+SYNCLET_SETUP_TOKEN=script-setup-token
 SYNCLET_DATA=$FILES
 SYNCLET_META=$META
 SYNCLET_TEAMS=$TEAMS
@@ -53,7 +54,7 @@ curl -fs "localhost:$PORT/api/health" >/dev/null || fail "stack did not become h
 
 B=http://localhost:$PORT/api
 TOKEN=$(curl -fsS -XPOST "$B/setup" -H 'content-type: application/json' \
-  -d '{"username":"jens","displayName":"Jens","password":"correct horse battery"}' | jq -r .accessToken)
+  -d '{"setupToken":"script-setup-token","username":"jens","displayName":"Jens","password":"correct horse battery"}' | jq -r .accessToken)
 [ -n "$TOKEN" ] && [ "$TOKEN" != null ] || fail "setup returned no access token"
 H=(-H "authorization: Bearer $TOKEN")
 api() { curl -fsS "${H[@]}" "$@"; }

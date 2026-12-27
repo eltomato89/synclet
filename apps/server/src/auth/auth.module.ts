@@ -9,13 +9,14 @@ import { DevicesService } from './devices.service';
 import { RateLimits } from './rate-limit';
 import { ServerConfigService } from './server-config.service';
 import { SetupController } from './setup.controller';
+import { SetupToken } from './setup-token';
 import { UsersService } from './users.service';
 import { SsoSettingsService } from '../sso/sso-settings.service';
 
 @Module({
   imports: [JwtModule.register({})],
   controllers: [SetupController, AuthController, AppLoginController],
-  providers: [AppLoginService, RateLimits, AuthGuard, AuthService, DevicesService, ServerConfigService, UsersService, SsoSettingsService],
+  providers: [SetupToken, AppLoginService, RateLimits, AuthGuard, AuthService, DevicesService, ServerConfigService, UsersService, SsoSettingsService],
   exports: [RateLimits, AuthGuard, AuthService, DevicesService, ServerConfigService, UsersService, SsoSettingsService],
 })
 export class AuthModule {}

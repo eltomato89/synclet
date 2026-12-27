@@ -83,6 +83,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuthResponse' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409':
           description: '`setup_done` (a user exists already) or `name_conflict`.'
           content:
@@ -1820,8 +1821,9 @@ components:
         needsSetup: { type: boolean }
     SetupRequest:
       type: object
-      required: [username, displayName, password]
+      required: [setupToken, username, displayName, password]
       properties:
+        setupToken: { type: string, maxLength: 200, description: '`SYNCLET_SETUP_TOKEN`, or the code in the server log.' }
         username: { type: string, description: Becomes the user's folder name. }
         displayName: { type: string, minLength: 1, maxLength: 100 }
         email: { type: [string, 'null'], format: email }

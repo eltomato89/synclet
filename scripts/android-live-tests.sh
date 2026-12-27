@@ -56,6 +56,7 @@ mkdir -p "$WORK/files" "$WORK/meta" "$WORK/teams"
 # Loopback only: the throwaway stack (known password, test tokens) must not be reachable from the network.
 # The emulator still reaches it, as 10.0.2.2 is the host's loopback.
 cat > "$WORK/.env" <<ENV
+SYNCLET_SETUP_TOKEN=script-setup-token
 SYNCLET_DATA=$WORK/files
 SYNCLET_META=$WORK/meta
 SYNCLET_TEAMS=$WORK/teams
@@ -108,7 +109,7 @@ curl -fs "localhost:$PORT/api/health" >/dev/null || fail "stack did not become h
 
 B=http://localhost:$PORT/api
 SETUP=$(curl -fsS -XPOST "$B/setup" -H 'content-type: application/json' \
-  -d "{\"username\":\"$USER_NAME\",\"displayName\":\"Android Live\",\"password\":\"$PASSWORD\"}")
+  -d "{\"setupToken\":\"script-setup-token\",\"username\":\"$USER_NAME\",\"displayName\":\"Android Live\",\"password\":\"$PASSWORD\"}")
 ACCESS=$(jq -r .accessToken <<<"$SETUP")
 USER_ID=$(jq -r .user.id <<<"$SETUP")
 [ -n "$ACCESS" ] && [ "$ACCESS" != null ] || fail "setup returned no access token"

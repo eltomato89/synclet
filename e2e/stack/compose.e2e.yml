@@ -4,6 +4,8 @@ services:
   # Images tagged per run, so parallel runs and the dev images (synclet/*:dev) never collide.
   server:
     image: synclet-e2e/server:${E2E_TAG:?}
+    environment:
+      SYNCLET_SETUP_TOKEN: e2e-setup-token # tests/files.spec.ts
   worker:
     image: synclet-e2e/server:${E2E_TAG:?}
     pull_policy: never # built by the server service; never look it up in a registry
