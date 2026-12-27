@@ -13,6 +13,7 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -22,6 +23,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import tech.jensk.synclet.core.api.sha256Hex
 import tech.jensk.synclet.core.upload.UploadFailure
 import tech.jensk.synclet.core.upload.UploadStatus
 import tech.jensk.synclet.testing.D1
@@ -118,6 +120,40 @@ class ProviderWriteTest : ProviderTestBase() {
     // crashedWriterIsNotUploaded also runs on a device (androidTest ProviderWriteDeviceTest): Robolectric 4.17's
     // ShadowParcelFileDescriptor calls the close listener only from close(), never from closeWithError(), so the JVM
     // test crashedWriterDropsTheEditAndNotifies reports the error through the openWritable seam.
+
+    @Test fun anEditIsBasedOnTheVersionOfTheContentItStartedFrom() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3, sha256 = sha256Hex("hello"))))
+        server.enqueue(MockResponse().setBody("HELLO"))                 // changed on the server's disk, same size
+        server.json(itemJson(fileItem(F1, "a.txt", version = 4, sha256 = sha256Hex("HELLO"))))
+        write("srv:u1/$F1", "wa", "HELLO!", append = "!")
+        assertEquals("v4", env.uploadQueue.entries.value.single().ifMatch)
+    }
+
+    @Test fun contentWithoutAKnownVersionIsReadableButNotEditable() {
+        fun respond() {
+            repeat(2) { n ->
+                server.json(itemJson(fileItem(F1, "a.txt", version = 3, sha256 = sha256Hex("hello"))))
+                if (n == 0) server.enqueue(MockResponse().setBody("HELLO"))
+            }
+        }
+        respond()
+        assertEquals("HELLO", read("srv:u1/$F1"))
+        respond()
+        assertThrows(FileNotFoundException::class.java) { provider.openDocument("srv:u1/$F1", "rw", null) }
+        assertTrue(workFiles().isEmpty())
+    }
+
+    @Test fun anOldCachedVersionIsNeverTheBaseOfAnEdit() {
+        server.json(itemJson(fileItem(F1, "a.txt", version = 3)))
+        server.enqueue(MockResponse().setBody("hello"))
+        assertEquals("hello", read("srv:u1/$F1"))
+        repeat(2) {
+            server.json(itemJson(fileItem(F1, "a.txt", version = 4)))
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY).setBody("HELLO"))
+            if (it == 0) assertEquals("hello", read("srv:u1/$F1"))       // reading falls back to it
+            else assertThrows(FileNotFoundException::class.java) { provider.openDocument("srv:u1/$F1", "rw", null) }
+        }
+    }
 
     @Test fun writingAReadOnlyFileIsRefused() {
         server.json(itemJson(fileItem(F1, "a.txt", canWrite = false)))
@@ -366,8 +402,9 @@ class ProviderWriteTest : ProviderTestBase() {
     private fun read(id: String) =
         ParcelFileDescriptor.AutoCloseInputStream(provider.openDocument(id, "r", null)).use { it.readBytes().decodeToString() }
 
-    private fun write(id: String, mode: String, text: String) {
-        ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, mode, null)).use { it.write(text.toByteArray()) }
+    /** Writes [text], or appends [append] so that the content becomes [text]. */
+    private fun write(id: String, mode: String, text: String, append: String? = null) {
+        ParcelFileDescriptor.AutoCloseOutputStream(provider.openDocument(id, mode, null)).use { it.write((append ?: text).toByteArray()) }
         waitUntil {
             runBlocking { env.uploadQueue.pendingReplace("srv:u1", F1) }?.let { env.uploadQueue.copyFile(it.id).readText() == text } == true
         }

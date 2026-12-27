@@ -19,10 +19,10 @@ private const val STAMP = "2026-10-16T08:00:00.000Z"
 
 fun fileItem(
     id: String, name: String, parentId: String = "root", version: Long = 1, size: Long = 5, kind: String = "text",
-    thumbnail: Boolean = false, spaceId: String? = null, canWrite: Boolean = true,
+    thumbnail: Boolean = false, spaceId: String? = null, canWrite: Boolean = true, sha256: String? = null,
 ): SyncItem = SyncItem(
     id = id, parentId = parentId, type = "file", kind = kind, name = name, size = size, mime = "text/plain",
-    version = version, sha256 = "sha-$id-$version", etag = "v$version", contentEtag = "v$version",
+    version = version, sha256 = sha256, etag = "v$version", contentEtag = "v$version",
     createdAt = STAMP, modifiedAt = STAMP, documentId = id,
     capabilities = Capabilities(read = true, write = canWrite, rename = canWrite, move = canWrite, delete = canWrite, addChildren = false),
     preview = PreviewInfo(kind = kind, thumbnail = thumbnail), spaceId = spaceId,

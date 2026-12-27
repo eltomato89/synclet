@@ -43,6 +43,7 @@ import tech.jensk.synclet.core.api.SyncSpace
 import tech.jensk.synclet.core.api.recent
 import tech.jensk.synclet.core.api.search
 import tech.jensk.synclet.core.api.sha256Hex
+import tech.jensk.synclet.core.cache.FileCache
 import tech.jensk.synclet.core.layout.DocumentIds
 import tech.jensk.synclet.core.layout.SpaceLayout
 import tech.jensk.synclet.core.upload.dropReplacesOf
@@ -301,7 +302,11 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
         try {
             if (truncate) work.createNewFile()
             else {
-                (pendingCopy ?: readable(session, accountKey, item, signal)).copyTo(work, overwrite = true)
+                val content = pendingCopy ?: editable(session, accountKey, item, signal).let {
+                    edit = edit.copy(ifMatch = it.item.contentEtag ?: it.item.etag)
+                    it.file
+                }
+                content.copyTo(work, overwrite = true)
                 edit = edit.copy(baseSha = sha256Hex(work))
             }
             copies.save(edit)
@@ -373,10 +378,24 @@ class SyncletDocumentsProvider : NullSafeSearchDocumentsProvider() {
     }
 
     private fun readable(session: AccountSession, accountKey: String, item: SyncItem, signal: CancellationSignal?): File =
-        env.fileCache.cached(accountKey, item) ?: try {
+        try {
             blocking(signal) { env.fileCache.fetch(session.api, accountKey, item) }
         } catch (e: SyncError.Transport) {
             env.fileCache.latestAny(accountKey, item.id) ?: throw notFound(e)
+        } catch (e: OperationCanceledException) {
+            throw e
+        } catch (e: FileNotFoundException) {
+            throw e
+        } catch (e: Exception) {
+            throw notFound(e)
+        }
+
+    /** The content an edit starts from, with the item whose etag it belongs to. Never an old cached version: that would undo newer changes. */
+    private fun editable(session: AccountSession, accountKey: String, item: SyncItem, signal: CancellationSignal?): FileCache.Fetched =
+        try {
+            blocking(signal) { env.fileCache.fetchCurrent(session.api, accountKey, item) }.also {
+                if (!it.verified) throw SyncError.Http(412, ErrorCodes.CONFLICT, null)      // "Changed in the meantime"
+            }
         } catch (e: OperationCanceledException) {
             throw e
         } catch (e: FileNotFoundException) {

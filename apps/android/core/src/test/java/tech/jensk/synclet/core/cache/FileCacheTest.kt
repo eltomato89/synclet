@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -16,10 +17,12 @@ import org.junit.rules.TemporaryFolder
 import tech.jensk.synclet.core.api.SyncError
 import tech.jensk.synclet.core.api.SyncItem
 import tech.jensk.synclet.core.api.SyncJson
+import tech.jensk.synclet.core.api.sha256Hex
 import tech.jensk.synclet.core.testing.F1
 import tech.jensk.synclet.core.testing.F2
 import tech.jensk.synclet.core.testing.api
 import tech.jensk.synclet.core.testing.itemJson
+import tech.jensk.synclet.core.testing.json
 
 class FileCacheTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -56,6 +59,42 @@ class FileCacheTest {
         assertEquals("hello", cache.fetch(server.api(), "srv:u1", item(F1, 1)).readText())
         server.takeRequest()
         assertNull(server.takeRequest().getHeader("Range"))
+    }
+
+    private fun hashed(version: Long, text: String) = item(F1, version, text.length.toLong()).copy(sha256 = sha256Hex(text))
+    private fun enqueueItem(item: SyncItem) = server.json(SyncJson.encodeToString(SyncItem.serializer(), item))
+
+    @Test fun contentNewerThanItsMetadataIsCachedUnderTheNewVersion() = runBlocking {
+        val cache = FileCache(tmp.root)
+        server.enqueue(MockResponse().setBody("HELLO"))           // edited on the server's disk, same size
+        enqueueItem(hashed(2, "HELLO"))
+        val fetched = cache.fetchCurrent(server.api(), "k", hashed(1, "hello"))
+        assertEquals("HELLO", fetched.file.readText())
+        assertEquals("v2", fetched.item.contentEtag)
+        assertTrue(fetched.verified)
+        assertNull(cache.cached("k", hashed(1, "hello")))
+        assertEquals(fetched.file, cache.cached("k", hashed(2, "HELLO")))
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test fun contentThatChangesAgainIsDownloadedAgain() = runBlocking {
+        val cache = FileCache(tmp.root)
+        server.enqueue(MockResponse().setBody("HELLO"))
+        enqueueItem(hashed(3, "third"))
+        server.enqueue(MockResponse().setBody("third"))
+        val fetched = cache.fetchCurrent(server.api(), "k", hashed(1, "hello"))
+        assertEquals("third", fetched.file.readText())
+        assertEquals("v3", fetched.item.contentEtag)
+    }
+
+    @Test fun contentTheServerHasNotIndexedYetIsReadableButNotStoredAsTheOldVersion() = runBlocking {
+        val cache = FileCache(tmp.root)
+        server.enqueue(MockResponse().setBody("HELLO"))
+        enqueueItem(hashed(1, "hello"))                           // metadata still names the old version
+        val fetched = cache.fetchCurrent(server.api(), "k", hashed(1, "hello"))
+        assertEquals("HELLO", fetched.file.readText())
+        assertFalse(fetched.verified)
+        assertNull(cache.cached("k", hashed(1, "hello")))
     }
 
     @Test fun evictsLeastRecentlyUsedAboveTheLimit() = runBlocking {
