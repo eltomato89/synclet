@@ -20,6 +20,7 @@ struct LoginView: View {
         }
         .padding(24)
         .frame(width: 420)
+        .certificatePrompt(model.certificateConfirmation)
         // Closing the window (Cancel, close button, or a new login window) stops the browser login.
         .onDisappear { model.cancel() }
     }

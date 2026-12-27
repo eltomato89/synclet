@@ -124,6 +124,24 @@ final class AccountsModelTests: XCTestCase {
         XCTAssertEqual(harness.manager.credentials.token(for: stored.key), "syd_srv1_2")
     }
 
+    func testRefusedCertificateKeepsTheAccountAndRecoversAfterTheCheck() async throws {
+        let server = FakeSynclet(serverId: "srv1")
+        Harness.serve(["nas.local": server])
+        let pin = PinnedCertificate(server: URL(string: "https://nas.local")!, fingerprint: String(repeating: "ab", count: 32))
+        let stored = try await harness.accounts.add(server: URL(string: "https://nas.local")!, tokens: harness.tokens(server), pin: pin)
+        // What any process (also an extension) leaves behind when it refuses the certificate.
+        let marker = harness.accounts.container.appending(path: "accounts/\(stored.key16)/certificate-refused")
+        try Data("cd".utf8).write(to: marker)
+        harness.accounts.processAuthFailures()
+        XCTAssertEqual(harness.accounts.entries.first?.status, .certificateRefused(changed: true))
+        XCTAssertNotNil(harness.manager.credentials.token(for: stored.key))
+
+        await harness.accounts.checkCertificate(key: stored.key)
+        XCTAssertEqual(harness.accounts.entries.first?.status, .ok)
+        XCTAssertEqual(harness.accounts.entries.first?.account.pin, pin)
+        XCTAssertTrue(harness.resolver.resolvedTransient.contains(stored.key16))
+    }
+
     func testMissingTokenNeedsSignIn() async throws {
         let server = FakeSynclet(serverId: "srv1")
         Harness.serve(["files.example.test": server])

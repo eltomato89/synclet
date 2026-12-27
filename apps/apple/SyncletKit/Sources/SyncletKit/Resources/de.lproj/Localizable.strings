@@ -38,3 +38,29 @@
 /* Changes kept at a sign-out (PreservedFolder). */
 "preserved.folder" = "Synclet – Gesichert";
 "preserved.unreadable" = "Die noch nicht hochgeladenen Änderungen konnten nicht gelesen werden.";
+
+/* Server address and certificate (Security/). */
+"error.certificate" = "Dem Zertifikat des Servers wird nicht vertraut. Prüfe es in Synclet unter „Konten“.";
+"error.invalidAddress" = "Bitte gib eine gültige Serveradresse ein, z. B. files.example.com.";
+"error.httpNotAllowed" = "Nur https://-Adressen sind erlaubt. Ein selbstsigniertes Zertifikat funktioniert auch: Synclet fragt, bevor es eines akzeptiert.";
+"certificate.title" = "Dem Zertifikat von „%@“ wird nicht vertraut";
+"certificate.changed" = "Das Zertifikat des Servers hat sich geändert";
+"certificate.selfSigned" = "Es ist selbstsigniert: Keine Zertifizierungsstelle bestätigt, wem es gehört.";
+"certificate.unknownAuthority" = "Es stammt von einer Zertifizierungsstelle, die dieses Gerät nicht kennt.";
+"certificate.wrongName" = "Es wurde für einen anderen Namen oder eine andere Adresse ausgestellt.";
+"certificate.expired" = "Es ist abgelaufen.";
+"certificate.notYetValid" = "Es ist noch nicht gültig.";
+"certificate.other" = "Das System akzeptiert es nicht.";
+"certificate.server" = "Server";
+"certificate.fingerprint" = "Fingerabdruck (SHA-256)";
+"certificate.previous" = "Bisheriger Fingerabdruck (SHA-256)";
+"certificate.new" = "Neuer Fingerabdruck (SHA-256)";
+"certificate.validUntil" = "Gültig bis";
+"certificate.compare" = "Vergleiche den Fingerabdruck mit dem auf dem Server. Wenn er abweicht oder du unsicher bist, brich ab: Jemand könnte die Verbindung abfangen.";
+"certificate.browser" = "Der Browser, der sich zum Anmelden öffnet, prüft das Zertifikat selbst und zeigt eine eigene Warnung.";
+"certificate.accept" = "Diesem Zertifikat vertrauen";
+"certificate.cancel" = "Abbrechen";
+"certificate.declined" = "Das Zertifikat wurde nicht akzeptiert.";
+"certificate.changedMeanwhile" = "Der Server hat ein anderes Zertifikat vorgelegt als das akzeptierte. Es wurde nichts gesendet.";
+"certificate.notSupported" = "Das System erlaubt Apps ein solches Zertifikat nur für Adressen im lokalen Netz: eine IP-Adresse, einen Namen ohne Punkte oder einen Namen, der auf „.local“ endet. Verwende für diese Adresse ein Zertifikat einer anerkannten Stelle wie Let’s Encrypt, oder installiere deine eigene CA auf diesem Gerät und vertraue ihr.";
+"certificate.browserStopped" = "Die Anmeldung wurde nicht abgeschlossen. Falls der Browser das Zertifikat abgelehnt hat, öffne die Seite des Servers dort einmal, lass sie zu und versuche es erneut.";

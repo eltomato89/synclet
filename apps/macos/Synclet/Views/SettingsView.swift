@@ -27,6 +27,7 @@ struct SettingsView: View {
                 .tag(Tab.offline)
         }
         .frame(width: 520, height: 380)
+        .certificatePrompt(accounts.certificateConfirmation)
     }
 }
 

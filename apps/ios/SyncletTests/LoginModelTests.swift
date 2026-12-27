@@ -50,8 +50,8 @@ final class LoginModelTests: XCTestCase {
             request.path == "/api/health" ? .json(200, #"{"ok":true}"#) : .json(404, #"{"statusCode":404,"message":"Not Found"}"#)
         }
         let model = makeModel("files.example.test", browser: FakeBrowser(redirect: FakeBrowser.echo))
-        let server = try await model.checkServer("files.example.test")
-        XCTAssertEqual(server.absoluteString, "https://files.example.test")
+        let connection = try await model.checkServer("files.example.test")
+        XCTAssertEqual(connection.server.absoluteString, "https://files.example.test")
     }
 
     func testInvalidAddressAndUnreachableServer() async {
@@ -184,6 +184,96 @@ final class LoginModelTests: XCTestCase {
         XCTAssertFalse(MockURLProtocol.requests.contains { $0.path == "/api/sync/v1/devices" })
     }
 
+    // MARK: - Certificate
+
+    private static let certificate = ServerCertificate(fingerprint: String(repeating: "ab", count: 32), validUntil: nil,
+                                                       problems: [.selfSigned])
+
+    /// A server whose certificate the system refuses until the user accepted it (the certificate
+    /// rules themselves are tested against a real TLS server in SyncletKit).
+    private func untrusted(_ input: String, browser: FakeBrowser) -> (LoginModel, () -> Void) {
+        let server = FakeSynclet(serverId: "srv1")
+        nonisolated(unsafe) var trusted = false
+        MockURLProtocol.reset { trusted ? server.respond($0) : .failure(.serverCertificateUntrusted) }
+        let model = LoginModel(accounts: harness.accounts, browser: browser, connect: {
+            SignInConnection(server: $0, session: MockURLProtocol.session(), refused: Self.certificate)
+        })
+        model.serverInput = input
+        return (model, { trusted = true })
+    }
+
+    private func waitForPrompt(_ model: LoginModel) async -> CertificatePrompt? {
+        for _ in 0..<300 where model.certificateConfirmation.prompt == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        return model.certificateConfirmation.prompt
+    }
+
+    func testUntrustedCertificateAsksAndCancelSendsNothing() async throws {
+        let browser = FakeBrowser(redirect: FakeBrowser.echo)
+        let (model, _) = untrusted("nas.local:8443", browser: browser)
+        model.start()
+        let prompt = await waitForPrompt(model)
+        XCTAssertEqual(prompt?.host, "nas.local:8443")
+        XCTAssertEqual(prompt?.certificate, Self.certificate)
+        model.certificateConfirmation.answer(false)
+        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.isBusy)
+        XCTAssertNil(model.errorMessage)
+        XCTAssertTrue(browser.openedURLs.isEmpty)
+        XCTAssertEqual(MockURLProtocol.requests.map(\.path), ["/api/health"])
+        XCTAssertNil(MockURLProtocol.requests.first?.request.value(forHTTPHeaderField: "Authorization"))
+        XCTAssertTrue(harness.accounts.entries.isEmpty)
+    }
+
+    func testAcceptedCertificateIsStoredWithTheAccount() async throws {
+        let (model, trust) = untrusted("nas.local:8443", browser: FakeBrowser(redirect: FakeBrowser.echo))
+        model.start()
+        _ = await waitForPrompt(model)
+        trust()
+        model.certificateConfirmation.answer(true)
+        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertNil(model.errorMessage)
+        XCTAssertEqual(model.step, .done(title: "jens@nas.local:8443"))
+        XCTAssertEqual(harness.accounts.entries.first?.account.pinnedCertificate, Self.certificate.fingerprint)
+    }
+
+    func testClosingTheWindowDeclinesTheCertificate() async {
+        let browser = FakeBrowser(redirect: FakeBrowser.echo)
+        let (model, trust) = untrusted("nas.local", browser: browser)
+        model.start()
+        _ = await waitForPrompt(model)
+        trust()
+        model.cancel()
+        for _ in 0..<300 where model.isBusy { try? await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.isBusy)
+        XCTAssertNil(model.certificateConfirmation.prompt)
+        XCTAssertTrue(browser.openedURLs.isEmpty)
+    }
+
+    func testPublicNameWithUntrustedCertificateExplainsTheLimit() async {
+        let (model, _) = untrusted("files.example.test", browser: FakeBrowser(redirect: FakeBrowser.echo))
+        await model.signIn()
+        XCTAssertNil(model.certificateConfirmation.prompt)
+        XCTAssertEqual(model.errorMessage,
+                       CertificateError.notSupported(host: "files.example.test", problems: [.selfSigned]).errorDescription)
+    }
+
+    func testTrustedCertificateIsNeitherAskedNorPinned() async {
+        Harness.serve(["files.example.test": FakeSynclet(serverId: "srv1")])
+        let model = makeModel("files.example.test", browser: FakeBrowser(redirect: FakeBrowser.echo))
+        await model.signIn()
+        XCTAssertNil(model.errorMessage)
+        XCTAssertNotNil(harness.accounts.entries.first)
+        XCTAssertNil(harness.accounts.entries.first?.account.pinnedCertificate)
+    }
+
+    func testHTTPToAnotherDeviceIsRefused() async {
+        MockURLProtocol.reset { _ in .html(200) }
+        let model = makeModel("http://192.168.1.10:3000", browser: FakeBrowser(redirect: FakeBrowser.echo))
+        await model.signIn()
+        XCTAssertEqual(model.errorMessage, ServerURLError.httpNotAllowed.errorDescription)
+        XCTAssertTrue(MockURLProtocol.requests.isEmpty)
+    }
+
     func testSameOrigin() {
         let base = URL(string: "https://files.example.test")!
         XCTAssertTrue(LoginModel.sameOrigin(URL(string: "https://files.example.test:443/api/health")!, base))
@@ -199,5 +289,7 @@ final class LoginModelTests: XCTestCase {
         XCTAssertEqual(model.serverInput, "http://localhost:18140")
         XCTAssertNotNil(model.notice)
         XCTAssertEqual(LoginModel.input(for: URL(string: "https://files.example.test")!), "files.example.test")
+        // An http account of an earlier version signs in again with https.
+        XCTAssertEqual(LoginModel.input(for: URL(string: "http://192.168.1.10:3000")!), "192.168.1.10:3000")
     }
 }

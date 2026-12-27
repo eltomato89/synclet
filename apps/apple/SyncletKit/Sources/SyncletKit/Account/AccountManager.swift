@@ -74,7 +74,8 @@ public final class AccountManager: Sendable {
     public let credentials: CredentialStore
     public let accounts: AccountStore
     private let domains: FileProviderDomainControlling
-    private let session: URLSession
+    /// Replaces the network in tests; `nil`: ``AccountSessions``.
+    private let session: URLSession?
     private let deviceName: String
     private let installationID: @Sendable () async -> String?
 
@@ -83,7 +84,7 @@ public final class AccountManager: Sendable {
     ///   - installationID: hashed installation id (default: ``InstallationID/current()``).
     public init(credentials: CredentialStore, accounts: AccountStore,
                 domains: FileProviderDomainControlling = SystemFileProviderDomains(),
-                session: URLSession = .shared,
+                session: URLSession? = nil,
                 deviceName: String = AccountManager.defaultDeviceName(),
                 installationID: @escaping @Sendable () async -> String? = { await MainActor.run { InstallationID.current() } }) {
         self.credentials = credentials
@@ -107,14 +108,17 @@ public final class AccountManager: Sendable {
     /// Registers this device with the login's access token, fetches `/account`, stores
     /// token and metadata (upsert by account key) and adds the domain unless it exists.
     /// Finally ends the login session (the refresh token is not needed any more).
+    ///
+    /// - Parameter pin: the certificate the user accepted for `server` (`nil`: the system trusts it).
     @discardableResult
-    public func add(server: URL, tokens: AppTokens) async throws -> StoredAccount {
-        let auth = AuthAPI(session: session)
+    public func add(server: URL, tokens: AppTokens, pin: PinnedCertificate? = nil) async throws -> StoredAccount {
+        let connection = SignInConnection(server: server, pin: pin, session: session)
+        let auth = AuthAPI(session: connection.session)
         let registration = try await auth.registerDevice(server: server, accessToken: tokens.accessToken,
                                                          name: deviceName, installationId: await installationID())
         // The login session is not needed after the registration – end it whatever happens next.
         do {
-            let stored = try await activate(registration: registration, server: server)
+            let stored = try await activate(registration: registration, connection: connection)
             await auth.endSession(server: server, refreshToken: tokens.refreshToken)
             return stored
         } catch {
@@ -126,8 +130,9 @@ public final class AccountManager: Sendable {
 
     /// Second half of ``add(server:tokens:)``. If `addDomain` fails, token and metadata
     /// stay stored; ``restoreMissingDomains()`` (called at app start) adds the domain later.
-    private func activate(registration: SyncDeviceRegistration, server: URL) async throws -> StoredAccount {
-        let deviceClient = SyncAPIClient(baseURL: server, token: registration.token, session: session)
+    private func activate(registration: SyncDeviceRegistration, connection: SignInConnection) async throws -> StoredAccount {
+        let server = connection.server
+        let deviceClient = SyncAPIClient(baseURL: server, token: registration.token, session: connection.session)
         // `/account` with the new device token (authoritative for `spaces`); the
         // registration's copy is the fallback.
         let account = (try? await deviceClient.account()) ?? registration.account
@@ -149,7 +154,10 @@ public final class AccountManager: Sendable {
         // The new token is stored: sign the previous device out (best effort, bounded). The
         // server may already have revoked it (same installationId, §2.2) – that is fine.
         if let previousToken, previousToken != registration.token {
-            let previousClient = SyncAPIClient(baseURL: previousServer, token: previousToken, session: session)
+            // Still the previous account's certificate, unless it is the same server.
+            let previousSession = UploadRequestBuilder.isSameOrigin(previousServer, server)
+                ? connection.session : self.session(for: key)
+            let previousClient = SyncAPIClient(baseURL: previousServer, token: previousToken, session: previousSession)
             await Self.bestEffort(timeout: .seconds(3)) { try? await previousClient.revokeCurrentDevice() }
         }
 
@@ -157,10 +165,43 @@ public final class AccountManager: Sendable {
             key: key, serverURL: server, userId: account.userId, username: account.slug,
             displayName: account.displayName, spaces: account.spaces,
             deviceName: registration.device.name, deviceId: registration.device.id, email: account.email,
-            signedInAt: tokenStoredAt))
+            signedInAt: tokenStoredAt, pinnedCertificate: connection.pin?.fingerprint))
+        if let pin = connection.pin { try accept(pin, server: server) }
+        CertificateSignal.clear(accounts: accounts, key: key)
 
         try await ensureDomain(stored)
         return stored
+    }
+
+    // MARK: - Server certificate
+
+    /// The session of an account's connections: system-trusted certificates and the account's own pinned one.
+    public func session(for key: String, _ purpose: AccountSessions.Purpose = .api) -> URLSession {
+        session ?? AccountSessions.session(for: key, in: accounts, purpose)
+    }
+
+    /// After a refused certificate: connects without credentials and, when the certificate is
+    /// still neither trusted nor the accepted one, asks the user. Accepting stores it; syncing goes
+    /// on with the next connection. Only for the app, on the user's request.
+    /// - Throws: ``CertificateError``, or ``SyncAPIError`` when the server cannot be reached.
+    public func checkCertificate(key: String, connection: SignInConnection? = nil,
+                                 confirm: @MainActor @Sendable (CertificatePrompt) async -> Bool) async throws {
+        guard let account = accounts.account(key: key) else { return }
+        let connection = connection ?? SignInConnection(server: account.serverURL, pin: account.pin, session: session)
+        try await connection.establish(previousFingerprint: account.pin?.fingerprint, isSignIn: false, confirm: confirm)
+        if let pin = connection.pin, pin != account.pin { try accept(pin, server: account.serverURL) }
+        CertificateSignal.clear(accounts: accounts, key: key)
+    }
+
+    /// Stores the accepted certificate with every account of this origin.
+    private func accept(_ pin: PinnedCertificate, server: URL) throws {
+        for account in accounts.all() where UploadRequestBuilder.isSameOrigin(account.serverURL, server) {
+            try accounts.update(key: account.key) {
+                guard $0.serverURL == account.serverURL else { return }
+                $0.pinnedCertificate = pin.fingerprint
+            }
+            CertificateSignal.clear(accounts: accounts, key: account.key)
+        }
     }
 
     /// Stores an account whose device token was registered elsewhere (the iOS app's DEBUG
@@ -169,7 +210,7 @@ public final class AccountManager: Sendable {
     /// registered or revoked; a rejected token stores nothing.
     @discardableResult
     public func addRegistered(server: URL, deviceToken: String) async throws -> StoredAccount {
-        let account = try await SyncAPIClient(baseURL: server, token: deviceToken, session: session).account()
+        let account = try await SyncAPIClient(baseURL: server, token: deviceToken, session: session ?? .shared).account()
         let key = account.organizationId
         let tokenStoredAt = Date()
         try credentials.save(token: deviceToken, for: key)
@@ -205,7 +246,7 @@ public final class AccountManager: Sendable {
             throw error
         }
         if let account = accounts.account(key: key), let token = credentials.token(for: key) {
-            let client = SyncAPIClient(baseURL: account.serverURL, token: token, session: session)
+            let client = SyncAPIClient(baseURL: account.serverURL, token: token, session: session(for: key))
             await Self.bestEffort(timeout: timeout) { try? await client.revokeCurrentDevice() }
         }
         credentials.delete(for: key)
@@ -258,7 +299,7 @@ public final class AccountManager: Sendable {
         return SyncAPIClient(baseURL: account.serverURL, token: {
             guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
             return token
-        }, session: session)
+        }, session: session(for: key))
     }
 
     /// Re-adds domains of stored accounts that the system lost. Returns the keys restored.
@@ -277,10 +318,12 @@ public final class AccountManager: Sendable {
     /// (the caller then signals the root container).
     @discardableResult
     public func updateSpaces(key: String, spaces: [SyncSpace]) throws -> Bool {
-        guard var account = accounts.account(key: key), account.spaces != spaces else { return false }
-        account.spaces = spaces
-        try accounts.upsert(account)
-        return true
+        var changed = false
+        try accounts.update(key: key) { account in
+            changed = account.spaces != spaces
+            account.spaces = spaces
+        }
+        return changed
     }
 }
 

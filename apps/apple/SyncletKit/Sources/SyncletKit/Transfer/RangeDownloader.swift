@@ -51,7 +51,8 @@ public final class RangeDownloader: Sendable {
             }
             try await api.authorize(&request)
 
-            let stream = StreamingTask(handle: handle, resumeOffset: have, progress: progress)
+            let stream = StreamingTask(handle: handle, resumeOffset: have, progress: progress,
+                                       trust: api.session.delegate as? ServerTrust)
             let outcome = await stream.run(request, configuration: api.session.configuration)
             if let response = outcome.response {
                 if response.statusCode == 200 || response.statusCode == 206 {
@@ -129,6 +130,8 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
 
     private let handle: FileHandle
     private let progress: Progress?
+    /// Decides about the server's certificate like the API session does (`nil`: system validation).
+    private let trust: ServerTrust?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Outcome, Never>?
     private var response: HTTPURLResponse?
@@ -140,7 +143,8 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
     private(set) var errorBody = Data()
     static let maxErrorBody = 64 << 10
 
-    init(handle: FileHandle, resumeOffset: Int64, progress: Progress?) {
+    init(handle: FileHandle, resumeOffset: Int64, progress: Progress?, trust: ServerTrust?) {
+        self.trust = trust
         self.handle = handle
         self.bytesOnDisk = resumeOffset
         self.progress = progress
@@ -203,6 +207,17 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
         completionHandler(.allow)
     }
 
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        guard let trust else { return completionHandler(.performDefaultHandling, nil) }
+        trust.urlSession(session, didReceive: challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(ServerTrust.redirect(from: response.url, to: request))
+    }
+
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard writing else {
             errorBody.append(data.prefix(Self.maxErrorBody - errorBody.count))
@@ -229,7 +244,7 @@ private final class StreamingTask: NSObject, URLSessionDataDelegate, @unchecked 
         } else if let error {
             if let urlError = error as? URLError {
                 result = .failure(urlError.code == .cancelled ? CancellationError()
-                                  : SyncAPIError.transport(urlError.code, message: urlError.localizedDescription))
+                                  : SyncAPIError(urlError))
             } else {
                 result = .failure(SyncAPIError.transport(.unknown, message: String(describing: error)))
             }

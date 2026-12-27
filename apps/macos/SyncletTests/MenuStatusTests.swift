@@ -72,6 +72,14 @@ final class MenuStatusTests: XCTestCase {
         XCTAssertEqual(Set(symbols).count, symbols.count)
     }
 
+    func testRefusedCertificateIsShownBeforeOffline() {
+        let state = derive(.offline, status: .certificateRefused(changed: true))
+        XCTAssertEqual(state, .certificate(changed: true))
+        XCTAssertTrue(AccountMenuState(kind: state).showsCheckCertificate)
+        XCTAssertFalse(AccountMenuState(kind: .offline).showsCheckCertificate)
+        XCTAssertTrue(AccountMenuState.showsBadge(statuses: [.certificateRefused(changed: false)], problems: [], now: now))
+    }
+
     func testRelativeSyncTimeInBothLanguages() {
         let twoMinutes = now.addingTimeInterval(-120)
         XCTAssertEqual(AccountMenuState.relative(twoMinutes, now: now, locale: Locale(identifier: "de_DE")), "vor 2 Minuten")

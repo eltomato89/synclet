@@ -482,7 +482,7 @@ public final class SyncAPIClient: Sendable {
             return try await operation()
         } catch let error as URLError {
             if error.code == .cancelled { throw CancellationError() }
-            throw SyncAPIError.transport(error.code, message: error.localizedDescription)
+            throw SyncAPIError(error)
         }
     }
 

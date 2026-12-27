@@ -1,0 +1,23 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synclet verbindet sich mit deinem Server, wenn er in deinem lokalen Netz steht."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Synclet connects to your server when it is in your local network."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

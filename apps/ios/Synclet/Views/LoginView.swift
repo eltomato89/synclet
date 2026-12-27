@@ -45,6 +45,7 @@ struct LoginView: View {
                 }
             }
         }
+        .certificatePrompt(model.certificateConfirmation)
         // Closing the sheet stops the browser login.
         .onDisappear { model.cancel() }
         .interactiveDismissDisabled(model.isBusy)

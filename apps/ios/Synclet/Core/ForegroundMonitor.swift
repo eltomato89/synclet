@@ -380,15 +380,6 @@ final class ForegroundMonitor {
 // MARK: - Production
 
 extension ForegroundMonitor {
-    /// Session of the event streams (no cache, fails fast while offline).
-    private static let streamSession: URLSession = {
-        let configuration = URLSessionConfiguration.default
-        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        configuration.urlCache = nil
-        configuration.waitsForConnectivity = false
-        return URLSession(configuration: configuration)
-    }()
-
     /// The monitor of a stored account, wired to the system (`NSFileProviderManager`, keychain).
     static func live(account: StoredAccount, manager: AccountManager, resolver: FileProviderResolving,
                      domains: FileProviderDomainControlling = SystemFileProviderDomains(),
@@ -400,7 +391,7 @@ extension ForegroundMonitor {
         let stream = EventStream(url: EventStream.url(origin: account.serverURL), token: {
             guard let token = credentials.token(for: key) else { throw SyncAPIError.unauthorized(message: "no device token") }
             return token
-        }, session: streamSession)
+        }, session: manager.session(for: key, .events))
         let dependencies = Dependencies(
             events: { stream.events() },
             signal: { item in await domains.signalEnumerator(domainIdentifier: key16, container: item) },

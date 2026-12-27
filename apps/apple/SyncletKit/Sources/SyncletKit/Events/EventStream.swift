@@ -223,7 +223,8 @@ public final class EventStream: Sendable {
         let bytes: URLSession.AsyncBytes
         let http: HTTPURLResponse
         do {
-            let (stream, response) = try await session.bytes(for: request)
+            // `bytes(for:)` never asks the session's delegate about the server's certificate, only the task's.
+            let (stream, response) = try await session.bytes(for: request, delegate: session.delegate as? ServerTrust)
             guard let response = response as? HTTPURLResponse else {
                 return .disconnected(.http(status: 0), openFor: nil, retryAfter: nil, serverRetry: nil)
             }
@@ -266,7 +267,7 @@ public final class EventStream: Sendable {
         if Task.isCancelled || error is CancellationError { return .cancelled }
         if let urlError = error as? URLError {
             // A `.cancelled` we did not cause (session/system) is a disconnect like any other.
-            return .disconnected(.network(urlError.code), openFor: nil, retryAfter: nil, serverRetry: nil)
+            return .disconnected(.network(urlError.isCertificateFailure ? .serverCertificateUntrusted : urlError.code), openFor: nil, retryAfter: nil, serverRetry: nil)
         }
         return .disconnected(.network(.unknown), openFor: nil, retryAfter: nil, serverRetry: nil)
     }

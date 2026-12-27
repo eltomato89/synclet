@@ -47,6 +47,10 @@ struct AccountsView: View {
             .sheet(item: $login) { target in
                 LoginView(model: LoginModel(accounts: accounts, prefill: target.prefill))
             }
+            .certificatePrompt(accounts.certificateConfirmation)
+            .alert("Certificate not accepted", isPresented: showsCertificateError, presenting: accounts.certificateError) { _ in
+                Button("OK") {}
+            } message: { Text(verbatim: $0) }
             .confirmationDialog(signOutTitle, isPresented: showsSignOut, titleVisibility: .visible,
                                 presenting: signOutCandidate) { entry in
                 Button("Sign Out", role: .destructive) { signOut(entry) }
@@ -67,6 +71,11 @@ struct AccountsView: View {
     private func row(_ entry: AccountEntry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             AccountRow(entry: entry)
+            if case .certificateRefused = entry.status {
+                Button("Check Certificate…") { Task { await accounts.checkCertificate(key: entry.id) } }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("accounts.certificate.\(entry.account.username)")
+            }
             HStack {
                 Button("Sign In Again") {
                     login = LoginTarget(prefill: entry.account)
@@ -93,6 +102,10 @@ struct AccountsView: View {
 
     private var showsSignOut: Binding<Bool> {
         Binding(get: { signOutCandidate != nil }, set: { if !$0 { signOutCandidate = nil } })
+    }
+
+    private var showsCertificateError: Binding<Bool> {
+        Binding(get: { accounts.certificateError != nil }, set: { if !$0 { accounts.certificateError = nil } })
     }
 
     private var showsFailure: Binding<Bool> {

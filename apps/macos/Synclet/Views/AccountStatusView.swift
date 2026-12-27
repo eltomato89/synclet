@@ -15,6 +15,15 @@ struct AccountStatusView: View {
         if state.showsSignInAgain {
             Button("Sign In Again…") { actions.signIn(entry.account) }
         }
+        if state.showsCheckCertificate {
+            Button("Check Certificate…") { actions.checkCertificate(entry.id) }
+        }
+        if entry.account.isUnencrypted {
+            Label("Connection not encrypted. Sign in again with an https:// address.", systemImage: "lock.open")
+            if !state.showsSignInAgain {
+                Button("Sign In Again…") { actions.signIn(entry.account) }
+            }
+        }
         Button("Open in Finder") { actions.openInFinder(entry.id) }
         Button("Open Web") { actions.openWeb(entry.id) }
     }

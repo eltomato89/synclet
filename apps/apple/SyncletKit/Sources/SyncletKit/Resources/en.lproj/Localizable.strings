@@ -38,3 +38,29 @@
 /* Changes kept at a sign-out (PreservedFolder). */
 "preserved.folder" = "Synclet – Saved";
 "preserved.unreadable" = "The changes that have not been uploaded could not be read.";
+
+/* Server address and certificate (Security/). */
+"error.certificate" = "The server’s certificate is not trusted. Check it in Synclet under “Accounts”.";
+"error.invalidAddress" = "Please enter a valid server address, e.g. files.example.com.";
+"error.httpNotAllowed" = "Only https:// addresses are allowed. A self-signed certificate works too: Synclet asks before it accepts one.";
+"certificate.title" = "The certificate of “%@” is not trusted";
+"certificate.changed" = "The server’s certificate has changed";
+"certificate.selfSigned" = "It is self-signed: no authority confirms whose certificate it is.";
+"certificate.unknownAuthority" = "It was issued by an authority this device does not know.";
+"certificate.wrongName" = "It was issued for a different name or address.";
+"certificate.expired" = "It has expired.";
+"certificate.notYetValid" = "It is not valid yet.";
+"certificate.other" = "The system does not accept it.";
+"certificate.server" = "Server";
+"certificate.fingerprint" = "Fingerprint (SHA-256)";
+"certificate.previous" = "Previous fingerprint (SHA-256)";
+"certificate.new" = "New fingerprint (SHA-256)";
+"certificate.validUntil" = "Valid until";
+"certificate.compare" = "Compare the fingerprint with the one shown on the server. If it differs or you are not sure, cancel: someone could be intercepting the connection.";
+"certificate.browser" = "The browser that opens for signing in checks the certificate itself and shows its own warning.";
+"certificate.accept" = "Trust This Certificate";
+"certificate.cancel" = "Cancel";
+"certificate.declined" = "The certificate was not accepted.";
+"certificate.changedMeanwhile" = "The server presented another certificate than the one you accepted. Nothing was sent.";
+"certificate.notSupported" = "The system lets apps accept such a certificate only for addresses in the local network: an IP address, a name without dots or a name ending in “.local”. For this address, use a certificate from a recognized authority such as Let’s Encrypt, or install and trust your own CA on this device.";
+"certificate.browserStopped" = "The sign-in was not finished. If the browser refused the certificate, open the server’s page there once and allow it, then try again.";
