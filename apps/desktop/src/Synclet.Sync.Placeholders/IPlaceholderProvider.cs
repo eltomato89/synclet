@@ -32,7 +32,7 @@ public interface IPlaceholderProvider
     /// </summary>
     void Update(string path, PlaceholderInfo info, bool dehydrate);
 
-    /// <summary>Moves or renames a file or folder (content and placeholder state stay); the target does not exist.</summary>
+    /// <summary>Moves or renames a file or folder (content and placeholder state stay, also in sync); the target does not exist.</summary>
     void Move(string fromPath, string toPath);
 
     /// <summary>Deletes a file or an empty folder.</summary>
@@ -40,7 +40,7 @@ public interface IPlaceholderProvider
 
     /// <summary>
     /// After a remote delete: deletes the file at <paramref name="path"/>, but only if it still has the stamps
-    /// <paramref name="mtime"/> and <paramref name="size"/> (what was last synced). Returns false and changes nothing
+    /// <paramref name="mtime"/> and <paramref name="size"/> (what was last synced) and nothing wrote to it since. Returns false and changes nothing
     /// when the file changed. A real file system checks the stamps and deletes through one exclusive handle (no write
     /// may slip in between); the default suits simulations whose caller checked the stamps itself.
     /// </summary>

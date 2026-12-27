@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 using Synclet.Sync.Placeholders;
 using Vanara.PInvoke;
 using static Vanara.PInvoke.CldApi;
@@ -140,8 +141,10 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
     {
         var from = _fs.ToFullPath(fromPath);
         var to = _fs.ToFullPath(toPath);
+        var inSync = ReadBasicInfo(from) is { InSync: true };
         if (Directory.Exists(from)) Directory.Move(from, to);
         else File.Move(from, to);
+        if (inSync && ReadBasicInfo(to) is { InSync: false }) SetInSync(toPath, true); // a move clears it
     }
 
     public void Delete(string path)
@@ -160,7 +163,8 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
     }
 
     /// <summary>
-    /// Deletes the file only if it still has the stamps <paramref name="mtime"/> and <paramref name="size"/>, checked on
+    /// Deletes the file only if it still has the stamps <paramref name="mtime"/> and <paramref name="size"/> and is an
+    /// in-sync (or online-only) placeholder, checked on
     /// the one exclusive handle the delete goes through: no program can write it between check and delete. Returns false
     /// (nothing changed) when it changed; throws (sharing violation) when it is open elsewhere. Read-only files are
     /// deleted without touching their attributes. Nothing there: true.
@@ -174,7 +178,8 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
         var (attrs, _) = NativeMethods.GetFileInfo(handle);
         if ((attrs & FileAttributes.Directory) != 0) return false;
         var (m, s) = NativeMethods.GetFileStamps(handle);
-        if (m != mtime || s != size)
+        var unchanged = ReadBasicInfo(handle) is { } info && (info.InSync || (attrs & (NativeMethods.RecallOnDataAccess | FileAttributes.Offline)) != 0);
+        if (m != mtime || s != size || !unchanged)
         {
             _log.Info($"Not deleting {path}: it changed since its last sync.");
             return false;
@@ -377,20 +382,29 @@ public sealed class CloudFilesPlaceholders : IPlaceholderProvider
     }
 
     /// <summary>The server id in the placeholder at an OS path; null when it is a regular item.</summary>
-    internal static string? ReadIdentity(string full)
+    internal static string? ReadIdentity(string full) => ReadBasicInfo(full)?.Identity;
+
+    /// <summary>Server id and in-sync state of the placeholder at an OS path; null when it is a regular item.</summary>
+    internal static (string? Identity, bool InSync)? ReadBasicInfo(string full)
+    {
+        using var handle = NativeMethods.OpenForPlaceholderUpdate(full);
+        return ReadBasicInfo(handle);
+    }
+
+    private static (string? Identity, bool InSync)? ReadBasicInfo(SafeFileHandle handle)
     {
         // CF_PLACEHOLDER_BASIC_INFO: pin state, in-sync state (4 bytes each), file id, sync root file id (8 bytes each),
         // identity length (4 bytes), identity.
-        const int lengthOffset = 24, identityOffset = 28;
+        const int inSyncOffset = 4, lengthOffset = 24, identityOffset = 28;
         const int size = identityOffset + 4096; // CF_PLACEHOLDER_MAX_FILE_IDENTITY_LENGTH
-        using var handle = NativeMethods.OpenForPlaceholderUpdate(full);
         var buffer = Marshal.AllocHGlobal(size);
         try
         {
             if (CfGetPlaceholderInfo(NativeMethods.ToHFile(handle), CF_PLACEHOLDER_INFO_CLASS.CF_PLACEHOLDER_INFO_BASIC, buffer, size, out _).Failed)
                 return null;
             var length = Marshal.ReadInt32(buffer, lengthOffset);
-            return length is > 0 and <= size - identityOffset ? Marshal.PtrToStringUTF8(buffer + identityOffset, length) : null;
+            return (length is > 0 and <= size - identityOffset ? Marshal.PtrToStringUTF8(buffer + identityOffset, length) : null,
+                Marshal.ReadInt32(buffer, inSyncOffset) == (int)CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC);
         }
         finally
         {

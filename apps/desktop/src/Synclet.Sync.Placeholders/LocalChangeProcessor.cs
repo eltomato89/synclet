@@ -25,7 +25,7 @@ namespace Synclet.Sync.Placeholders;
 /// after completion the file becomes an in-sync placeholder. Queued uploads are remembered in
 /// <see cref="LocalState"/>, so completions after a restart are matched.
 /// New folders → <c>CreateFolderAsync</c>, then their content (recursively).</item>
-/// <item>Tracked files whose mtime or size differ → upload with <c>BaseEtag = "v&lt;synced version&gt;"</c>.</item>
+/// <item>Tracked files that changed (<see cref="PlaceholderEngine.IsUnchanged"/>) → upload with <c>BaseEtag = "v&lt;synced version&gt;"</c>.</item>
 /// </list>
 /// <see cref="IgnoreRules"/> names are never uploaded, except scratch names a user may give
 /// (<see cref="IgnoreRules.IsScratchName"/>) once the item stayed unchanged for <see cref="ScratchLimit"/>. What <see cref="Policy"/> forbids is undone (renames moved
@@ -640,6 +640,7 @@ public sealed class LocalChangeProcessor : IDisposable
             {
                 _state.Rebase(from, to);
                 _state.Upsert(_state.Get(to)! with { LocalName = RelPath.Name(to) });
+                MarkMoved(to);
                 return 0;
             });
             Resolved(from);
@@ -665,6 +666,7 @@ public sealed class LocalChangeProcessor : IDisposable
         {
             _state.Rebase(from, to);
             _state.Upsert(_state.Get(to)! with { LocalName = RelPath.Name(to), ServerName = newName ?? entry.ServerName });
+            MarkMoved(to); // before the server answers: a new version that comes with the answer must find it clean
             return 0;
         });
 
@@ -708,6 +710,18 @@ public sealed class LocalChangeProcessor : IDisposable
         });
         Resolved(from);
         Requeue(from, to, round);
+    }
+
+    private void MarkMoved(string path)
+    {
+        try
+        {
+            _engine.MarkMoved(path);
+        }
+        catch (Exception e)
+        {
+            RaiseError(e); // the move itself goes on; the file is evaluated again after it
+        }
     }
 
     /// <summary>
@@ -1059,7 +1073,12 @@ public sealed class LocalChangeProcessor : IDisposable
             return (e, l);
         });
         if (entry is null || local is null) return Task.CompletedTask;
-        if (local.ModifiedTicksUtc == entry.LocalMtime && local.Size == entry.LocalSize) return Task.CompletedTask;
+        if (_engine.Locked(() =>
+            {
+                if (!_engine.IsUnchanged(entry, local)) return false;
+                if (_fs.IsOnlineOnly(entry.Path)) MarkMoved(entry.Path);
+                return true;
+            })) return Task.CompletedTask;
         var decision = Policy.CanWrite(entry.Path);
         if (!decision.Allowed)
         {

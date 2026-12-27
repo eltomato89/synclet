@@ -621,6 +621,28 @@ public sealed class PlaceholderEngineTests : IDisposable
     }
 
     [Fact]
+    public void Edit_that_keeps_time_and_size_survives_remote_changes()
+    {
+        var file = Add(File("f1", Root, "a.txt"));
+        Start();
+        var path = $"{Top}/a.txt";
+        Assert.Equal("f1 v1", _fs.ReadText(path));
+        _fs.Find(path)!.Size = 5;
+        _fs.UserWriteKeepingStamps(path, "local");
+
+        var newer = file with { Version = 2, Size = 9, ContentEtag = "v2" };
+        _view.Items["f1"] = newer;
+        _engine.OnRemoteChanged([new ItemChange(file, newer)]);
+        Assert.Equal("local", _fs.ReadText(path));
+        Assert.Equal(1, _state.GetByItem("f1")!.SyncedVersion);
+
+        _view.Items.Remove("f1");
+        _engine.OnRemoteChanged([new ItemChange(newer, null)]);
+        Assert.Equal("local", _fs.ReadText(path));
+        Assert.Equal([path], _engine.UnsyncedLocalPaths());
+    }
+
+    [Fact]
     public void Remove_gone_leaves_items_the_server_still_has()
     {
         Add(File("f1", Root, "da.txt"));

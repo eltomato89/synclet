@@ -23,7 +23,7 @@ namespace Synclet.Sync.Placeholders;
 /// leaves the name in the same batch (names swapped or rotated): then it is moved to a temporary name first. Placeholders
 /// of read-only spaces are read-only; the state applied per space is remembered (<see cref="LocalState.SpaceReadOnly"/>),
 /// so a tree is only changed when it changes. A file is dirty when its local mtime or size differs from the remembered
-/// values. A removed space's locally changed or new files stay as local files and are reported once
+/// values or Windows no longer has it in sync. A removed space's locally changed or new files stay as local files and are reported once
 /// (<see cref="LocalProblemCodes.SpaceRemovedLocalFiles"/>).
 /// </summary>
 /// <remarks>
@@ -207,7 +207,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
                         RestoreMissing(entry.Path, id, batch);
                         return;
                     }
-                    if (local.IsFolder != entry.IsFolder || IsDirty(entry, local)) return;
+                    if (local.IsFolder != entry.IsFolder || (!entry.IsFolder && StampsDiffer(entry, local))) return;
                     var modified = local.IsFolder ? _time.GetUtcNow() : new DateTimeOffset(local.ModifiedTicksUtc, TimeSpan.Zero);
                     _ph.ConvertToPlaceholder(entry.Path, new PlaceholderInfo(id, entry.LocalName, entry.IsFolder, local.Size,
                         modified, modified, top.ItemId is { } root && readOnlyRoots.Contains(root)));
@@ -871,7 +871,7 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
             // The remote change of this version came first and found the file clean (it holds what was uploaded):
             // already applied, with the file's current stamps.
             if (entry.SyncedVersion == item.Version && _fs.GetEntry(entry.Path) is { } same
-                && same.ModifiedTicksUtc == entry.LocalMtime && same.Size == entry.LocalSize)
+                && IsUnchanged(entry, same))
                 return;
             var clean = stampsKnown && _fs.GetEntry(entry.Path) is { } local
                 && local.ModifiedTicksUtc == mtime && local.Size == size;
@@ -930,7 +930,11 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     /// <summary>Undoes a local rename/move on disk only: <paramref name="diskPath"/> goes back to <paramref name="originalPath"/>.</summary>
     internal void RevertMove(string diskPath, string originalPath)
     {
-        lock (_lock) _ph.Move(diskPath, originalPath);
+        lock (_lock)
+        {
+            _ph.Move(diskPath, originalPath);
+            MarkMoved(originalPath);
+        }
     }
 
     /// <summary>Is a remote item that would be placed at a claimed path? Then it is skipped (remembered for the claim).</summary>
@@ -1131,8 +1135,30 @@ public sealed class PlaceholderEngine : ISyncHost, IDisposable
     private (long Mtime, long Size) Stamp(string path, PlaceholderInfo info) =>
         _fs.GetEntry(path) is { } e ? (e.ModifiedTicksUtc, e.Size) : (info.ModifiedAt.UtcTicks, info.Size);
 
-    private static bool IsDirty(StateEntry entry, FileEntry local) =>
-        !entry.IsFolder && (local.ModifiedTicksUtc != entry.LocalMtime || local.Size != entry.LocalSize);
+    private bool IsDirty(StateEntry entry, FileEntry local) => !entry.IsFolder && !IsUnchanged(entry, local);
+
+    /// <summary>
+    /// Does the file hold what was last synced? Its time and size are the remembered ones, and it is still the item's
+    /// placeholder that nothing wrote to (a write that keeps time and size only clears the in-sync state). Content that is
+    /// not here cannot have been changed here.
+    /// </summary>
+    internal bool IsUnchanged(StateEntry entry, FileEntry local) =>
+        !StampsDiffer(entry, local) && _fs.GetItemId(entry.Path) == entry.ItemId
+        && (_fs.IsInSync(entry.Path) || _fs.IsOnlineOnly(entry.Path));
+
+    private static bool StampsDiffer(StateEntry entry, FileEntry local) =>
+        local.ModifiedTicksUtc != entry.LocalMtime || local.Size != entry.LocalSize;
+
+    /// <summary>
+    /// A rename or move clears the in-sync state of an item, but not its content: an item that is otherwise unchanged is
+    /// marked in sync again, or it could never be updated or freed any more (call under the engine lock).
+    /// </summary>
+    internal void MarkMoved(string path)
+    {
+        if (_state.Get(path) is not { ItemId: { } id } entry || _fs.GetEntry(path) is not { } local) return;
+        if (!entry.IsFolder && StampsDiffer(entry, local)) return;
+        if (_fs.GetItemId(path) == id && !_fs.IsInSync(path)) _ph.SetInSync(path, true);
+    }
 
     private static void Guard(string itemId, Batch batch, Action work, ItemRecord? old = null)
     {
