@@ -16,6 +16,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import tech.jensk.synclet.core.api.SyncApi
 import tech.jensk.synclet.core.api.SyncItem
@@ -25,7 +27,8 @@ import tech.jensk.synclet.core.api.SyncJson
  * Persistent upload queue (one process: app, provider, share and worker share one instance):
  *   <dir>/queue.json   {"v":1,"entries":[…]}, written atomically under a mutex
  *   <dir>/<id>         private copy of the source; <id>.part while copying
- * A broken or newer file is moved to queue.json.corrupt-<time> and the queue starts empty.
+ * A broken or newer file is moved to queue.json.corrupt-<time>; its readable entries are listed as FAILED, and copies
+ * without an entry stay for [SET_ASIDE_RETENTION_MS]. A file that cannot be read at all is left alone: load() throws.
  */
 class UploadQueue(private val dir: File, private val clock: () -> Long = System::currentTimeMillis) {
     @Serializable private data class QueueFile(val v: Int = VERSION, val entries: List<UploadEntry> = emptyList())
@@ -229,6 +232,11 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
         if (kept.size != state.value.size) write(kept)
         val ids = kept.map { it.id }.toSet()
         withContext(Dispatchers.IO) {
+            val (expired, setAside) = dir.listFiles().orEmpty().filter { it.name.startsWith(SET_ASIDE) }
+                .partition { (it.name.removePrefix(SET_ASIDE).toLongOrNull() ?: 0) < clock() - SET_ASIDE_RETENTION_MS }
+            expired.forEach { it.delete() }
+            // The copies of a queue file that was set aside look like orphans but are pending uploads.
+            if (setAside.isNotEmpty()) return@withContext
             dir.listFiles()?.forEach { f ->
                 val name = f.name
                 val keep = name.startsWith("queue.json") || name in ids ||
@@ -245,21 +253,39 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
 
     private suspend fun ensureLoaded() {
         if (loaded) return
-        state.value = withContext(Dispatchers.IO) { dir.mkdirs(); read() }
+        withContext(Dispatchers.IO) {
+            dir.mkdirs()
+            if (!file.exists()) return@withContext
+            val text = file.readText()                // an IOException says nothing about the content: try again later
+            val parsed = try {
+                SyncJson.decodeFromString(QueueFile.serializer(), text).takeIf { it.v == VERSION }
+            } catch (e: IllegalArgumentException) {   // includes SerializationException
+                null
+            }
+            if (parsed != null) {
+                state.value = parsed.entries
+            } else {
+                val aside = File(dir, "$SET_ASIDE${clock()}")
+                if (!file.renameTo(aside)) throw IOException("cannot set the unusable queue file aside")
+                state.value = salvage(text)
+                try { write(state.value) } catch (e: IOException) { /* listed now, persisted with the next change */ }
+            }
+        }
         loaded = true
     }
 
-    private fun read(): List<UploadEntry> {
-        if (!file.exists()) return emptyList()
-        return try {
-            val parsed = SyncJson.decodeFromString(QueueFile.serializer(), file.readText())
-            if (parsed.v == VERSION) parsed.entries else { moveAside(); emptyList() }
-        } catch (e: Exception) {
-            moveAside(); emptyList()
+    /** Unfinished uploads of an unusable queue file, one by one; they wait for the user ("Try Again"). */
+    private fun salvage(text: String): List<UploadEntry> {
+        val entries = try {
+            (SyncJson.parseToJsonElement(text) as? JsonObject)?.get("entries") as? JsonArray
+        } catch (e: IllegalArgumentException) {
+            null
         }
+        return entries.orEmpty().mapNotNull { element ->
+            try { SyncJson.decodeFromJsonElement(UploadEntry.serializer(), element) } catch (e: IllegalArgumentException) { null }
+        }.filter { it.status != UploadStatus.DONE && copyFile(it.id).isFile }
+            .map { it.copy(status = UploadStatus.FAILED, failure = it.failure ?: UploadFailure.OTHER, finishedAt = it.finishedAt ?: clock()) }
     }
-
-    private fun moveAside() { file.renameTo(File(dir, "queue.json.corrupt-${clock()}")) }
 
     private suspend fun write(entries: List<UploadEntry>) {
         withContext(Dispatchers.IO) {
@@ -293,6 +319,8 @@ class UploadQueue(private val dir: File, private val clock: () -> Long = System:
     private companion object {
         const val VERSION = 1
         const val DONE_RETENTION_MS = 24 * 3_600_000L
+        const val SET_ASIDE = "queue.json.corrupt-"
+        const val SET_ASIDE_RETENTION_MS = 30 * 24 * 3_600_000L
     }
 }
 

@@ -69,6 +69,46 @@ class UploadQueueTest {
         assertTrue(File(tmp.root, "uploads").list()!!.any { it.startsWith("queue.json.corrupt-") })
     }
 
+    @Test fun anUnusableQueueFileNeverCostsTheCopies() = runBlocking {
+        for (broken in listOf("{\"v\":1,\"entries\":[{", "{\"v\":2,\"entries\":[]}")) {
+            val dir = File(tmp.root, "uploads").apply { deleteRecursively(); mkdirs() }
+            File(dir, "queue.json").writeText(broken)
+            File(dir, "one").writeText("1"); File(dir, "two").writeText("2")
+            queue().run { load(); prune() }
+            now += 24 * 3_600_000L + 1
+            queue().run { load(); prune() }                   // nor at the next start
+            assertEquals(broken, "1", File(dir, "one").readText())
+            assertEquals(broken, "2", File(dir, "two").readText())
+
+            now += 30 * 24 * 3_600_000L                       // nobody came back for them
+            queue().run { load(); prune() }
+            assertEquals(listOf("queue.json"), dir.list()!!.toList())
+        }
+    }
+
+    @Test fun readableEntriesOfAnUnusableQueueFileAreListedAsFailed() = runBlocking {
+        val dir = File(tmp.root, "uploads").apply { mkdirs() }
+        fun entry(id: String, status: String) = """{"id":"$id","accountKey":"k","parentId":"root","name":"$id.txt","size":1,"status":"$status","createdAt":1}"""
+        File(dir, "queue.json").writeText("""{"v":2,"entries":[${entry("one", "waiting")},${entry("gone", "waiting")},${entry("two", "done")},{"id":7},"x"]}""")
+        File(dir, "one").writeText("1")
+        queue().load()
+        val again = queue(); again.load()                     // persisted
+        val e = again.entries.value.single()
+        assertEquals("one", e.id)
+        assertEquals(UploadStatus.FAILED, e.status)
+        again.retry("one")
+        assertEquals("one", again.claimNext("k")!!.id)
+    }
+
+    @Test fun anUnreadableQueueFileIsLeftAlone() = runBlocking {
+        val dir = File(tmp.root, "uploads").apply { mkdirs() }
+        val file = File(dir, "queue.json").apply { mkdirs() }   // reading fails with an IOException
+        File(dir, "one").writeText("1")
+        try { queue().load(); org.junit.Assert.fail() } catch (e: java.io.IOException) { }
+        assertTrue(file.exists())
+        assertTrue(File(dir, "one").exists())
+    }
+
     @Test fun unknownFailureOfANewerClientDecodesAsNull() = runBlocking {
         File(tmp.root, "uploads").mkdirs()
         File(tmp.root, "uploads/queue.json").writeText(
