@@ -64,6 +64,15 @@ describe('loadConfig', () => {
     expect(loadConfig({ OFFICE_JWT_SECRET: 'x'.repeat(32) }).officeJwtSecret).toHaveLength(32);
   });
 
+  it('byte settings refuse everything but digits instead of reading "10G" as 10 bytes', () => {
+    for (const name of ['SYNCLET_VERSIONS_MAX_BYTES', 'SYNCLET_PREVIEW_MAX_BYTES', 'SYNCLET_MAX_UPLOAD_BYTES']) {
+      for (const bad of ['10G', '1e9', '-1', '1.5', 'x']) {
+        expect(() => loadConfig({ [name]: bad })).toThrow(`${name} must be a plain number of bytes`);
+      }
+      expect(() => loadConfig({ [name]: '10737418240' })).not.toThrow();
+    }
+  });
+
   it('SYNCLET_SECRET_KEY needs at least 32 characters', () => {
     expect(loadConfig({}).secretKey).toBeNull();
     expect(() => loadConfig({ SYNCLET_SECRET_KEY: 'short' })).toThrow(/SYNCLET_SECRET_KEY must have at least 32 characters/);
