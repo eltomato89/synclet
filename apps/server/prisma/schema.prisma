@@ -296,7 +296,7 @@ model DerivativeJob {
   status    JobStatus      @default(pending)
   attempts  Int            @default(0)
   lastError String?
-  /// e.g. { "sizes": [256, 1024], "poster": true, "width": 4032, "height": 3024 }
+  /// e.g. { "sizes": [256, 1024], "width": 4032, "height": 3024 }
   meta      Json?
   lockedAt  DateTime?
   updatedAt DateTime       @updatedAt

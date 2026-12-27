@@ -17,14 +17,10 @@ export class DerivedStore {
     this.root = path.join(metaRoot, 'derived');
   }
 
-  pathFor(sha: string, kind: 'thumb', size: 256 | 1024): string;
-  pathFor(sha: string, kind: 'poster'): string;
-  pathFor(sha: string, kind: 'thumb' | 'poster', size?: 256 | 1024): string {
+  pathFor(sha: string, kind: 'thumb', size: 256 | 1024): string {
     if (!SHA_RE.test(sha)) throw new Error('invalid content hash');
-    const dir = path.join(this.root, sha.slice(0, 2), sha);
-    if (kind === 'poster') return path.join(dir, 'poster.webp');
     if (size !== 256 && size !== 1024) throw new Error('invalid thumbnail size');
-    return path.join(dir, `thumb-${size}.webp`);
+    return path.join(this.root, sha.slice(0, 2), sha, `${kind}-${size}.webp`);
   }
 
   /**
@@ -121,7 +117,8 @@ export class DerivedStore {
 
   /**
    * Removes stale temp entries: `.tmp-*` files of interrupted atomic writes inside sha dirs and
-   * worker scratch dirs below `<root>/.tmp`. Returns the number of removed entries.
+   * worker scratch dirs below `<root>/.tmp`. Video posters of older versions (never served) go
+   * with them. Returns the number of removed entries.
    */
   async cleanTemp(maxAgeMs = STALE_TMP_MS, now = Date.now()): Promise<number> {
     let removed = 0;
@@ -139,7 +136,7 @@ export class DerivedStore {
       for (const sha of await readdir(path.join(this.root, prefix)).catch(() => [] as string[])) {
         if (!SHA_RE.test(sha)) continue;
         const dir = path.join(this.root, prefix, sha);
-        for (const f of await readdir(dir).catch(() => [] as string[])) if (f.startsWith('.tmp-')) await dropIfStale(path.join(dir, f));
+        for (const f of await readdir(dir).catch(() => [] as string[])) if (f.startsWith('.tmp-') || f === 'poster.webp') await dropIfStale(path.join(dir, f));
       }
     }
     return removed;

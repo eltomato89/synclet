@@ -37,7 +37,7 @@ describe('Thumbnailer', () => {
 
   it('jpg: honors the EXIF orientation and writes both webp sizes', async () => {
     const r = await run('rotated.jpg');
-    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024], poster: false, width: 32, height: 64 } });
+    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024], width: 32, height: 64 } });
     const m = await meta1024();
     expect(m.format).toBe('webp');
     expect([m.width, m.height]).toEqual([32, 64]); // portrait after rotation, not enlarged
@@ -48,7 +48,6 @@ describe('Thumbnailer', () => {
     expect(at(16, 5)[0]).toBeGreaterThan(200);
     expect(at(16, 58)[2]).toBeGreaterThan(200);
     expect((await meta256()).format).toBe('webp');
-    expect(await store.has(store.pathFor(SHA, 'poster'))).toBe(false);
     await noTempLeft();
   });
 
@@ -118,11 +117,12 @@ describe('Thumbnailer', () => {
     await noTempLeft();
   });
 
-  itIfTool(['ffmpeg', 'ffprobe'], 'mp4: poster frame and thumbnails', async () => {
+  itIfTool(['ffmpeg', 'ffprobe'], 'mp4: thumbnails of a frame, nothing else', async () => {
     const r = await run('sample.mp4');
-    expect(r).toMatchObject({ status: 'done', meta: { poster: true } });
-    const poster = await sharp(store.pathFor(SHA, 'poster')).metadata();
-    expect([poster.format, poster.width, poster.height]).toEqual(['webp', 96, 64]);
+    expect(r).toMatchObject({ status: 'done', meta: { sizes: [256, 1024] } });
+    const large = await meta1024();
+    expect([large.format, large.width, large.height]).toEqual(['webp', 96, 64]);
+    expect((await readdir(path.dirname(store.pathFor(SHA, 'thumb', 256)))).sort()).toEqual(['thumb-1024.webp', 'thumb-256.webp']);
     expect((await meta256()).format).toBe('webp');
     await noTempLeft();
   });
