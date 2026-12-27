@@ -378,3 +378,22 @@ describe('shortcuts with the focus on the page body', () => {
     input.remove();
   });
 });
+
+it('keyboard navigation and range selection reach rows of a long folder that are not rendered', async () => {
+  const many = Array.from({ length: 1000 }, (_, i) => syncItem({ id: `f_${i}`, name: `n${String(i).padStart(4, '0')}.txt` }));
+  folders.root = { folder, items: many };
+  renderAt('/files');
+  fireEvent.click((await screen.findByText('n0001.txt')).closest('tr')!);
+  expect(screen.queryByText('n0999.txt')).toBeNull();
+  const focused = () => document.activeElement as HTMLElement;
+  row('n0001.txt').focus();
+  fireEvent.keyDown(focused(), { key: 'End', shiftKey: true });
+  await waitFor(() => expect(focused()).toBe(row('n0999.txt')));
+  expect(await screen.findAllByText('999 selected')).not.toHaveLength(0);
+  fireEvent.keyDown(focused(), { key: 'ArrowUp' });
+  await waitFor(() => expect(focused()).toBe(row('n0998.txt')));
+  fireEvent.keyDown(focused(), { key: 'Home' });
+  await waitFor(() => expect(focused()).toBe(row('n0000.txt')));
+  fireEvent.keyDown(focused(), { key: 'a', metaKey: true });
+  expect(await screen.findAllByText('1000 selected')).not.toHaveLength(0);
+});

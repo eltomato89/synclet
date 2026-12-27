@@ -98,6 +98,14 @@ function DownloadIcon({ href, name, size }: { href: string; name: string; size: 
   );
 }
 
+/**
+ * Long folders: the browser skips layout and painting of entries that are not near the visible part.
+ * They stay in the document, so Tab, the browser's search and screen readers still find all of them.
+ * The size is that of an entry; the clip margin leaves room for the focus ring.
+ */
+const LAZY_ROW = '[content-visibility:auto] [contain-intrinsic-size:auto_3.25rem]';
+const LAZY_CARD = '[content-visibility:auto] [contain-intrinsic-size:auto_11rem] [overflow-clip-margin:4px]';
+
 const rowButton = 'outline-none focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:ring-inset';
 
 function ListView({ token, items, allowDownload, onOpen }: ItemsProps) {
@@ -106,7 +114,7 @@ function ListView({ token, items, allowDownload, onOpen }: ItemsProps) {
   return (
     <ul aria-label={t('publicShare.contents')} className="divide-y">
       {items.map((it) => (
-        <li key={it.id} className="group/row relative flex items-center gap-2 pr-2 transition-colors duration-100 hover:bg-accent/60">
+        <li key={it.id} className={cn('group/row relative flex items-center gap-2 pr-2 transition-colors duration-100 hover:bg-accent/60', LAZY_ROW)}>
           <button type="button" onClick={() => onOpen(it)} className={cn('flex min-w-0 flex-1 items-center gap-3 py-2 pl-4 text-left', rowButton)}>
             <Thumb token={token} entry={it} size={256} className="size-9 shrink-0 rounded-md" iconClassName="size-5" />
             <span className="min-w-0 flex-1">
@@ -137,7 +145,7 @@ function GridView({ token, items, allowDownload, onOpen }: ItemsProps) {
   return (
     <ul aria-label={t('publicShare.contents')} className="grid grid-cols-[repeat(auto-fill,minmax(9.5rem,1fr))] gap-3 p-4">
       {items.map((it) => (
-        <li key={it.id} className="group/card relative">
+        <li key={it.id} className={cn('group/card relative', LAZY_CARD)}>
           <button
             type="button"
             onClick={() => onOpen(it)}
