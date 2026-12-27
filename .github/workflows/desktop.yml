@@ -17,6 +17,7 @@ on:
     paths:
       - apps/desktop/**
       - .github/workflows/desktop.yml
+  workflow_dispatch:
   workflow_call: # test-all.yml
     inputs:
       ref:
@@ -49,7 +50,7 @@ jobs:
       - name: Test platform-neutral projects
         run: |
           for project in Sync.Core Sync.Linux Sync.Placeholders Desktop.UI; do
-            dotnet test --project "tests/Synclet.$project.Tests" --report-xunit-trx --results-directory "$PWD/TestResults"
+            dotnet test --project "tests/Synclet.$project.Tests" --report-xunit-trx --results-directory "$PWD/TestResults/$project"
           done
       - name: Check that nothing was skipped unexpectedly
         run: python3 tools/check_skips.py TestResults 4 Synclet.Sync.Core.Tests.LiveServerTests.
@@ -66,7 +67,15 @@ jobs:
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: 10.0.x
-      - run: dotnet test --report-xunit-trx --results-directory "$PWD/TestResults"
+      # One project at a time, each with its own results folder: the default report name is only user, machine and time,
+      # and projects started together by one `dotnet test` can overwrite each other's report.
+      - name: Test all projects
+        shell: pwsh
+        run: |
+          foreach ($project in Get-ChildItem tests -Directory -Filter *.Tests) {
+            dotnet test --project $project.FullName --report-xunit-trx --results-directory "$PWD/TestResults/$($project.Name)"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Check that nothing was skipped unexpectedly
         run: >-
           python tools/check_skips.py TestResults 5 Synclet.Sync.Core.Tests.LiveServerTests. Synclet.Sync.Linux.Tests.
