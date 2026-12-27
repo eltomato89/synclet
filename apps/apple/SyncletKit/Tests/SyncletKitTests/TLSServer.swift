@@ -130,7 +130,7 @@ final class TLSServer {
     deinit { if process.isRunning { process.terminate() } }
 
     private static let script = """
-    import json, ssl, sys
+    import json, socketserver, ssl, sys
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     port, cert, key, answers, log = int(sys.argv[1]), sys.argv[2], sys.argv[3], json.load(open(sys.argv[4])), sys.argv[5]
     class Handler(BaseHTTPRequestHandler):
@@ -154,6 +154,10 @@ final class TLSServer {
         def log_message(self, *a): pass
     class Server(ThreadingHTTPServer):
         daemon_threads = True
+        def server_bind(self):
+            # HTTPServer's own looks up the host name, which takes long on some machines (CI).
+            socketserver.TCPServer.server_bind(self)
+            self.server_name, self.server_port = 'localhost', self.server_address[1]
         def handle_error(self, *a): pass
         def get_request(self):
             s, a = self.socket.accept()
