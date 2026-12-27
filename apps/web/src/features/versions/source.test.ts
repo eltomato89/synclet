@@ -1,7 +1,8 @@
 import type { SyncItem, VersionWire } from '@synclet/shared';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { decode, MAX_TEXT_BYTES, trimIncompleteUtf8 } from '@/features/preview/remote-text';
 import * as client from '@/lib/api';
-import { decode, MAX_PDF_BYTES, MAX_TEXT_BYTES, trimIncompleteUtf8, versionPreviewSource } from './source';
+import { MAX_PDF_BYTES, versionPreviewSource } from './source';
 
 const item = (name: string, kind: string) => ({ id: 'f_1', etag: 'e', name, mime: null, size: 1, preview: { kind, thumbnail: true } }) as unknown as SyncItem;
 const ver = (size: number) => ({ id: 'v1', version: 1, size }) as VersionWire;
@@ -37,6 +38,12 @@ it('text preview requests a range and survives a split character', async () => {
   expect(out.encoding).toBe('utf-8');
   expect(out.truncated).toBe(true);
   expect(out.text).toBe('a'.repeat(MAX_TEXT_BYTES - 2));
+});
+
+it('an empty text file shows as empty text, although the server cannot satisfy the range', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 416 }));
+  const src = await versionPreviewSource(item('a.txt', 'text'), ver(0));
+  expect(await src.loadText!(new AbortController().signal)).toMatchObject({ text: '', truncated: false });
 });
 
 it('PDFs are framed from a blob URL, and big ones are not previewed', async () => {

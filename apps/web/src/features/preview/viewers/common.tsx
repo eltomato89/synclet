@@ -21,7 +21,7 @@ export function Loading({ className }: { className?: string }) {
   const [visible, setVisible] = useState(false);
   useEffect(() => { const id = window.setTimeout(() => setVisible(true), 180); return () => window.clearTimeout(id); }, []);
   return (
-    <div role="status" className={cn('flex items-center justify-center text-white/60 transition-opacity duration-150', visible ? 'opacity-100' : 'opacity-0', className)}>
+    <div role="status" className={cn('flex items-center justify-center text-current/60 transition-opacity duration-150', visible ? 'opacity-100' : 'opacity-0', className)}>
       <LoaderCircle aria-hidden className="size-6 animate-spin" strokeWidth={1.75} />
       <span className="sr-only">{t('preview.loading')}</span>
     </div>

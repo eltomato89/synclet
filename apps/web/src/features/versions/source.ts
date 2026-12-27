@@ -1,9 +1,9 @@
 import type { SyncItem, VersionWire } from '@synclet/shared';
-import { isRasterSafe, type PreviewSource, type PreviewText } from '@/features/preview/source';
+import { fetchPreviewText } from '@/features/preview/remote-text';
+import { isRasterSafe, type PreviewSource } from '@/features/preview/source';
 import { versionPreviewUrl } from './queries';
 
-/** Largest text / PDF the panel pulls into the browser for a preview. */
-export const MAX_TEXT_BYTES = 256 * 1024;
+/** Largest PDF the panel pulls into the browser for a preview. */
 export const MAX_PDF_BYTES = 50 * 1024 * 1024;
 
 const created = new Set<string>();
@@ -20,26 +20,6 @@ export function canPreviewVersion(item: Pick<SyncItem, 'name' | 'preview'>): boo
   // SVG/HEIC/TIFF/BMP originals are never loaded, and without a thumbnail there is nothing else to show.
   if (kind === 'image') return isRasterSafe(item.name);
   return true;
-}
-
-/** Drops a UTF-8 sequence cut off at the end of `bytes` (a byte-range cap can split a character). */
-export function trimIncompleteUtf8(bytes: Uint8Array): Uint8Array {
-  const n = bytes.length;
-  for (let back = 1; back <= Math.min(3, n); back++) {
-    const b = bytes[n - back];
-    if ((b & 0xc0) === 0x80) continue; // continuation byte: keep looking for the lead byte
-    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
-    return need > back ? bytes.subarray(0, n - back) : bytes;
-  }
-  return bytes;
-}
-
-export function decode(buf: ArrayBuffer, truncated: boolean): { text: string; encoding: 'utf-8' | 'latin1' } {
-  const all = new Uint8Array(buf);
-  const bytes = truncated ? trimIncompleteUtf8(all) : all;
-  try { return { text: new TextDecoder('utf-8', { fatal: true }).decode(bytes), encoding: 'utf-8' }; } catch {
-    return { text: new TextDecoder('latin1').decode(all), encoding: 'latin1' };
-  }
 }
 
 /**
@@ -65,16 +45,7 @@ export async function versionPreviewSource(item: SyncItem, version: VersionWire)
     return { ...base, contentUrl: blobUrl };
   }
   if (kind === 'text' || kind === 'markdown' || kind === 'code') {
-    return {
-      ...base,
-      async loadText(signal): Promise<PreviewText> {
-        const res = await fetch(url, { signal, headers: { Range: `bytes=0-${MAX_TEXT_BYTES - 1}` } });
-        if (!res.ok) throw new Error(`version content ${res.status}`);
-        const buf = (await res.arrayBuffer()).slice(0, MAX_TEXT_BYTES);
-        const truncated = version.size > MAX_TEXT_BYTES;
-        return { ...decode(buf, truncated), truncated };
-      },
-    };
+    return { ...base, loadText: (signal) => fetchPreviewText(url, version.size, signal) };
   }
   return base;
 }
