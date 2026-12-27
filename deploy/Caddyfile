@@ -43,12 +43,17 @@
 		# connects); set but empty (compose passes it empty by default) it gives a remote_ip matcher
 		# without ranges, which matches nobody. Either way nothing is trusted and the headers are
 		# always removed.
-		# Custom header names configured in the admin UI (SSO > forward-auth) must be added here too.
+		# X-Synclet-Forward-Auth-Peer tells the server which case applies (a value sent by the client is
+		# always replaced). The server ignores all identity headers of an untrusted peer, so custom
+		# header names configured in the admin UI (SSO > forward-auth) are covered without listing them.
 		@untrusted_auth_headers not remote_ip {$SYNCLET_FORWARD_AUTH_PROXIES:192.0.2.255/32}
 		request_header @untrusted_auth_headers -Remote-User
 		request_header @untrusted_auth_headers -Remote-Email
 		request_header @untrusted_auth_headers -Remote-Name
 		request_header @untrusted_auth_headers -Remote-Groups
+		request_header @untrusted_auth_headers X-Synclet-Forward-Auth-Peer untrusted
+		@trusted_auth_headers remote_ip {$SYNCLET_FORWARD_AUTH_PROXIES:192.0.2.255/32}
+		request_header @trusted_auth_headers X-Synclet-Forward-Auth-Peer trusted
 
 		reverse_proxy server:3000 {
 			# Exactly one address: the client IP as determined above (the server trusts XFF from Caddy).

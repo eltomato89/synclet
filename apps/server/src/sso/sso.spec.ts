@@ -437,6 +437,32 @@ describe('SSO', () => {
     });
   });
 
+  describe('forward-auth behind the bundled Caddy (peer marker)', () => {
+    const post = (headers: Record<string, string>) => ctx.app.inject({ method: 'POST', url: '/api/auth/forward', remoteAddress: '10.0.0.1', headers });
+    const marker = 'x-synclet-forward-auth-peer';
+
+    it('custom header names need the marker "trusted"; default names also work without a marker', async () => {
+      await putSso({ forwardAuth: { enabled: true, trustedProxies: ['10.0.0.0/8'], userHeader: 'X-authentik-username' } });
+      const user = { 'x-authentik-username': 'fred' };
+      expect((await post(user)).statusCode).toBe(401); // nobody vouches that the header was stripped
+      expect((await post({ ...user, [marker]: 'untrusted' })).statusCode).toBe(401);
+      expect((await post({ ...user, [marker]: 'trusted, untrusted' })).statusCode).toBe(401);
+      expect(await ctx.prisma.identity.count({ where: { provider: 'forward' } })).toBe(0);
+      expect((await post({ ...user, [marker]: 'trusted' })).statusCode).toBe(200);
+      await putSso({ forwardAuth: { userHeader: 'remote-user' } });
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(200);
+      expect((await post({ 'remote-user': 'fred', [marker]: 'untrusted' })).statusCode).toBe(401);
+    });
+
+    it('one custom name (e.g. the groups header) is enough to require the marker, unless the operator vouches for the proxy', async () => {
+      await putSso({ forwardAuth: { enabled: true, trustedProxies: ['10.0.0.0/8'], groupsHeader: 'X-Groups' } });
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(401);
+      ctx.config.forwardAuthCustomHeadersStripped = true;
+      expect((await post({ 'remote-user': 'fred' })).statusCode).toBe(200);
+      expect((await post({ 'remote-user': 'fred', [marker]: 'untrusted' })).statusCode).toBe(401);
+    });
+  });
+
   describe('forward-auth', () => {
     const forward = (remoteAddress: string, headers: Record<string, string> = {}) =>
       ctx.app.inject({ method: 'POST', url: '/api/auth/forward', remoteAddress, headers });
