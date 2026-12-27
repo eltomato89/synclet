@@ -96,6 +96,41 @@ public sealed class HttpEndToEndTests : IAsyncLifetime
         return System.Text.Encoding.UTF8.GetString(content.ToArray());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // the program keeps the file open for writing
+    public async Task Large_file_changed_between_two_chunks_is_not_published_half(bool writerStaysOpen)
+    {
+        await StartAsync();
+        var bytes = new byte[SyncApiClient.DirectUploadLimit + TusUploader.ChunkSize / 2]; // three chunks
+        Random.Shared.NextBytes(bytes);
+        var path = LocalFile("a.bin", bytes);
+        await using var writer = writerStaysOpen
+            ? new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete) : null;
+        var patches = 0;
+        _http.Intercept = r =>
+        {
+            if (!r.StartsWith("PATCH", StringComparison.Ordinal) || Interlocked.Increment(ref patches) != 2) return null;
+            // In place, same size: the start (sent already) and the end.
+            bytes[0] ^= 1;
+            bytes[^1] ^= 1;
+            var file = writer ?? new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+            file.WriteByte(bytes[0]);
+            file.Position = bytes.Length - 1;
+            file.WriteByte(bytes[^1]);
+            file.Flush();
+            if (writer is null) file.Dispose();
+            return null;
+        };
+
+        var result = await UploadAsync(new UploadRequest("k1", null, SyncIds.PersonalRoot, "a.bin", path, null));
+
+        Assert.Equal("a.bin", result.Item.Name);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(bytes)), _server[result.Item.Id].Sha256);
+        Assert.Equal(1, _server[result.Item.Id].Version);
+        Assert.Equal(2 + 3, patches); // given up before the last chunk, then sent again as a whole
+    }
+
     [Fact]
     public async Task Files_travel_both_ways()
     {

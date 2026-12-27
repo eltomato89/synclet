@@ -56,6 +56,9 @@ public sealed record UploadProgress(UploadRequest Request, string Name, long Byt
 /// connection, 5xx, 408, 423, 429, unreadable local file) is retried without limit, so a local edit is never dropped;
 /// from the <see cref="MaxAttempts"/>th attempt on it is reported through <see cref="Blocked"/>, except a missing
 /// connection. A 404, 409 or 412 left over is given up after <see cref="MaxAttempts"/> such answers.</item>
+/// <item>A local file written while it is read (<see cref="UploadSource"/>): the attempt ends before the server has all of
+/// it and is repeated with the same backoff. It counts per key, so new saves of a file that is written all the time
+/// neither restart the backoff nor start an attempt each; reported from the <see cref="MaxAttempts"/>th time on.</item>
 /// <item>401: <see cref="RunAsync"/> throws, the entry stays queued.</item>
 /// </list>
 /// A local file that no longer exists drops its entry. Giving up calls <c>failed</c> (unless a newer request of
@@ -72,7 +75,6 @@ public sealed class UploadQueue
 
     private const string KindNew = "new";
     private const string KindReplace = "replace";
-    private const int HashBufferSize = 81920;
 
     private readonly ISyncApi _api;
     private readonly SyncStateDb _db;
@@ -85,6 +87,8 @@ public sealed class UploadQueue
     private readonly ConcurrentDictionary<long, string> _conflictNames = new();
     // Answers per row id that count towards giving up (a row's Attempts also count unreachable servers).
     private readonly ConcurrentDictionary<long, int> _refused = new();
+    // Per key: how often in a row its file changed during the upload, and when the next attempt is due.
+    private readonly ConcurrentDictionary<string, (int Count, DateTimeOffset Due)> _changing = new(StringComparer.Ordinal);
     private TaskCompletionSource _wake = NewSignal();
 
     public UploadQueue(ISyncApi api, SyncStateDb db, TimeProvider time, string deviceName, string fallbackDevice)
@@ -223,6 +227,11 @@ public sealed class UploadQueue
             Remove(row); // the platform reports the deletion (or the next save) on its own
             return;
         }
+        catch (LocalFileChangedException e)
+        {
+            RetryChanged(row, request, e);
+            return;
+        }
         catch (SyncApiException e) when (e.IsAuthFailure)
         {
             throw;
@@ -273,6 +282,7 @@ public sealed class UploadQueue
         {
             Raise(() => CallbackError?.Invoke(e));
         }
+        _changing.TryRemove(row.Key, out _);
         lock (_gate)
         {
             Rebase(row, result);
@@ -314,6 +324,23 @@ public sealed class UploadQueue
         if (error.RetryAfter is { } after && after > wait) wait = after < BackoffMax ? after : BackoffMax;
         _db.FailUpload(row.Id, ErrorText(error), _time.GetUtcNow() + wait);
         if (report && row.Attempts + 1 >= MaxAttempts) Raise(() => Blocked?.Invoke(request, error));
+        Wake();
+    }
+
+    /// <summary>The file was written during the attempt: tried again later, also when a newer save is queued already.</summary>
+    private void RetryChanged(UploadRow row, UploadRequest request, LocalFileChangedException error)
+    {
+        int count;
+        lock (_gate)
+        {
+            if (_db.GetUploadByKey(row.Key) is not { } current) return; // cancelled
+            count = _changing.TryGetValue(row.Key, out var before) ? before.Count + 1 : 1;
+            var due = _time.GetUtcNow() + Backoff(count - 1);
+            _changing[row.Key] = (count, due);
+            _db.FailUpload(current.Id, SyncErrorCodes.FileChanging, due);
+        }
+        if (count >= MaxAttempts)
+            Raise(() => Blocked?.Invoke(request, new SyncApiException(0, SyncErrorCodes.FileChanging, error.Message, null, null, error)));
         Wake();
     }
 
@@ -378,12 +405,18 @@ public sealed class UploadQueue
         _db.CompleteUpload(row.Id); // a no-op when the row was superseded meanwhile
         _conflictNames.TryRemove(row.Id, out _);
         _refused.TryRemove(row.Id, out _);
+        _changing.TryRemove(row.Key, out _);
         Raise(() => Changed?.Invoke());
         Wake();
     }
 
-    private void Store(UploadRequest r) =>
-        _db.EnqueueUpload(r.Key, r.ItemId is null ? KindNew : KindReplace, r.ItemId, r.ParentId, r.Name, r.LocalPath, r.BaseEtag);
+    private void Store(UploadRequest r) => _db.RunInTransaction(() =>
+    {
+        var id = _db.EnqueueUpload(r.Key, r.ItemId is null ? KindNew : KindReplace, r.ItemId, r.ParentId, r.Name, r.LocalPath,
+            r.BaseEtag);
+        if (_changing.TryGetValue(r.Key, out var changing) && changing.Due > _time.GetUtcNow())
+            _db.FailUpload(id, SyncErrorCodes.FileChanging, changing.Due);
+    });
 
     private void Wake()
     {
@@ -400,12 +433,10 @@ public sealed class UploadQueue
 
     // ---------------- one attempt ----------------
 
-    private sealed class Local(FileStream file, long length, DateTimeOffset modifiedAt, IProgress<long> progress, Action hashing)
+    private sealed class Local(UploadSource file, IProgress<long> progress, Action hashing)
     {
-        private string? _sha256;
-
-        public long Length => length;
-        public DateTimeOffset ModifiedAt => modifiedAt;
+        public long Length => file.Length;
+        public DateTimeOffset ModifiedAt => file.ModifiedAt;
 
         /// <summary>Reports the bytes the current request sent.</summary>
         public IProgress<long> Progress => progress;
@@ -417,23 +448,23 @@ public sealed class UploadQueue
         }
 
         public Task<bool> MatchesAsync(SyncItem? item, CancellationToken ct) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length ? HasHashAsync(sha, ct) : Task.FromResult(false);
 
         public Task<bool> MatchesAsync(ItemRecord? item, CancellationToken ct) =>
-            item is { IsFolder: false, Sha256: { } sha } && item.Size == length ? HasHashAsync(sha, ct) : Task.FromResult(false);
+            item is { IsFolder: false, Sha256: { } sha } && item.Size == Length ? HasHashAsync(sha, ct) : Task.FromResult(false);
 
         private async Task<bool> HasHashAsync(string sha, CancellationToken ct) =>
             string.Equals(sha, await HashAsync(ct).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// Reads the whole file, once per attempt. Not remembered longer: a program can change the content and keep size
-        /// and time.
+        /// and time. From then on only the content with this hash is sent.
         /// </summary>
         public async Task<string> HashAsync(CancellationToken ct)
         {
-            if (_sha256 is not null) return _sha256;
+            if (file.ExpectedSha256 is { } known) return known;
             hashing();
-            return _sha256 = await UploadQueue.HashAsync(Rewound(), length, ct).ConfigureAwait(false);
+            return file.ExpectedSha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(Rewound(), ct).ConfigureAwait(false));
         }
     }
 
@@ -471,20 +502,20 @@ public sealed class UploadQueue
     private async Task<UploadResult> UploadAsync(UploadRow row, Tracker tracker, CancellationToken ct)
     {
         var request = new UploadRequest(row.Key, row.ItemId, row.ParentId, row.Name, row.LocalPath, row.BaseEtag);
-        // Shared read: editors (Office) keep the file open for writing or rename it away while we read.
-        await using var file = new FileStream(row.LocalPath, new FileStreamOptions
+        await using var file = new UploadSource(row.LocalPath);
+        var local = new Local(file, tracker, () => Hashing?.Invoke(row.LocalPath));
+        try
         {
-            Mode = FileMode.Open, Access = FileAccess.Read, Share = FileShare.ReadWrite | FileShare.Delete,
-            Options = FileOptions.Asynchronous | FileOptions.SequentialScan,
-        });
-        var length = file.Length;
-        var mtime = new DateTimeOffset(File.GetLastWriteTimeUtc(file.SafeFileHandle), TimeSpan.Zero);
-        var local = new Local(file, length, mtime, tracker, () => Hashing?.Invoke(row.LocalPath));
-        // A small file is read here once: a read error is then reported as one of the file, not of the connection. A large
-        // one is only hashed when its content must be compared.
-        if (length <= SyncApiClient.DirectUploadLimit) await local.HashAsync(ct).ConfigureAwait(false);
-        tracker.Begin(length);
-        return await SendAsync(row, request, local, ct).ConfigureAwait(false) with { LocalModifiedAt = mtime };
+            // A small file is read here once: a read error is then reported as one of the file, not of the connection. A
+            // large one is only hashed when its content must be compared.
+            if (local.Length <= SyncApiClient.DirectUploadLimit) await local.HashAsync(ct).ConfigureAwait(false);
+            tracker.Begin(local.Length);
+            return await SendAsync(row, request, local, ct).ConfigureAwait(false) with { LocalModifiedAt = local.ModifiedAt };
+        }
+        catch (Exception e) when (file.Changed && e is not LocalFileChangedException)
+        {
+            throw new LocalFileChangedException(); // surfaced as a broken request
+        }
     }
 
     private async Task<UploadResult> SendAsync(UploadRow row, UploadRequest request, Local local, CancellationToken ct)
@@ -602,21 +633,5 @@ public sealed class UploadQueue
                       ?? row.SpaceId
                       ?? SyncIds.PersonalSpace;
         return _db.GetSpaces().FirstOrDefault(s => s.Id == spaceId)?.RootId ?? SyncIds.PersonalRoot;
-    }
-
-    /// <summary>SHA-256 (lower-case hex) of the first <paramref name="length"/> bytes: what the upload sends.</summary>
-    private static async Task<string> HashAsync(Stream file, long length, CancellationToken ct)
-    {
-        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[HashBufferSize];
-        var left = length;
-        while (left > 0)
-        {
-            var n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, left)), ct).ConfigureAwait(false);
-            if (n == 0) break; // shrank meanwhile: the upload fails on the short read and is retried
-            sha.AppendData(buffer, 0, n);
-            left -= n;
-        }
-        return Convert.ToHexStringLower(sha.GetHashAndReset());
     }
 }
