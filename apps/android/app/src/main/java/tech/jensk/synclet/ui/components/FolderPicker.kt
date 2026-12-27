@@ -83,8 +83,9 @@ class FolderPickerViewModel(
         launchLoad {
             mutable.update { it.copy(loading = true, error = null) }
             try {
-                load(base, api.item(space.rootId), layout.displayName(space, personalName))
-                pendingSpace = null
+                val root = api.item(space.rootId)
+                pendingSpace = null                 // before the listing is shown: from then on "retry" means the listing
+                load(base, root, layout.displayName(space, personalName))
             } catch (e: CancellationException) { throw e } catch (e: Exception) { fail(e) }
         }
     }

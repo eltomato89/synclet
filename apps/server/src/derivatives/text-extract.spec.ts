@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { writeOffice, writeTextPdf, writeZip } from '../../test/text-fixtures';
@@ -78,7 +78,7 @@ describe('text extraction', () => {
     expect(xmlToText('<text:p>eins<text:s/>zwei<text:tab/>drei</text:p><text:p>vier</text:p>')).toBe('eins zwei drei vier');
   });
 
-  itIfTool('unzip', 'docx, xlsx, pptx and odt', async () => {
+  it('docx, xlsx, pptx and odt', async () => {
     for (const kind of ['docx', 'xlsx', 'pptx', 'odt'] as const) {
       const abs = path.join(dir, `doc.${kind}`);
       await writeOffice(abs, kind, ['Rechnung Nummer 4711', 'Grüße & Dank']);
@@ -88,14 +88,30 @@ describe('text extraction', () => {
     }
   });
 
-  itIfTool('unzip', 'office file without the text member → null; not a zip → tool failure', async () => {
+  it('an office file with brackets in its name yields its own text, never that of a neighbour', async () => {
+    const report = path.join(dir, 'Report [2026].docx');
+    await writeOffice(report, 'docx', ['own text']);
+    await writeOffice(path.join(dir, 'Report 2.docx'), 'docx', ['other text']);
+    expect(await extract(report)).toBe('own text');
+
+    const outside = path.join(dir, 'outside');
+    await mkdir(outside);
+    await writeOffice(path.join(outside, 'x.docx'), 'docx', ['foreign text']);
+    await symlink(path.join(outside, 'x.docx'), path.join(dir, 'a.docx'));
+    const pattern = path.join(dir, '[a-z].docx');
+    await writeOffice(pattern, 'docx', ['own pattern']);
+    expect(await extract(pattern)).toBe('own pattern');
+    await expect(extract(path.join(dir, 'a.docx'))).rejects.toMatchObject({ code: 'ELOOP' });
+  });
+
+  it('office file without the text member → null; not a zip → tool failure', async () => {
     const abs = path.join(dir, 'empty.docx');
     await writeZip(abs, { 'other.xml': '<x>hidden</x>' });
     expect(await extract(abs)).toBeNull();
     await expect(extract(await put('fake.docx', 'not a zip'))).rejects.toBeInstanceOf(ToolFailedError);
   });
 
-  itIfTool('unzip', 'an encrypted member fails fast (no password prompt) with a tool failure', async () => {
+  it('an encrypted member fails fast (no password prompt) with a tool failure', async () => {
     const abs = path.join(dir, 'locked.docx');
     await writeZip(abs, { 'word/document.xml': '<w:p><w:r><w:t>secret</w:t></w:r></w:p>' });
     // Mark every entry as encrypted (general purpose flag bit 0 in local and central headers).
@@ -111,9 +127,9 @@ describe('text extraction', () => {
     expect(Date.now() - started).toBeLessThan(5000);
   });
 
-  itIfTool('unzip', 'a decompression bomb only yields a capped prefix', async () => {
+  it('a decompression bomb only yields a capped prefix', async () => {
     const abs = path.join(dir, 'bomb.docx');
-    // 64 MiB of highly compressible XML (~64 KiB zipped); the tool output is capped at 32 MiB.
+    // 64 MiB of highly compressible XML (~64 KiB zipped); the output is capped at 32 MiB.
     const para = '<w:p><w:r><w:t>bomb</w:t></w:r></w:p>';
     await writeZip(abs, { 'word/document.xml': Buffer.from(para.repeat(Math.ceil((64 * 1024 * 1024) / para.length))) });
     const text = (await extract(abs))!;

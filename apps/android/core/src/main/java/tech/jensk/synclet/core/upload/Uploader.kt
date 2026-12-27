@@ -201,6 +201,8 @@ class Uploader(
             e.status == 507 -> UploadOutcome.Failed(UploadFailure.INSUFFICIENT_STORAGE, e.serverMessage)
             e.status == 503 && e.code == ErrorCodes.SPACE_UNAVAILABLE -> UploadOutcome.Failed(UploadFailure.SPACE_UNAVAILABLE, e.serverMessage)
             e.status == 400 && e.code == ErrorCodes.INVALID_NAME -> UploadOutcome.Failed(UploadFailure.INVALID_NAME, e.serverMessage)
+            // Nothing was stored: a login page of the network, or the server has a new address. Not this file's fault.
+            e.status in 300..399 -> UploadOutcome.Retry("HTTP ${e.status}", accountWide = true)
             e.status in SERVER_BUSY -> UploadOutcome.Retry(e.serverMessage, accountWide = true)
             e.status == 423 || e.status >= 500 -> UploadOutcome.Retry(e.serverMessage)
             else -> UploadOutcome.Failed(UploadFailure.OTHER, e.serverMessage ?: "HTTP ${e.status}")

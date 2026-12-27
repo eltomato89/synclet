@@ -20,11 +20,9 @@ export interface ToolOptions {
    * truncated stdout returned (text extraction only needs a prefix; caps decompression bombs).
    */
   truncateOutput?: boolean;
-  /** Non-zero exit codes that still count as success (e.g. unzip's warnings). */
-  okExitCodes?: number[];
 }
 
-export type ToolName = 'heif-convert' | 'ffmpeg' | 'ffprobe' | 'pdftoppm' | 'pdftotext' | 'unzip';
+export type ToolName = 'heif-convert' | 'ffmpeg' | 'ffprobe' | 'pdftoppm' | 'pdftotext';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const FFMPEG_TIMEOUT_MS = 120_000;
@@ -52,7 +50,6 @@ export function runTool(name: ToolName | string, args: string[], opts: ToolOptio
         else reject(new ToolFailedError(`${name} produced more than ${maxBuffer} bytes of output`));
         return;
       }
-      if (typeof e.code === 'number' && !e.killed && opts.okExitCodes?.includes(e.code)) { resolve({ stdout, stderr }); return; }
       if (e.code === 'ENOENT') reject(new ToolMissingError(`${name} is not installed`));
       else if (e.killed && e.signal === 'SIGKILL') reject(new ToolTimeoutError(`${name} timed out after ${timeout} ms`));
       else reject(new ToolFailedError(`${name} failed: ${String(stderr || e.message).slice(0, 500)}`));
@@ -117,17 +114,5 @@ export async function pdfFirstPage(abs: string, outTmp: string, opts: ToolOption
 export async function pdfText(abs: string, maxBytes: number, opts: ToolOptions = {}): Promise<string> {
   assertAbs(abs);
   const { stdout } = await runTool('pdftotext', ['-q', '-layout', '-l', '50', '-enc', 'UTF-8', abs, '-'], { maxBuffer: maxBytes, truncateOutput: true, ...opts });
-  return stdout;
-}
-
-/**
- * Concatenated contents of the zip members matching `members` (unzip's own wildcard syntax, no
- * shell involved), cut off after `maxBytes` – a decompression bomb only ever yields that much.
- */
-export async function unzipMembers(abs: string, members: string[], maxBytes: number, opts: ToolOptions = {}): Promise<string> {
-  assertAbs(abs);
-  // 1 = warnings, 11 = some pattern matched no member: whatever was found is still usable.
-  // `-P ''`: an encrypted member fails at once (exit 82) instead of unzip prompting on /dev/tty.
-  const { stdout } = await runTool('unzip', ['-p', '-qq', '-P', '', abs, ...members], { maxBuffer: maxBytes, truncateOutput: true, okExitCodes: [1, 11], ...opts });
   return stdout;
 }

@@ -1,8 +1,18 @@
 package tech.jensk.synclet.core.cache
 
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -98,13 +108,75 @@ class FileCacheTest {
     }
 
     @Test fun evictsLeastRecentlyUsedAboveTheLimit() = runBlocking {
-        val cache = FileCache(tmp.root, maxBytes = 8)
+        val cache = FileCache(tmp.root, maxBytes = 8, graceMs = 0)
         val api = server.api()
         server.enqueue(MockResponse().setBody("aaaaa")); cache.fetch(api, "k", item(F1, 1))
         Thread.sleep(20)
         server.enqueue(MockResponse().setBody("bbbbb")); cache.fetch(api, "k", item(F2, 1))
         assertNull(cache.cached("k", item(F1, 1)))
         assertNotNull(cache.cached("k", item(F2, 1)))
+    }
+
+    /** Answers a content request once the gate of its item is open. */
+    private fun gated(vararg bodies: Pair<String, String>): Map<String, CountDownLatch> {
+        val gates = bodies.associate { (id, _) -> id to CountDownLatch(1) }
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val (id, body) = bodies.first { (id, _) -> id in request.path!! }
+                gates.getValue(id).await(10, TimeUnit.SECONDS)
+                return MockResponse().setBody(body)
+            }
+        }
+        return gates
+    }
+    private suspend fun awaitDownload(root: File, count: Int) = withTimeout(10_000) {
+        while (server.requestCount < count || root.walk().count { it.isDirectory && it.name.length == 64 } < count) delay(5)
+    }
+
+    @Test fun aRunningDownloadIsNotEvictedByAnother() = runBlocking {
+        val cache = FileCache(tmp.root, maxBytes = 8, graceMs = 0)
+        val api = server.api()
+        val gates = gated(F1 to "aaaaa", F2 to "bbbbb")
+        val slow = async(Dispatchers.IO) { cache.fetch(api, "k", item(F1, 1)) }
+        awaitDownload(tmp.root, 1)
+        // Left behind by an earlier, interrupted attempt; the limit is exceeded as soon as F2 is stored.
+        val partial = File(tmp.root.walk().first { it.isDirectory && it.name.length == 64 }, ".partial").apply { writeText("aaaaa") }
+        gates.getValue(F2).countDown()
+        cache.fetch(api, "k", item(F2, 1))
+        assertTrue(partial.exists())
+        gates.getValue(F1).countDown()
+        assertEquals("aaaaa", slow.await().readText())
+    }
+
+    @Test fun aFileJustHandedOutIsNotEvicted() = runBlocking {
+        val cache = FileCache(tmp.root, maxBytes = 8)
+        val api = server.api()
+        server.enqueue(MockResponse().setBody("aaaaa")); val first = cache.fetch(api, "k", item(F1, 1))
+        Thread.sleep(20)
+        server.enqueue(MockResponse().setBody("bbbbb")); val second = cache.fetch(api, "k", item(F2, 1))
+        assertEquals("aaaaa", first.readText())
+        assertEquals("bbbbb", second.readText())
+    }
+
+    @Test fun aNewVersionDoesNotBreakTheRunningDownloadOfTheOldOne() = runBlocking {
+        val cache = FileCache(tmp.root)
+        val api = server.api()
+        val gate = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            private val calls = AtomicInteger()
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (calls.getAndIncrement() > 0) return MockResponse().setBody("HELLO")
+                gate.await(10, TimeUnit.SECONDS)
+                return MockResponse().setBody("hello")
+            }
+        }
+        val old = async(Dispatchers.IO) { cache.fetch(api, "k", item(F1, 1)) }
+        awaitDownload(tmp.root, 1)
+        val oldDir = tmp.root.walk().first { it.isDirectory && it.name.length == 64 }
+        assertEquals("HELLO", cache.fetch(api, "k", item(F1, 2)).readText())
+        assertTrue(oldDir.exists())
+        gate.countDown()
+        assertEquals("hello", old.await().readText())
     }
 
     @Test fun clearAccountOnlyTouchesThatAccount() = runBlocking {

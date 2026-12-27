@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import type { SessionRevokeReason, User } from '@prisma/client';
+import type { Prisma, SessionRevokeReason, User } from '@prisma/client';
 import type { AuthResponse } from '@synclet/shared';
 import * as argon2 from 'argon2';
 import { APP_CONFIG, AppConfig } from '../config';
@@ -73,17 +73,34 @@ export class AuthService {
     return this.jwt.signAsync(claims, { secret: await this.secret(), expiresIn: ttlSeconds });
   }
 
-  async issue(u: User, userAgent?: string, familyId: string | null = null): Promise<{ access: AuthResponse; refreshToken: string }> {
-    const refreshToken = randomToken('syr_');
-    await this.prisma.$transaction(async (tx) => {
-      // The credentials were checked against `u` earlier: a password reset in between (it locks the
-      // user row and increments the epoch) must not be followed by a session based on the old state.
-      const [row] = await tx.$queryRaw<{ tokenEpoch: number }[]>`SELECT "tokenEpoch" FROM "User" WHERE id = ${u.id}::uuid FOR SHARE`;
-      if (row?.tokenEpoch !== u.tokenEpoch) throw new SyncError('unauthorized');
-      await tx.session.create({
-        data: { userId: u.id, familyId, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
-      });
+  async issue(u: User, userAgent?: string): Promise<{ access: AuthResponse; refreshToken: string }> {
+    const refreshToken = await this.prisma.$transaction(async (tx) => {
+      await this.lockUnchanged(tx, u);
+      return this.createSession(tx, u, null, userAgent);
     });
+    return this.issued(u, refreshToken);
+  }
+
+  /**
+   * First statement of a transaction that creates a session for `u`, whose credentials were checked
+   * earlier. The lock keeps out everything that ends sessions (`endSessions`, `revokeFamily`) until
+   * the new one is committed and can be ended with the others; if the user was signed out everywhere
+   * since `u` was read (the epoch changed), there is no new session.
+   */
+  private async lockUnchanged(tx: Prisma.TransactionClient, u: User): Promise<void> {
+    const [row] = await tx.$queryRaw<{ tokenEpoch: number }[]>`SELECT "tokenEpoch" FROM "User" WHERE id = ${u.id}::uuid FOR SHARE`;
+    if (row?.tokenEpoch !== u.tokenEpoch) throw new SyncError('unauthorized');
+  }
+
+  private async createSession(tx: Prisma.TransactionClient, u: User, familyId: string | null, userAgent?: string): Promise<string> {
+    const refreshToken = randomToken('syr_');
+    await tx.session.create({
+      data: { userId: u.id, familyId, tokenHash: hashToken(refreshToken), expiresAt: new Date(Date.now() + REFRESH_TTL_MS), userAgent },
+    });
+    return refreshToken;
+  }
+
+  private async issued(u: User, refreshToken: string): Promise<{ access: AuthResponse; refreshToken: string }> {
     return { access: { accessToken: await this.signAccess(u), user: this.users.toPublic(u) }, refreshToken };
   }
 
@@ -120,24 +137,30 @@ export class AuthService {
     if (!session) throw new SyncError('unauthorized');
     if (session.revokedAt && !inRotationGrace(session)) await this.rejectRevoked(session.userId, session.revokedReason);
     if (session.expiresAt < new Date() || session.user.disabledAt) throw new SyncError('unauthorized');
-    // Atomic rotation: only one concurrent caller can flip revokedAt; the others are within the grace period.
-    const rotated = await this.prisma.session.updateMany({ where: { id: session.id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
-    if (rotated.count === 0) {
-      const now = await this.prisma.session.findUnique({ where: { id: session.id }, select: { revokedAt: true, revokedReason: true } });
-      if (!inRotationGrace(now)) await this.rejectRevoked(session.userId, now?.revokedReason ?? null);
-    }
-    return this.issue(session.user, userAgent, session.familyId ?? session.id);
+    const next = await this.prisma.$transaction(async (tx) => {
+      await this.lockUnchanged(tx, session.user);
+      // Atomic rotation: only one concurrent caller can flip revokedAt; the others are within the grace period.
+      const rotated = await tx.session.updateMany({ where: { id: session.id, revokedAt: null }, data: { revokedAt: new Date(), revokedReason: 'rotated' } });
+      if (rotated.count === 0) {
+        const now = await tx.session.findUnique({ where: { id: session.id }, select: { revokedAt: true, revokedReason: true } });
+        if (!inRotationGrace(now)) return { revoked: now?.revokedReason ?? null };
+      }
+      return { refreshToken: await this.createSession(tx, session.user, session.familyId ?? session.id, userAgent) };
+    });
+    // Outside the transaction, which ends with an error here.
+    if (next.refreshToken === undefined) return this.rejectRevoked(session.userId, next.revoked);
+    return this.issued(session.user, next.refreshToken);
   }
 
   /**
    * A revoked refresh token was presented. Reuse of a *rotated* token means it was copied: assume
-   * theft and end all sessions of the user. A session ended by its user (logout) or by an admin is
+   * theft and sign the user out everywhere, access and preview tokens included. A session ended by its user (logout) or by an admin is
    * just rejected, so an admin revoking one session does not sign the user out everywhere. Rows
    * revoked before the reason was recorded (null) keep the strict rule.
    */
   private async rejectRevoked(userId: string, reason: SessionRevokeReason | null): Promise<never> {
     if (reason === 'rotated' || reason === null) {
-      await this.prisma.session.updateMany({ where: { userId, ...usableSessions() }, data: { revokedAt: new Date(), revokedReason: 'reuse' } });
+      await this.prisma.$transaction((tx) => this.users.endSessions(tx, userId, 'reuse'));
       throw new SyncError('unauthorized', 'refresh token reuse detected');
     }
     throw new SyncError('unauthorized');
@@ -150,17 +173,21 @@ export class AuthService {
 
   /** Ends the login a refresh token (known only by its hash) belongs to: its session and those rotated from it (idempotent). False when there is none. */
   async revokeByHash(tokenHash: string): Promise<boolean> {
-    const session = await this.prisma.session.findUnique({ where: { tokenHash }, select: { id: true, familyId: true } });
+    const session = await this.prisma.session.findUnique({ where: { tokenHash }, select: { id: true, familyId: true, userId: true } });
     if (session) await this.revokeFamily(session, 'logout');
     return !!session;
   }
 
   /** Also flips recently rotated tokens of the family, so none of them passes as a concurrent refresh any more. */
-  async revokeFamily(session: { id: string; familyId: string | null }, reason: 'logout' | 'admin') {
+  async revokeFamily(session: { id: string; familyId: string | null; userId: string }, reason: 'logout' | 'admin') {
     const root = session.familyId ?? session.id;
-    await this.prisma.session.updateMany({
-      where: { OR: [{ id: root }, { familyId: root }], AND: usableSessions() },
-      data: { revokedAt: new Date(), revokedReason: reason },
+    await this.prisma.$transaction(async (tx) => {
+      // Waits for a refresh in progress (see lockUnchanged), so the session it creates is ended as well.
+      await tx.$queryRaw`SELECT 1 FROM "User" WHERE id = ${session.userId}::uuid FOR NO KEY UPDATE`;
+      await tx.session.updateMany({
+        where: { OR: [{ id: root }, { familyId: root }], AND: usableSessions() },
+        data: { revokedAt: new Date(), revokedReason: reason },
+      });
     });
   }
 }
