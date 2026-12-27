@@ -188,7 +188,7 @@ final class RangeDownloaderTests: XCTestCase {
         let template = TemplateItem(parent: NSFileProviderItemIdentifier("space:personal"), name: "Notiz.txt", type: .plainText)
         let progress = Progress(totalUnitCount: 100)
         let created = try await ext.create(template: template, contents: Fixtures.tempFile("Hallo Welt"), modifiedAt: nil,
-                                           mayAlreadyExist: false, context: context, progress: progress)
+                                           context: context, progress: progress)
         XCTAssertEqual(created.name, "Notiz.txt")
         XCTAssertEqual(server.tusRequests.map(\.method), ["POST", "PATCH"])
         XCTAssertEqual(server.publishedData, Data("Hallo Welt".utf8))
