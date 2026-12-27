@@ -95,6 +95,12 @@ echo "# office on its own subdomain (compose.office.yml)"
 start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost
 check 404 - /documentserver/healthcheck
 check 200 "up /healthcheck office.localhost http" /healthcheck -H 'Host: office.localhost'
+for p in /welcome /welcome/ /Welcome/index.html //welcome/ /%77elcome/ /x/../welcome/ '/welcome;x/' /example /example/ /admin /admin/ /admin%00/; do
+  check 404 - "$p" -H 'Host: office.localhost'
+done
+check 200 "up /cache/files/data/k/output.docx?md5=x" '/cache/files/data/k/output.docx?md5=x' -H 'Host: office.localhost'
+start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost SYNCLET_OFFICE_WELCOME=on
+check 200 "up /welcome/" /welcome/ -H 'Host: office.localhost'
 start SYNCLET_OFFICE_ENABLED=on SYNCLET_CADDY_OFFICE=on SYNCLET_OFFICE_SITE_ADDRESS=http://office.localhost SYNCLET_TRUSTED_PROXIES=0.0.0.0/0
 check 200 "up /healthcheck office.localhost https" /healthcheck -H 'Host: office.localhost' -H 'X-Forwarded-Proto: https'
 
