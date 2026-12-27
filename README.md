@@ -38,6 +38,14 @@ Everything in detail: [Documentation](docs/README.md).
 
 You need a Linux machine or NAS with Docker. Synclet runs from prebuilt images for amd64 and arm64.
 
+| | Minimum | Recommended | Recommended with Office |
+|---|---|---|---|
+| **Processor** | 2 cores | 4 cores | 4 cores |
+| **Memory** | 2 GB | 4 GB | 8 GB |
+| **Disk space**, besides your files | 10 GB | 20 GB | 30 GB |
+
+These are guide values; what they depend on is in [Requirements](docs/installation.md#requirements).
+
 **1. Download two files**
 
 ```bash
@@ -72,7 +80,7 @@ Next steps: [put it behind your reverse proxy](docs/configuration.md#behind-anot
 
 ### Updating
 
-Set the new `SYNCLET_VERSION` in `.env`, then run `docker compose pull && docker compose up -d`. Synclet updates its database on start, and you can't go back to an older version afterwards. Back up the database first and read the [release notes](https://github.com/eltomato89/synclet/releases). More in [Installing and updating](docs/installation.md).
+Set the new `SYNCLET_VERSION` in `.env`, then run `docker compose pull && docker compose up -d`. Synclet updates its database on start, and you can't go back to an older version afterwards. Before that, back up the database and `SYNCLET_META` together: the folder holds the key (`secret.key`) without which the server does not start on that database. Also read the [release notes](https://github.com/eltomato89/synclet/releases). More in [Installing and updating](docs/installation.md), including how to [back up and restore](docs/installation.md#backup).
 
 ## Documentation
 

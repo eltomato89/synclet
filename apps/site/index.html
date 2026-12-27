@@ -303,7 +303,7 @@
         <div class="container-site">
           <p class="eyebrow">Install</p>
           <h2 id="install-title" class="h2">Up and running in five minutes.</h2>
-          <p class="lead">All you need is a machine with <strong class="font-medium text-foreground">Docker</strong>. Bring the folder with your files, or start with an empty one.</p>
+          <p class="lead">All you need is a machine with <strong class="font-medium text-foreground">Docker</strong>. 2 GB of memory is enough to start; with Office editing, plan for 8 GB. Bring the folder with your files, or start with an empty one.</p>
 
           <ol class="mt-10 grid gap-8 lg:grid-cols-2 [&>li]:min-w-0">
             <li>
@@ -395,7 +395,7 @@ SYNCLET_VERSION=…</code></pre>
             </details>
             <details>
               <summary>How do I back up?</summary>
-              <div><p>Back up your files folder with whatever you already use; they're plain files. To keep the trash, versions, users and share links too, also back up the metadata folder and the database (<code class="inline-code">pg_dump</code>).</p></div>
+              <div><p>Back up your files folder with whatever you already use; they're plain files. To keep the trash, versions, users and share links too, also back up the metadata folder and the database (<code class="inline-code">pg_dump</code>), always both: the metadata folder holds the key without which the server doesn't start on that database. <a href="https://github.com/eltomato89/synclet/blob/main/docs/installation.md#backup">Backup and restore, step by step</a>.</p></div>
             </details>
             <details>
               <summary>Can I use my NAS?</summary>
@@ -419,7 +419,7 @@ SYNCLET_VERSION=…</code></pre>
             </details>
             <details>
               <summary>How do I update?</summary>
-              <div><p>Set the new <code class="inline-code">SYNCLET_VERSION</code> in <code class="inline-code">.env</code> and run <code class="inline-code">docker compose pull &amp;&amp; docker compose up -d</code>. Back up the database first: after an update you can't go back to an older version.</p></div>
+              <div><p>Set the new <code class="inline-code">SYNCLET_VERSION</code> in <code class="inline-code">.env</code> and run <code class="inline-code">docker compose pull &amp;&amp; docker compose up -d</code>. Back up the database and the metadata folder first: after an update you can't go back to an older version.</p></div>
             </details>
             <details>
               <summary>How secure is it?</summary>
