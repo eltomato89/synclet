@@ -6,6 +6,8 @@ name: Container images
 # Tag v1.2.3 -> 1.2.3, 1.2, latest. Push to main -> edge, sha-<short>.
 # Each platform is built natively (amd64 on ubuntu-24.04, arm64 on ubuntu-24.04-arm) and pushed by
 # digest; the merge job then creates the multi-arch manifest list with the tags.
+# For tags and manual runs nothing is built or published unless the server and web tests (ci.yml) pass on that commit.
+# Pushes to main publish edge right away; ci.yml runs next to it.
 
 on:
   push:
@@ -49,8 +51,19 @@ env:
     type=sha,prefix=sha-,format=short,enable=${{ github.ref_type != 'tag' }}
 
 jobs:
+  test:
+    if: github.event_name == 'workflow_dispatch' || github.ref_type == 'tag'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ inputs.ref }}
+
   build:
     name: build ${{ matrix.image }} (${{ matrix.arch }})
+    needs: test
+    # The tests are skipped only for a push to main.
+    if: ${{ !cancelled() && (needs.test.result == 'success' || (needs.test.result == 'skipped' && github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -121,6 +134,7 @@ jobs:
   merge:
     name: publish ${{ matrix.image }}
     needs: build
+    if: ${{ !cancelled() && needs.build.result == 'success' }} # the default would skip it whenever `test` was skipped
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false

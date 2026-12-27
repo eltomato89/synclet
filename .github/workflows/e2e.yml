@@ -29,12 +29,21 @@ on:
         description: Also run the office test (Document Server, big image)
         type: boolean
         default: false
+  workflow_call: # test-all.yml
+    inputs:
+      ref:
+        type: string
+        default: ''
+      office:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: e2e-${{ github.ref }}-${{ github.event_name }}
+  # Pushes and pull requests share a group per branch; every other run (manual, nightly, called for a tag) has its own and is never cancelled.
+  group: e2e-${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -44,6 +53,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0; version from packageManager in package.json
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

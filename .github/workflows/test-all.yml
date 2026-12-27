@@ -1,0 +1,64 @@
+name: All tests
+
+# Every test workflow on one commit, whatever it changed, in a single run that later pushes do not cancel; for the
+# commit a release is made from:  gh workflow run test-all.yml -f ref=<commit, branch or tag>
+# The workflow files come from the branch the run is started on (main), the code from ref. Publishes nothing.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, branch or tag to test (empty = the selected branch)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+run-name: All tests (${{ inputs.ref || github.ref_name }})
+
+jobs:
+  commit: # one commit for all jobs, also when the branch moves meanwhile
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref || github.sha }}
+        run: |
+          sha=$(gh api --method GET "repos/$GITHUB_REPOSITORY/commits" -f sha="$REF" -F per_page=1 --jq '.[0].sha')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Testing commit $sha ($REF)" >> "$GITHUB_STEP_SUMMARY"
+  server-web:
+    needs: commit
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+  e2e:
+    needs: commit
+    uses: ./.github/workflows/e2e.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+      office: true
+  deploy:
+    needs: commit
+    uses: ./.github/workflows/deploy.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+  android:
+    needs: commit
+    uses: ./.github/workflows/android-tests.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+  desktop:
+    needs: commit
+    uses: ./.github/workflows/desktop.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}
+  desktop-live:
+    needs: commit
+    uses: ./.github/workflows/desktop-live.yml
+    with:
+      ref: ${{ needs.commit.outputs.sha }}

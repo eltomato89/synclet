@@ -1,0 +1,41 @@
+name: Android tests
+
+# Unit tests, lint, debug build and unsigned (minified) release build. Called by android.yml and test-all.yml.
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch or tag to test; empty = the commit of the event
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: apps/android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }} # empty = the commit of the event
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Unit tests, lint, debug and unsigned release build
+        run: >-
+          ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest
+          :core:lintDebug :app:lintDebug :app:assembleDebug :app:assembleRelease
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: failure()
+        with:
+          name: android-test-reports
+          path: |
+            apps/android/*/build/reports
+          retention-days: 7

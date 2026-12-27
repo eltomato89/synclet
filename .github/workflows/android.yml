@@ -14,10 +14,12 @@ on:
     paths:
       - apps/android/**
       - .github/workflows/android.yml
+      - .github/workflows/android-tests.yml
   pull_request:
     paths:
       - apps/android/**
       - .github/workflows/android.yml
+      - .github/workflows/android-tests.yml
   release:
     types: [published]
   workflow_dispatch:
@@ -38,30 +40,9 @@ jobs:
   test:
     # Windows beta pre-releases (tag windows-v…) carry only the Windows installer.
     if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: apps/android
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }} # empty = the commit of the event
-      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
-        with:
-          distribution: temurin
-          java-version: 21
-      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
-      - name: Unit tests, lint, debug and unsigned release build
-        run: >-
-          ./gradlew --no-configuration-cache :core:testDebugUnitTest :app:testDebugUnitTest
-          :core:lintDebug :app:lintDebug :app:assembleDebug :app:assembleRelease
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: failure()
-        with:
-          name: android-test-reports
-          path: |
-            apps/android/*/build/reports
-          retention-days: 7
+    uses: ./.github/workflows/android-tests.yml
+    with:
+      ref: ${{ github.event.release.tag_name || inputs.tag }} # empty = the commit of the event
 
   release:
     needs: test # nothing is published unless the checks pass on the tag
