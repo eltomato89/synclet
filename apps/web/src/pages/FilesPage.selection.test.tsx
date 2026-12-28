@@ -109,6 +109,28 @@ it('⌘+arrows move only the focus, ⌘+Space toggles', async () => {
   expect(selected()).toEqual(['a.txt', 'c.txt']);
 });
 
+it('grid arrows use the rendered columns and Shift extends in display order', async () => {
+  localStorage.setItem('synclet.files.view', '"grid"');
+  try {
+    renderAt('/files');
+    await screen.findByText('a.txt');
+    const cards = screen.getAllByRole('option');
+    // Two columns, with Box first and d.txt alone on the last row.
+    cards.forEach((el, i) => Object.defineProperty(el, 'offsetTop', { value: Math.floor(i / 2) * 100 }));
+    fireEvent.click(cards[0]);
+    fireEvent.keyDown(cards[0], { key: 'ArrowRight' });
+    expect(cards[1]).toHaveFocus();
+    fireEvent.keyDown(cards[1], { key: 'ArrowDown', shiftKey: true });
+    expect(cards[3]).toHaveFocus();
+    expect(screen.getAllByRole('option', { selected: true })).toEqual(cards.slice(1, 4));
+    fireEvent.keyDown(cards[3], { key: 'ArrowDown', ctrlKey: true });
+    expect(cards[4]).toHaveFocus();
+    expect(screen.getAllByRole('option', { selected: true })).toEqual(cards.slice(1, 4));
+  } finally {
+    localStorage.removeItem('synclet.files.view');
+  }
+});
+
 it('checkboxes toggle; the header checkbox selects all and none', async () => {
   renderAt('/files');
   await screen.findByText('a.txt');
@@ -365,6 +387,15 @@ describe('shortcuts with the focus on the page body', () => {
     fireEvent.keyDown(document.body, { key: 'V', metaKey: true });
     await waitFor(() => expect(posted()).toContainEqual(['/sync/v1/operations', { kind: 'copy', itemIds: ['f_0'], targetId: projects.id }]));
     expect(posted().filter(([p]) => p === '/sync/v1/operations')).toHaveLength(1);
+  });
+
+  it('releases the document shortcut when leaving the file browser', async () => {
+    renderAt('/files');
+    await screen.findByText('a.txt');
+    expect(fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true })).toBe(false);
+    expect(selected()).toHaveLength(files.length);
+    cleanup();
+    expect(fireEvent.keyDown(document.body, { key: 'a', ctrlKey: true })).toBe(true);
   });
 
   it('ignores the shortcuts while typing in a field', async () => {
