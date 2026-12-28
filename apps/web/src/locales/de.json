@@ -14,6 +14,8 @@
     "more": "Mehr",
     "crashTitle": "Etwas ist schiefgelaufen",
     "crashBody": "Auf dieser Seite ist ein unerwarteter Fehler aufgetreten. Lade sie neu, um weiterzumachen.",
+    "outdatedTitle": "Synclet neu laden",
+    "outdatedBody": "Ein Teil der Seite konnte nicht geladen werden. Meist wurde Synclet aktualisiert, während dieser Tab offen war. Lade die Seite neu, um weiterzumachen.",
     "reload": "Neu laden",
     "connectionErrorTitle": "Server nicht erreichbar",
     "connectionErrorBody": "Synclet konnte deine Sitzung nicht prüfen, weil der Server nicht antwortet. Prüfe, ob der Server läuft, und versuche es erneut.",

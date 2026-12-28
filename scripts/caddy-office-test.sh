@@ -28,6 +28,10 @@ docker run -d --name "$UP" --network "$NET" --network-alias office -v "$WORK/up.
 printf ':3000 {\n\trespond "api user=[{header.Remote-User}] custom=[{header.X-Custom-User}] peer=[{header.X-Synclet-Forward-Auth-Peer}]"\n}\n' > "$WORK/api.caddy"
 docker run -d --name "$API" --network "$NET" --network-alias server -v "$WORK/api.caddy:/etc/caddy/Caddyfile:ro" "$IMAGE" >/dev/null
 
+mkdir -p "$WORK/web/assets"
+echo 'spa index' > "$WORK/web/index.html"
+echo 'app code' > "$WORK/web/assets/app-1.js"
+
 PORT=
 start() { # env assignments for the main Caddy
   docker rm -f "$MAIN" >/dev/null 2>&1 || true
@@ -35,6 +39,7 @@ start() { # env assignments for the main Caddy
   for e in "$@"; do envs+=(-e "$e"); done
   docker run -d --name "$MAIN" --network "$NET" -p 127.0.0.1::80 "${envs[@]}" \
     -v "${MAIN_CONFIG:-$ROOT/deploy/Caddyfile}:/etc/caddy/Caddyfile:ro" \
+    -v "$WORK/web:/srv/web:ro" \
     -v "$ROOT/deploy/Caddyfile.office:/etc/caddy/office/on/office.caddy:ro" "$IMAGE" >/dev/null
   PORT=$(docker port "$MAIN" 80/tcp | head -1 | sed 's/.*://')
   for _ in $(seq 1 50); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && return 0; sleep 0.2; done
@@ -52,6 +57,22 @@ check() { # <expected status> <expected body substring or -> <path> [curl args..
     echo "ok   $p $*"
   fi
 }
+
+echo "# Web app: cached assets, a 404 for an asset of an older version, index.html for the routes of the app"
+start
+check 200 'app code' /assets/app-1.js
+check 404 - /assets/app-0.js
+check 200 'spa index' /
+check 200 'spa index' /files/d_1
+cache() { # <path> <expected Cache-Control>
+  local got
+  got=$(curl -s -o /dev/null -D - "http://127.0.0.1:$PORT$1" | tr -d '\r' | sed -n 's/^[Cc]ache-[Cc]ontrol: //p')
+  if [ "$got" = "$2" ]; then echo "ok   Cache-Control of $1"; else echo "FAIL Cache-Control of $1: got '$got', want '$2'"; FAILS=$((FAILS + 1)); fi
+}
+cache /assets/app-1.js 'public, max-age=31536000, immutable'
+cache /assets/app-0.js ''
+cache / no-cache
+cache /files/d_1 no-cache
 
 echo "# CSP: the origin of SYNCLET_OFFICE_PUBLIC_URL only (a source with a path would match that exact path)"
 csp() { # <SYNCLET_OFFICE_PUBLIC_URL> <expected origin> <expected websocket origin>

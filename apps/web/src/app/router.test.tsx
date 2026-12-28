@@ -1,11 +1,14 @@
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
+import { lazy, Suspense } from 'react';
 import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes, useLocation } from 'react-router';
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import i18n from '@/lib/i18n';
 import { RequireAuth, routes } from './router';
 
 const auth = vi.hoisted(() => ({ status: 'anonymous' }));
 vi.mock('@/lib/auth', async (original) => ({ ...(await original<object>()), useAuth: () => auth }));
+
+afterEach(cleanup);
 
 const Where = () => { const l = useLocation(); return <p>{l.pathname + l.search}</p>; };
 const show = (status: string) => {
@@ -43,4 +46,18 @@ it('a page that crashes shows an error with a way to reload, not a blank app', a
   expect(await screen.findByRole('heading', { name: 'Something went wrong' })).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
   expect(screen.queryByText(/boom/)).toBeNull();
+});
+
+it.each([
+  'Failed to fetch dynamically imported module: https://cloud.example.com/assets/DeleteDialog-1.js', // Chrome
+  'error loading dynamically imported module: https://cloud.example.com/assets/DeleteDialog-1.js', // Firefox
+  'Importing a module script failed.', // Safari
+])('explains that the tab is older than the server: %s', async (message) => {
+  await i18n.changeLanguage('en');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const Stale = lazy(() => Promise.reject(new TypeError(message)));
+  const root = { ...routes[0], children: [{ path: '/stale', element: <Suspense><Stale /></Suspense> }] };
+  render(<RouterProvider router={createMemoryRouter([root as never], { initialEntries: ['/stale'] })} />);
+  expect(await screen.findByRole('heading', { name: 'Reload Synclet' })).toBeInTheDocument();
+  expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
 });
