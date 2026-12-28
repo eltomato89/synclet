@@ -14,6 +14,8 @@
     "more": "More",
     "crashTitle": "Something went wrong",
     "crashBody": "This page ran into an unexpected error. Reload it to continue.",
+    "outdatedTitle": "Reload Synclet",
+    "outdatedBody": "Part of the page could not be loaded. This usually means that Synclet was updated while this tab was open. Reload the page to continue.",
     "reload": "Reload",
     "connectionErrorTitle": "Can't reach the server",
     "connectionErrorBody": "Synclet couldn't check your session because the server isn't responding. Make sure the server is running, then try again.",
