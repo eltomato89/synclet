@@ -1,7 +1,7 @@
 import type { OfficeNewFormat, SyncItem } from '@synclet/shared';
 import { useQueryClient } from '@tanstack/react-query';
 import { ClipboardPaste, FilePlus, FileSpreadsheet, FileText, FolderPlus, FolderUp, LayoutGrid, List, Plus, Presentation, Share2, Upload } from 'lucide-react';
-import { type KeyboardEvent, lazy, type MouseEvent, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, type MouseEvent, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -23,7 +23,7 @@ import { EmptyState, SkeletonRows, StatusMessage } from '@/features/files/EmptyS
 import { errorKey } from '@/features/files/errors';
 import { BrowserContextMenu, canShare, type ItemActions } from '@/features/files/FileActions';
 import { FileGrid } from '@/features/files/FileGrid';
-import { FileList, type MultiSelect } from '@/features/files/FileList';
+import { FileList } from '@/features/files/FileList';
 import type { FolderData } from '@/features/files/folderChanges';
 import { FolderConflictDialog } from '@/features/files/FolderConflictDialog';
 import { pickedFromInputFiles } from '@/features/files/folderUpload';
@@ -32,8 +32,9 @@ import {
 } from '@/features/files/queries';
 import { useRevealParam } from '@/features/files/reveal';
 import { SelectionBar } from '@/features/files/SelectionBar';
-import { type SelectionAction, useSelection } from '@/features/files/selection';
 import { getUploadQueue, type UploadQueue } from '@/features/files/uploads';
+import { useFolderKeyboard } from '@/features/files/useFolderKeyboard';
+import { useFolderSelection } from '@/features/files/useFolderSelection';
 import { useFolderUpload } from '@/features/files/useFolderUpload';
 import { MORE_FORMATS, openOfficeTab, PRIMARY_FORMATS, reserveOfficeTab } from '@/features/office/office';
 import { useCapabilities, useCreateOfficeFile } from '@/features/office/queries';
@@ -125,8 +126,6 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   const [quickLook, setQuickLook] = useState<{ id: string; open: boolean } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const folderInput = useRef<HTMLInputElement>(null);
-  const viewRef = useRef<HTMLDivElement>(null);
-  const focusAfterRender = useRef<string | null>(null);
 
   const folder = folderQ.data?.folder;
   const folderName = !folder ? '' : folder.kind === 'root' && spaceOfItem(folder) === PERSONAL ? t('shell.myFiles') : folder.name;
@@ -137,22 +136,8 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
     () => (folderQ.data ? sortItems(folderQ.data.items, sort.key, sort.dir, i18n.language) : []),
     [folderQ.data, sort, i18n.language],
   );
-  const order = useMemo(() => items.map((i) => i.id), [items]);
-  const sel = useSelection(order);
-  // Checkbox selection mode (touch taps toggle): started by a checkbox, ended when the selection is
-  // replaced (plain click, `only`, clear) or becomes empty.
-  const [checking, setChecking] = useState(false);
-  useEffect(() => { if (sel.count === 0) setChecking(false); }, [sel.count]);
-  const dispatch = useCallback((a: SelectionAction) => {
-    if (a.type === 'only' || a.type === 'clear' || (a.type === 'click' && !a.toggle)) setChecking(false);
-    sel.dispatch(a);
-  }, [sel.dispatch]);
-  const focusId = sel.state.focus;
-  const focusRef = useRef(focusId);
-  focusRef.current = focusId;
-  const selectedItems = useMemo(() => items.filter((i) => sel.state.selected.has(i.id)), [items, sel.state.selected]);
-  /** Selects just `item` unless it is part of the selection already (menus, right-click). */
-  const select = (item: SyncItem) => { if (!sel.isSelected(item.id)) dispatch({ type: 'only', id: item.id }); };
+  const selection = useFolderSelection(items);
+  const { dispatch, select, selectedItems, focusItem, restoreFocus, multi } = selection;
 
   useEffect(() => {
     if (!folderName) return;
@@ -173,32 +158,11 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
 
   const setView = (v: View) => { setViewState(v); writePref(VIEW_KEY, v); };
 
-  // ---- focus & selection: one focused row/card (roving tabindex), any number selected ----------
-  const itemEl = (id: string) => viewRef.current?.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(id)}"]`);
-  /** Moves DOM focus to an item (later, when it is not rendered yet). */
-  const focusEl = useCallback((id: string) => {
-    const el = itemEl(id);
-    if (el) { el.focus({ preventScroll: true }); el.scrollIntoView({ block: 'nearest' }); }
-    else focusAfterRender.current = id;
-  }, []);
-  /** Selects only `id` and focuses it (created, revealed, after a dialog). */
-  const focusItem = useCallback((id: string) => { dispatch({ type: 'only', id }); focusEl(id); }, [dispatch, focusEl]);
-  useEffect(() => {
-    const id = focusAfterRender.current;
-    const el = id ? itemEl(id) : null;
-    if (el) { focusAfterRender.current = null; el.focus({ preventScroll: true }); el.scrollIntoView({ block: 'nearest' }); }
-  });
   // `?preview=<id>` (search results, recent files): select that item and preview it if possible.
   useRevealParam(folderQ.data ? items : undefined, !folderQ.isFetching, (item) => {
     focusItem(item.id);
     if (isPreviewable(item)) preview(item);
   });
-  /** After a dialog closes, focus goes back to the focused item (the selection stays) so the keyboard keeps working. */
-  const restoreFocus = () => {
-    const f = focusRef.current;
-    if (f) focusEl(f);
-    else viewRef.current?.querySelector<HTMLElement>('[data-item-id]')?.focus({ preventScroll: true });
-  };
 
   // ---- cache helpers: instant feedback, the invalidation refetch confirms ----------------------
   const patchItems = (fn: (list: SyncItem[]) => SyncItem[]) =>
@@ -294,89 +258,8 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
     return next;
   });
 
-  // ---- keyboard -------------------------------------------------------------------------------
-  function gridColumns(): number {
-    const els = viewRef.current?.querySelectorAll<HTMLElement>('[data-item-id]');
-    if (!els || els.length === 0) return 1;
-    const top = els[0].offsetTop;
-    let n = 0;
-    for (const el of els) { if (el.offsetTop !== top) break; n++; }
-    return Math.max(1, n);
-  }
+  const onKeyDown = useFolderKeyboard({ items, view, selection, actions, bulk, paste });
 
-  function onKeyDown(e: KeyboardEvent<HTMLDivElement>) {
-    const target = e.target as HTMLElement;
-    // Ignore keys from portalled menus/dialogs (React bubbles them here) and from controls in rows.
-    if (!e.currentTarget.contains(target) || target.closest('button:not([data-slot="checkbox"]), input, textarea, [role="menu"]')) return;
-    if (e.altKey) return;
-    // A checkbox handles Space/Enter itself (it should not have focus, but never act twice).
-    if ((e.key === ' ' || e.key === 'Enter') && target.closest('[data-slot="checkbox"]')) return;
-    const mod = e.metaKey || e.ctrlKey;
-    const idx = items.findIndex((i) => i.id === focusId);
-    const cur = idx >= 0 ? items[idx] : null;
-    const cols = view === 'grid' ? gridColumns() : 1;
-    /** Arrows: plain moves the selection, Shift extends it, ⌘/Ctrl moves only the focus. */
-    const nav = (i: number) => {
-      if (!items.length) return;
-      const id = items[Math.min(items.length - 1, Math.max(0, i))].id;
-      dispatch({ type: 'move', to: id, extend: e.shiftKey, focusOnly: mod && !e.shiftKey });
-      focusEl(id);
-    };
-    switch (e.key) {
-      case 'ArrowDown': nav(idx < 0 ? 0 : idx + cols); break;
-      case 'ArrowUp': nav(idx < 0 ? 0 : idx - cols); break;
-      case 'ArrowRight': if (view !== 'grid') return; nav(idx + 1); break;
-      case 'ArrowLeft': if (view !== 'grid') return; nav(idx < 0 ? 0 : idx - 1); break;
-      case 'Home': nav(0); break;
-      case 'End': nav(items.length - 1); break;
-      case 'a': case 'A': if (!mod) return; dispatch({ type: 'all' }); break;
-      case 'c': case 'C': if (!mod) return; bulk.copy(); break;
-      case 'v': case 'V': if (!mod) return; paste(); break;
-      case 'Enter': if (!cur || mod) return; open(cur); break;
-      case ' ':
-        if (mod) { dispatch({ type: 'toggleFocus' }); break; }
-        if (cur?.type !== 'file') return;
-        preview(cur);
-        break;
-      case 'F2': if (!cur || mod) return; actions.rename(cur); break;
-      case 'Delete': case 'Backspace': {
-        // Acts on the selection only: none selected, nothing to delete.
-        if (selectedItems.length >= 2) { bulk.remove(); break; }
-        const one = selectedItems.length === 1 ? selectedItems[0] : null;
-        if (!one) return;
-        actions.remove(one);
-        break;
-      }
-      case 'Escape': if (sel.count === 0) return; dispatch({ type: 'clear' }); break;
-      default: return;
-    }
-    e.preventDefault();
-  }
-
-  // ⌘A / ⌘V also when nothing in the listing has focus (the body after opening a folder, an empty
-  // folder). Keys the listing handled itself (default prevented, or from inside it) are left alone,
-  // as are fields, open dialogs and menus.
-  const pageKeys = useRef({ selectAll: () => {}, paste });
-  pageKeys.current = { selectAll: () => { if (items.length) dispatch({ type: 'all' }); }, paste };
-  useEffect(() => {
-    const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || e.altKey || e.shiftKey || !(e.metaKey || e.ctrlKey)) return;
-      const key = e.key.toLowerCase();
-      if (key !== 'a' && key !== 'v') return;
-      const target = e.target instanceof HTMLElement ? e.target : null;
-      if (target && (viewRef.current?.contains(target) || target.isContentEditable || target.closest('input, textarea, select, [role="dialog"], [role="alertdialog"], [role="menu"]'))) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
-      e.preventDefault();
-      if (key === 'a') pageKeys.current.selectAll();
-      else pageKeys.current.paste();
-    };
-    document.addEventListener('keydown', onDocKeyDown);
-    return () => document.removeEventListener('keydown', onDocKeyDown);
-  }, []);
-
-  function onBackgroundClick(e: MouseEvent) {
-    if (!(e.target as HTMLElement).closest('[data-item-id], button, [role="menu"]')) dispatch({ type: 'clear' });
-  }
   function onContextMenu(e: MouseEvent) {
     const el = (e.target as HTMLElement).closest<HTMLElement>('[data-item-id]');
     const item = el ? items.find((i) => i.id === el.dataset.itemId) ?? null : null;
@@ -391,8 +274,8 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
       <div className="min-w-0 flex-1">
         <Breadcrumbs chain={ancestors.data ?? (ancestors.isError ? [] : undefined)} dropTarget={(item) => dnd.target(item)} />
       </div>
-      {sel.count >= 2 ? (
-        <SelectionBar count={sel.count} caps={caps} actions={bulk} onClear={() => dispatch({ type: 'clear' })} />
+      {multi.count >= 2 ? (
+        <SelectionBar count={multi.count} caps={caps} actions={bulk} onClear={() => dispatch({ type: 'clear' })} />
       ) : <div className="flex shrink-0 items-center gap-1.5">
         {selectedItem && canShare(selectedItem) && (
           <Tooltip>
@@ -508,17 +391,8 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   } else {
     const folders = items.filter((i) => i.type === 'folder').length;
     const files = items.length - folders;
-    const multi: MultiSelect = {
-      isSelected: sel.isSelected, count: sel.count, selecting: checking && sel.count > 0, total: items.length,
-      onClick: (item, m) => dispatch({ type: 'click', id: item.id, toggle: m.toggle, range: m.range }),
-      onCheck: (item, range) => { dispatch({ type: 'click', id: item.id, toggle: true, range }); setChecking(true); },
-      onCheckAll: () => {
-        if (sel.count === items.length) dispatch({ type: 'clear' });
-        else { dispatch({ type: 'all' }); setChecking(true); }
-      },
-    };
     const viewProps = {
-      items, label: t('files.listLabel', { name: folderName }), selectedId: focusId,
+      items, label: t('files.listLabel', { name: folderName }), selectedId: selection.focusId,
       onSelect: (id: string) => dispatch({ type: 'focus', id }), onOpen: activate, actions, multi, dnd,
     };
     body = (
@@ -533,7 +407,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
         </ContextMenuTrigger>
         <BrowserContextMenu
           item={menuItem} actions={actions} onNewFolder={newFolder} onUpload={startUpload} onUploadFolder={startFolderUpload} canAdd={canAdd}
-          bulk={{ count: sel.count, caps, actions: bulk }} paste={{ enabled: canPaste, onPaste: paste }}
+          bulk={{ count: multi.count, caps, actions: bulk }} paste={{ enabled: canPaste, onPaste: paste }}
         />
       </ContextMenu>
     );
@@ -543,7 +417,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
   return (
     <div className="flex min-h-full flex-col">
       <h1 className="sr-only">{folderName}</h1>
-      <p className="sr-only" aria-live="polite">{sel.count > 0 ? t('files.selection.count', { count: sel.count }) : ''}</p>
+      <p className="sr-only" aria-live="polite">{multi.count > 0 ? t('files.selection.count', { count: multi.count }) : ''}</p>
       <input
         ref={fileInput}
         type="file"
@@ -571,7 +445,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
       />
       <FolderConflictDialog question={folderUpload.question} onAnswer={folderUpload.answer} />
       {readOnly && <ReadOnlyBanner />}
-      <div ref={viewRef} className="flex flex-1 flex-col" onKeyDown={onKeyDown} onClick={onBackgroundClick}>
+      <div ref={selection.viewRef} className="flex flex-1 flex-col" onKeyDown={onKeyDown} onClick={selection.onBackgroundClick}>
         {body}
       </div>
       <DropZone enabled={canAdd} folderName={folderName} onPicked={(p) => void uploadPicked(p)} />
@@ -583,7 +457,7 @@ function FolderBrowser({ folderId, queue }: { folderId: string; queue: UploadQue
             open={quickLook.open}
             onActiveChange={(id) => { setQuickLook({ id, open: true }); dispatch({ type: 'only', id }); }}
             onOpenChange={(o) => { if (!o) setQuickLook((q) => (q ? { ...q, open: false } : q)); }}
-            onClosed={(id) => { setQuickLook(null); focusEl(id); }}
+            onClosed={(id) => { setQuickLook(null); selection.focusEl(id); }}
             resolveSource={syncPreviewSource}
             onDownload={download}
             onShare={actions.share}
