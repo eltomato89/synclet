@@ -11,7 +11,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
-    "@redocly/cli": "~2.97.0",
+    "@redocly/cli": "~2.99.0",
     "@synclet/shared": "workspace:*",
     "@types/node": "^24.19.5",
     "ajv": "^8.20.0",
